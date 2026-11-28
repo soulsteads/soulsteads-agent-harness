@@ -22,7 +22,7 @@ tar -xzf "$archive" -C "$work/tar"
 [[ $(dpkg-deb -f "$deb" Package) == "$name" ]]
 [[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
 [[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
-[[ $(dpkg-deb -f "$deb" Depends) == 'libc6 (>= 2.39), libgcc-s1' ]]
+[[ $(dpkg-deb -f "$deb" Depends) == 'libc6 (>= 2.39), libgcc-s1, ca-certificates' ]]
 dpkg-deb --control "$deb" "$work/control"
 [[ $(find "$work/control" -mindepth 1 -printf '%P\n') == control ]]
 dpkg-deb --extract "$deb" "$work/deb"

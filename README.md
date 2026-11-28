@@ -34,14 +34,15 @@ GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39),
 checks the locked Rust suite, and smoke-tests both the tarball and the `.deb`.
 The Debian package installs `/usr/bin/soulsteads-harness` without adding a
 service or running package scripts. It requires `libc6` 2.39 or newer and
-`libgcc-s1`.
+`libgcc-s1`, plus `ca-certificates` for HTTPS trust roots.
 
 Same-repository CI runs can retain a tarball, `.deb`, and `SHA256SUMS` while
 this repository is private. These are test artifacts, not GitHub Releases.
-Uploads are disabled for public CI; expire or remove any retained private
-packages before changing repository visibility. Binary redistribution needs
-a separate third-party notice review. When using a private CI artifact, verify
-the contained files with `sha256sum -c SHA256SUMS` before extracting or installing.
+Uploads are disabled for public CI. Before changing repository visibility,
+stop or drain queued and running private workflow runs, then expire or remove
+retained packages. Binary redistribution needs a separate third-party notice
+review. When using a private CI artifact, verify the contained files with
+`sha256sum -c SHA256SUMS` before extracting or installing.
 
 ## Run a read-only task
 
