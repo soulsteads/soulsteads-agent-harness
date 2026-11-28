@@ -49,6 +49,8 @@ pub struct Config {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
+    plugins: Vec<crate::plugins::Pin>,
+    #[serde(default)]
     pub acp: AcpConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
@@ -1199,6 +1201,14 @@ pub struct Loaded {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Loaded, HarnessError> {
+        Self::load_inner(path, None)
+    }
+
+    pub fn load_for_home(path: &Path, home: &Path) -> Result<Loaded, HarnessError> {
+        Self::load_inner(path, Some(home))
+    }
+
+    fn load_inner(path: &Path, home: Option<&Path>) -> Result<Loaded, HarnessError> {
         use std::io::Read;
         let cant = |e: std::io::Error| {
             HarnessError::Config(format!("cannot read {}: {e}", path.display()))
@@ -1208,13 +1218,26 @@ impl Config {
         let meta = f.metadata().map_err(cant)?;
         let mut text = String::new();
         f.read_to_string(&mut text).map_err(cant)?;
-        let config: Config =
+        let mut config: Config =
             toml::from_str(&text).map_err(|e| HarnessError::Config(e.to_string()))?;
         if config.grants_commands() {
             require_single_link(&meta, &format!("the config file {}", path.display()))
                 .map_err(HarnessError::Config)?;
         }
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !config.plugins.is_empty() {
+            let home = home.ok_or_else(|| {
+                HarnessError::Config("plugin configuration requires a harness home".into())
+            })?;
+            if config.plugins.len() > crate::plugins::MAX_PINS {
+                return Err(HarnessError::Config(
+                    "at most 16 MCP plugins can be selected".into(),
+                ));
+            }
+            for pin in &config.plugins {
+                config.mcp_servers.push(crate::plugins::resolve(home, pin)?);
+            }
+        }
         config.validate()?;
         Ok(Loaded {
             config,

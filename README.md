@@ -107,6 +107,7 @@ mutating task or responding to a journal error.
 
 - [Tools, recovery, approvals, context and usage](docs/OPERATIONS.md)
 - [ACP, MCP, A2A and Agent Skills](docs/PROTOCOLS.md) and [Neovim setup](docs/EDITORS.md)
+- [Installable MCP plugins](docs/PROTOCOLS.md#installable-mcp-plugins)
 - [Owned child tasks](docs/DELEGATION.md), [session evidence](docs/SESSION_EVIDENCE.md), and
   [read-only pinned web retrieval](docs/PINNED_WEB.md)
 

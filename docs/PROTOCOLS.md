@@ -153,6 +153,51 @@ a server-owned context. Lost working runs can be reported as failed after
 restart. They do not resume automatically. TLS, public listening, push
 notifications, extended cards and other protocol bindings are unsupported.
 
+## Installable MCP plugins
+
+A schema-1 plugin is a local TOML manifest for an already-running
+Streamable HTTP MCP server. It contains data only:
+
+```toml
+schema = 1
+name = "catalog"
+url = "http://127.0.0.1:8765/mcp"
+```
+
+Install it and inspect the returned `sha256` before selecting it:
+
+```sh
+soulsteads-harness plugin install ./catalog.toml
+soulsteads-harness plugin show <sha256>
+```
+
+The installer needs no agent config, starts no process, and makes no network
+requests. It copies the manifest into `mcp-plugins/` beneath the Harness data
+home. Use the same `--home` (or `SOULSTEADS_HARNESS_HOME`) for installation and
+every run that selects the plugin. Reinstalling identical bytes is idempotent.
+
+Add a pin and only the tool approvals you want to the agent config:
+
+```toml
+[[plugins]]
+sha256 = "<sha256 returned by install>"
+[plugins.tools]
+lookup = "ask"
+```
+
+A configured pin opts in to connecting to that server. Tools not listed in
+`[plugins.tools]` remain denied; install itself grants nothing. Names must not
+collide with other selected plugins or inline MCP servers. The Harness verifies
+the stored bytes on config load. To deactivate a plugin, remove the pin and
+start a new Harness process. To update it, install the new manifest and change
+the pin explicitly. The pin verifies the manifest, not the server's code or
+responses; only select servers you trust.
+
+This preview supports HTTPS and plaintext loopback endpoints. It does not
+install executables, fetch remote packages, accept URL credentials, queries or
+fragments, or load Forge plugins. For stdio servers, authentication headers or
+custom CA files, use an operator-managed `[[mcp_servers]]` entry instead.
+
 ## Agent Skills
 
 Set `[skills] roots` to explicit local directories. Each valid package

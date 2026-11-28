@@ -51,6 +51,11 @@ enum ObservedEvent {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Install or inspect a local MCP plugin manifest without activating it.
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
@@ -303,6 +308,14 @@ enum A2aCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// Retain a local schema-1 manifest by its SHA-256 (does not connect).
+    Install { manifest: PathBuf },
+    /// Show a retained manifest after verifying its SHA-256.
+    Show { sha256: String },
+}
+
 fn default_home() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_DATA_HOME") {
         if !x.is_empty() {
@@ -333,6 +346,21 @@ fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let home = cli.home.clone().unwrap_or_else(default_home);
+    if let Cmd::Plugin { cmd } = &cli.cmd {
+        use soulsteads_harness::plugins;
+        let result = match cmd {
+            PluginCmd::Install { manifest } => plugins::install(&home, manifest),
+            PluginCmd::Show { sha256 } => plugins::show(&home, sha256),
+        };
+        return match result {
+            Ok(plugin) => {
+                println!("{}", json!(plugin));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e, true),
+        };
+    }
     let jsonl = !matches!(
         &cli.cmd,
         Cmd::Run {
@@ -356,11 +384,10 @@ async fn main() -> ExitCode {
             jsonl,
         );
     };
-    let mut loaded = match Config::load(&cfg_path) {
+    let mut loaded = match Config::load_for_home(&cfg_path, &home) {
         Ok(l) => l,
         Err(e) => return fail(&e, jsonl),
     };
-    let home = cli.home.clone().unwrap_or_else(default_home);
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
@@ -375,6 +402,7 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
+        Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
         Cmd::Run {
             task,
             session,

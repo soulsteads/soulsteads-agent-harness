@@ -1167,6 +1167,76 @@ mod http {
 }
 
 #[tokio::test]
+async fn installed_plugin_uses_operator_tool_approval_over_real_mcp() {
+    let d = tempfile::tempdir().unwrap();
+    let (url, st, ct) = http::serve(mcp_server::TestServer::default(), None, false).await;
+    let srv = start(vec![
+        ok(call_body(
+            "c1",
+            "mcp__catalog__echo",
+            r#"{"text":"plugin-lifecycle"}"#,
+        )),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let manifest = d.path().join("plugin.toml");
+    std::fs::write(
+        &manifest,
+        format!("schema=1\nname='catalog'\nurl='{url}'\n"),
+    )
+    .unwrap();
+    let installed = Command::new(BIN)
+        .arg("--home")
+        .arg(s.home())
+        .args(["plugin", "install"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stdout)
+    );
+    let record: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    let sha = record["sha256"].as_str().unwrap();
+    assert!(st.seen.lock().unwrap().is_empty());
+    std::fs::remove_file(manifest).unwrap();
+    let cfg = d.path().join("agent.toml");
+    for (policy, want) in [("ask", None), ("allow", Some("echo:plugin-lifecycle"))] {
+        std::fs::write(
+            &cfg,
+            format!(
+                "{}\n[[plugins]]\nsha256='{sha}'\n[plugins.tools]\necho='{policy}'\n",
+                s.toml()
+            ),
+        )
+        .unwrap();
+        let loaded = Config::load_for_home(&cfg, &s.home()).unwrap();
+        let h = host(&loaded).await.unwrap();
+        if let Some(want) = want {
+            let (e, sink) = engine(&loaded, &s.home(), &h, None);
+            let out = run(&e, "go", None).await.unwrap();
+            assert_eq!(out.status, RunStatus::Completed);
+            assert_eq!(results(&sink)[0].2, want);
+        } else {
+            // Ask is preserved by resolution; every unlisted tool is denied.
+            let server = &loaded.config.mcp_servers[0];
+            assert_eq!(
+                server.default_approval,
+                soulsteads_harness::policy::ApprovalMode::Deny
+            );
+            assert_eq!(
+                server.tools["echo"],
+                soulsteads_harness::policy::ApprovalMode::Ask
+            );
+        }
+        h.shutdown().await;
+    }
+    ct.cancel();
+}
+
+#[tokio::test]
 async fn http_call_with_static_header_from_env_and_secret_never_recorded() {
     let d = tempfile::tempdir().unwrap();
     std::env::set_var("MCPT_HTTP_AUTH_1", "Bearer s3cret-token-value");
