@@ -1,0 +1,58 @@
+name: Linux amd64 packages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
+      - name: Check format and run locked tests
+        run: |
+          cargo +"$RUST_TOOLCHAIN" fmt --all -- --check
+          cargo +"$RUST_TOOLCHAIN" test --locked -- --test-threads=1
+      - name: Build the Linux amd64 CLI
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
+          cargo +"$RUST_TOOLCHAIN" build --release --locked --target x86_64-unknown-linux-gnu --bin soulsteads-harness
+      - name: Package and verify both distributions
+        run: |
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          bash scripts/package-linux-amd64.sh target/x86_64-unknown-linux-gnu/release/soulsteads-harness "$RUNNER_TEMP/harness-dist"
+          version=$(cargo +"$RUST_TOOLCHAIN" pkgid --locked --offline)
+          version=${version##*@}
+          bash tests/package_linux_amd64.sh "$RUNNER_TEMP/harness-dist" "$version"
+          # Install on the disposable runner only after the metadata, payload,
+          # and absence of maintainer scripts have been checked.
+          deb="$RUNNER_TEMP/harness-dist/soulsteads-harness_${version}_amd64.deb"
+          sudo dpkg --install "$deb"
+          test "$(dpkg-query -W -f='${Status}' soulsteads-harness)" = 'install ok installed'
+          test "$(/usr/bin/soulsteads-harness --version)" = "soulsteads-harness $version"
+      # Public redistribution needs a separate license and notice review.
+      - name: Retain private CI artifacts
+        if: ${{ github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soulsteads-harness-linux-amd64
+          path: ${{ runner.temp }}/harness-dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

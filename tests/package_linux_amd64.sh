@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Verify the exact files the CI job will make available for download.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'usage: package_linux_amd64.sh DISTRIBUTION VERSION' >&2; exit 2; }
+dist=$(realpath -- "$1")
+version=$2
+name=soulsteads-harness
+archive="$name-$version-linux-amd64.tar.gz"
+deb="${name}_${version}_amd64.deb"
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd -- "$dist"
+printf '%s\n' SHA256SUMS "$archive" "$deb" | sort > "$work/want"
+find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | diff - "$work/want"
+awk '{print $2}' SHA256SUMS | sort | diff - <(printf '%s\n' "$archive" "$deb" | sort)
+sha256sum --check --strict SHA256SUMS
+
+tar -tzf "$archive" | sort | diff - <(printf '%s\n' LICENSE "$name" | sort)
+mkdir "$work/tar"
+tar -xzf "$archive" -C "$work/tar"
+[[ $(dpkg-deb -f "$deb" Package) == "$name" ]]
+[[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
+[[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
+[[ $(dpkg-deb -f "$deb" Depends) == 'libc6 (>= 2.39), libgcc-s1' ]]
+dpkg-deb --control "$deb" "$work/control"
+[[ $(find "$work/control" -mindepth 1 -printf '%P\n') == control ]]
+dpkg-deb --extract "$deb" "$work/deb"
+find "$work/deb" ! -type d -printf '%P\n' | sort | diff - <(
+  printf '%s\n' "usr/bin/$name" "usr/share/doc/$name/copyright" | sort
+)
+cmp "$work/tar/$name" "$work/deb/usr/bin/$name"
+cmp "$work/tar/LICENSE" "$repo/LICENSE"
+cmp "$work/deb/usr/share/doc/$name/copyright" "$repo/LICENSE"
+mkdir "$work/home"
+cd "$work"
+for binary in "$work/tar/$name" "$work/deb/usr/bin/$name"; do
+  [[ -f $binary && ! -L $binary && -x $binary ]]
+  [[ $(env -i PATH=/usr/bin:/bin HOME="$work/home" "$binary" --version) == "$name $version" ]]
+done
