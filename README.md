@@ -38,11 +38,14 @@ service or running package scripts. It requires `libc6` 2.39 or newer and
 
 Same-repository CI runs can retain a tarball, `.deb`, and `SHA256SUMS` while
 this repository is private. These are test artifacts, not GitHub Releases.
-Uploads are disabled for public CI. Before changing repository visibility,
+Routine public CI does not upload builds. Before changing repository visibility,
 stop or drain queued and running private workflow runs, then expire or remove
 retained packages. Binary redistribution needs a separate third-party notice
 review. When using a private CI artifact, verify the contained files with
 `sha256sum -c SHA256SUMS` before extracting or installing.
+
+Maintainers can [attach verified packages to a draft release](docs/OPERATIONS.md#attach-packages-to-a-draft-release)
+once binary notice review is complete.
 
 ## Run a read-only task
 

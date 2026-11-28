@@ -16,7 +16,11 @@ find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | diff - "$work/want"
 awk '{print $2}' SHA256SUMS | sort | diff - <(printf '%s\n' "$archive" "$deb" | sort)
 sha256sum --check --strict SHA256SUMS
 
-tar -tzf "$archive" | sort | diff - <(printf '%s\n' LICENSE "$name" | sort)
+notices=(NOTICE)
+if [[ -f "$repo/THIRD-PARTY-NOTICES" ]]; then
+  notices+=(THIRD-PARTY-NOTICES)
+fi
+tar -tzf "$archive" | sort | diff - <(printf '%s\n' LICENSE "$name" "${notices[@]}" | sort)
 mkdir "$work/tar"
 tar -xzf "$archive" -C "$work/tar"
 [[ $(dpkg-deb -f "$deb" Package) == "$name" ]]
@@ -27,8 +31,12 @@ dpkg-deb --control "$deb" "$work/control"
 [[ $(find "$work/control" -mindepth 1 -printf '%P\n') == control ]]
 dpkg-deb --extract "$deb" "$work/deb"
 find "$work/deb" ! -type d -printf '%P\n' | sort | diff - <(
-  printf '%s\n' "usr/bin/$name" "usr/share/doc/$name/copyright" | sort
+  printf '%s\n' "usr/bin/$name" "usr/share/doc/$name/copyright" "${notices[@]/#/usr/share/doc/$name/}" | sort
 )
+for notice in "${notices[@]}"; do
+  cmp "$work/tar/$notice" "$repo/$notice"
+  cmp "$work/deb/usr/share/doc/$name/$notice" "$repo/$notice"
+done
 cmp "$work/tar/$name" "$work/deb/usr/bin/$name"
 cmp "$work/tar/LICENSE" "$repo/LICENSE"
 cmp "$work/deb/usr/share/doc/$name/copyright" "$repo/LICENSE"

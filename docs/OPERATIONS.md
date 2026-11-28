@@ -297,3 +297,31 @@ network-mounted state, hosted providers and editor versions need separate
 qualification. A scripted loopback smoke test exercises installation and
 local control flow. It gives no evidence of real-model task quality or of
 compatibility with your provider.
+
+### Attach packages to a draft release
+
+Third-party notice sign-off is still pending. The workflow blocks release
+attachments until the reviewed notice bundle and its fingerprint are committed.
+
+1. Review the locked Linux amd64 dependency closure for redistribution. Commit
+   the required licenses, copyright notices, attributions, and applicable source
+   references in `THIRD-PARTY-NOTICES`. Generate its review fingerprint with
+   `sha256sum Cargo.toml Cargo.lock THIRD-PARTY-NOTICES > THIRD-PARTY-NOTICES.sha256`.
+   The fingerprint detects stale inputs; it does not replace human review.
+   Record any dependency audit decisions before tagging.
+2. Use a reviewed commit on `main` containing the workflow and notice files.
+   Create a GitHub draft for a new `vMAJOR.MINOR.PATCH` tag, with the full commit
+   SHA as the target, then push that tag at the same SHA. The tag must match
+   the Cargo package version. Do not move an existing release tag.
+3. Find the draft's numeric release ID using
+   `gh api repos/soulsteads/soulsteads-agent-harness/releases --jq '.[] | select(.draft) | [.tag_name, .id]'`.
+   Dispatch `gh workflow run linux-amd64.yml --ref "$tag" -f release_id="$id"`
+   with that tag and ID. Leaving the ID blank runs CI without release writes.
+   Use one maintainer for the release: leave the tag and draft unchanged while
+   the run is queued or running. The workflow serializes attachment jobs and
+   rechecks the target before each upload, but GitHub does not make that check
+   and the upload atomic with respect to edits or publication outside the run.
+4. After the workflow succeeds, confirm the draft has the Linux amd64 tarball, `.deb`, and `SHA256SUMS`.
+   Download and verify the assets before publishing the draft. If a retry finds
+   an incomplete or different asset with the expected name, it stops instead
+   of overwriting it. Inspect the draft before retrying or removing any asset.
