@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_id:
+        description: 'Draft GitHub Release ID (leave blank for CI only; run on the release tag)'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -21,6 +26,28 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Check release inputs and reviewed notice bundle
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_id != '' }}
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_REF" =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -c 'import sys, tomllib; assert sys.argv[1] == "v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]' "$GITHUB_REF_NAME"
+          test -s THIRD-PARTY-NOTICES && test -s THIRD-PARTY-NOTICES.sha256 || {
+            echo 'Release blocked: reviewed third-party notices and checksum file are required' >&2
+            exit 1
+          }
+          for file in Cargo.toml Cargo.lock NOTICE THIRD-PARTY-NOTICES THIRD-PARTY-NOTICES.sha256; do
+            [[ -f "$file" && ! -L "$file" ]]
+            entry=$(git ls-tree "$GITHUB_SHA" -- "$file")
+            [[ "$entry" == '100644 blob '* || "$entry" == '100755 blob '* ]]
+            git show "$GITHUB_SHA:$file" | cmp - "$file"
+          done
+          sha256sum Cargo.toml Cargo.lock THIRD-PARTY-NOTICES | diff - THIRD-PARTY-NOTICES.sha256
+      - name: Test release attachment rules offline
+        run: python3 tests/release_assets.py
       - name: Install pinned Rust
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt
       - name: Check format and run locked tests
@@ -59,7 +86,7 @@ jobs:
           timeout -k 5s 60s python3 tests/fixtures/nh4_mcp_read.py /usr/bin/soulsteads-harness "$RUNNER_TEMP/installed-smoke"
       # Public redistribution needs a separate license and notice review.
       - name: Retain private CI artifacts
-        if: ${{ github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ github.event.repository.private && !(github.event_name == 'workflow_dispatch' && inputs.release_id != '') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soulsteads-harness-linux-amd64
@@ -67,3 +94,100 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - name: Stage verified release assets
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_id != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-release-assets
+          path: ${{ runner.temp }}/harness-dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  attach:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_id != '' && github.ref_type == 'tag' }}
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: release-assets-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: harness-release-assets
+          path: ${{ runner.temp }}/release-assets
+      - name: Attach verified assets to the matching draft
+        working-directory: ${{ runner.temp }}/release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        # No source checkout or execution of downloaded files in this job.
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=${GITHUB_REF_NAME#v}
+          archive="soulsteads-harness-$version-linux-amd64.tar.gz"
+          deb="soulsteads-harness_${version}_amd64.deb"
+          files=("$archive" "$deb" SHA256SUMS)
+          find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | diff - <(printf '%s\n' "${files[@]}" | sort)
+          for file in "${files[@]}"; do test -s "$file" && test -f "$file" && test ! -L "$file" || exit 1; done
+          sha256sum -- "$archive" "$deb" | diff - SHA256SUMS
+
+          repo="repos/$GITHUB_REPOSITORY"
+          release="$repo/releases/$RELEASE_ID"
+          check_target() {
+            ref=$(gh api "$repo/git/ref/tags/$GITHUB_REF_NAME")
+            sha=$(jq -er '.object.sha' <<< "$ref")
+            kind=$(jq -er '.object.type' <<< "$ref")
+            if [[ "$kind" == tag ]]; then
+              ref=$(gh api "$repo/git/tags/$sha")
+              sha=$(jq -er '.object | select(.type == "commit") | .sha' <<< "$ref")
+            else
+              test "$kind" = commit || return 1
+            fi
+            test "$sha" = "$GITHUB_SHA" || return 1
+            gh api "$release" | jq -e --arg id "$RELEASE_ID" --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" \
+              '(.id | tostring) == $id and .draft and .tag_name == $tag and .target_commitish == $sha' >/dev/null
+          }
+          list_assets() {
+            gh api --paginate --slurp "$release/assets?per_page=100" | jq -ce 'add // []'
+          }
+          check_asset() {
+            jq -e --arg name "$1" --arg hash "$2" \
+              'length == 1 and (.[0] | .id > 0 and .name == $name and .state == "uploaded" and .digest == $hash)' >/dev/null
+          }
+
+          check_target
+          existing=$(list_assets)
+          jq -e --arg archive "$archive" --arg deb "$deb" \
+            'all(.[]; .name == $archive or .name == $deb or .name == "SHA256SUMS")' <<< "$existing" >/dev/null
+          declare -A digest present
+          for file in "${files[@]}"; do
+            sum=$(sha256sum -- "$file")
+            digest[$file]="sha256:${sum%% *}"
+            matches=$(jq -c --arg name "$file" '[.[] | select(.name == $name)]' <<< "$existing")
+            if [[ "$matches" != '[]' ]]; then
+              check_asset "$file" "${digest[$file]}" <<< "$matches"
+              present[$file]=yes
+            fi
+          done
+          for file in "${files[@]}"; do
+            [[ ${present[$file]:-} != yes ]] || continue
+            check_target
+            uploaded=$(curl --silent --show-error --fail --max-time 90 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" \
+              "https://uploads.github.com/$release/assets?name=$file")
+            jq -c '[.]' <<< "$uploaded" | check_asset "$file" "${digest[$file]}"
+          done
+          check_target
+          existing=$(list_assets)
+          jq -e 'length == 3' <<< "$existing" >/dev/null
+          for file in "${files[@]}"; do
+            jq -c --arg name "$file" '[.[] | select(.name == $name)]' <<< "$existing" |
+              check_asset "$file" "${digest[$file]}"
+          done

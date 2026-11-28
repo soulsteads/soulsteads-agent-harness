@@ -44,8 +44,16 @@ archive="$name-$version-linux-amd64.tar.gz"
 deb="${name}_${version}_amd64.deb"
 install -Dm755 "$binary" "$work/archive/$name"
 install -m644 "$repo/LICENSE" "$work/archive/LICENSE"
+notices=(NOTICE)
+if [[ -f "$repo/THIRD-PARTY-NOTICES" ]]; then
+  notices+=(THIRD-PARTY-NOTICES)
+fi
+for notice in "${notices[@]}"; do
+  install -m644 "$repo/$notice" "$work/archive/$notice"
+  install -Dm644 "$repo/$notice" "$work/deb/usr/share/doc/$name/$notice"
+done
 tar --format=ustar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
-  -C "$work/archive" -cf - LICENSE "$name" | gzip -n > "$dist/$archive"
+  -C "$work/archive" -cf - LICENSE "${notices[@]}" "$name" | gzip -n > "$dist/$archive"
 
 install -Dm755 "$binary" "$work/deb/usr/bin/$name"
 install -Dm644 "$repo/LICENSE" "$work/deb/usr/share/doc/$name/copyright"
