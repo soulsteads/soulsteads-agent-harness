@@ -46,6 +46,7 @@ jobs:
           sudo dpkg --install "$deb"
           test "$(dpkg-query -W -f='${Status}' soulsteads-harness)" = 'install ok installed'
           test "$(/usr/bin/soulsteads-harness --version)" = "soulsteads-harness $version"
+          timeout -k 5s 60s python3 tests/fixtures/nh4_mcp_read.py /usr/bin/soulsteads-harness "$RUNNER_TEMP/installed-smoke"
       # Public redistribution needs a separate license and notice review.
       - name: Retain private CI artifacts
         if: ${{ github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}

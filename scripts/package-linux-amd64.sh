@@ -58,7 +58,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: Soulsteads <337500759+soulsteads@users.noreply.github.com>
 Homepage: https://github.com/soulsteads/soulsteads-agent-harness
-Depends: libc6 (>= 2.39), libgcc-s1
+Depends: libc6 (>= 2.39), libgcc-s1, ca-certificates
 Description: Standalone Linux agent harness
  Runs a model with explicitly granted tools in a local workspace and records
  sessions for inspection and recovery.
