@@ -1,0 +1,668 @@
+//! Soulsteads native agent harness: one execution engine shared by every
+//! surface (CLI, ACP and A2A). It provides an MCP client (`mcp`) and a bounded
+//! loopback A2A server and client (`a2a`), including approved sends and
+//! operator task readback. There is no MCP server surface.
+//!
+//! Layering: `engine` drives `provider` (model) and `tools` (effects) under a
+//! `policy` (grants, per-tool approval, limits), journaling through `journal`
+//! and reporting via `events`. Protocol surfaces (`acp`, `a2a`) call
+//! `Engine::run`, never re-implement the loop.
+
+pub mod a2a;
+pub mod acp;
+pub mod beneath;
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod events;
+pub mod followup;
+pub mod hooks;
+pub mod image;
+pub mod instructions;
+pub mod interactive;
+pub mod journal;
+pub mod mcp;
+pub mod policy;
+pub mod private;
+pub mod provider;
+pub mod sandbox;
+pub mod skills;
+pub mod tasks;
+pub mod tls;
+pub mod tools;
+pub mod trusted_launch;
+pub mod usage;
+
+pub use engine::{Engine, GrantsIdentity, RunOutcome, RunRequest, RunStatus};
+pub use error::HarnessError;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Per-engine overrides that may only NARROW what the operator's config allows.
+#[derive(Default)]
+pub struct EngineOptions {
+    /// Confine the file tools to this directory instead of `grants.workspace`.
+    /// The caller must have checked it with [`permitted_workspace`].
+    pub workspace: Option<PathBuf>,
+    /// Approver for `ask` tools. Default: fail-closed [`policy::DenyAsk`].
+    pub approver: Option<Arc<dyn policy::Approver>>,
+    /// MCP servers supplied by an ACP client (already marked
+    /// `McpSource::AcpClient`). Their identities are pinned like operator ones.
+    pub client_mcp: Vec<config::McpServerConfig>,
+    /// Connected MCP servers (see [`connect_mcp`]). Without it the engine has
+    /// the identities pinned but no MCP tools, and `run` refuses.
+    pub mcp: Option<Arc<mcp::McpHost>>,
+}
+
+/// The MCP server configs in force: the operator's plus any client-supplied,
+/// with stdio `cwd` resolved (relative to the config dir; default: workspace).
+/// Identity is computed on the UNRESOLVED config (see `McpServerConfig::identity`).
+pub fn effective_mcp_configs(
+    loaded: &config::Loaded,
+    client: &[config::McpServerConfig],
+    workspace: Option<&Path>,
+) -> Vec<config::McpServerConfig> {
+    loaded
+        .config
+        .mcp_servers
+        .iter()
+        .chain(client.iter())
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|mut c| {
+            c.require_single_link = loaded.config.grants_commands();
+            if let Some(ca) = &c.ca_file {
+                if !ca.is_absolute() {
+                    c.ca_file = Some(loaded.config_dir.join(ca));
+                }
+            }
+            if c.transport == config::McpTransport::Stdio {
+                c.cwd = Some(match (&c.cwd, workspace) {
+                    (Some(p), _) if p.is_absolute() => p.clone(),
+                    (Some(p), _) => loaded.config_dir.join(p),
+                    (None, Some(w)) => w.to_path_buf(),
+                    (None, None) => loaded.config_dir.clone(),
+                });
+            }
+            c
+        })
+        .collect()
+}
+
+/// Start the MCP servers for one run or ACP session. The caller owns the host
+/// and MUST call `shutdown().await` on every exit path.
+pub async fn connect_mcp(
+    loaded: &config::Loaded,
+    client: &[config::McpServerConfig],
+    workspace: Option<&Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    if loaded.config.trusted_launch.is_some() {
+        return Err(HarnessError::Config(
+            "[trusted_launch] MCP connections are unavailable".into(),
+        ));
+    }
+    let cfgs = effective_mcp_configs(loaded, client, workspace);
+    mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
+}
+
+/// Resolve a client-supplied directory to a workspace the operator's config
+/// permits: it must exist and lie inside (or equal) `grants.workspace`. If the
+/// config grants no workspace there are no file tools, so the directory is only
+/// checked to be an existing absolute directory and grants nothing.
+pub fn permitted_workspace(
+    loaded: &config::Loaded,
+    requested: &Path,
+) -> Result<PathBuf, HarnessError> {
+    if !requested.is_absolute() {
+        return Err(HarnessError::Config("cwd must be an absolute path".into()));
+    }
+    let canon = requested.canonicalize().map_err(|e| {
+        HarnessError::Config(format!("cwd {} is not usable: {e}", requested.display()))
+    })?;
+    if !canon.is_dir() {
+        return Err(HarnessError::Config("cwd is not a directory".into()));
+    }
+    if let Some(root) = &loaded.config.grants.workspace {
+        let root = root
+            .canonicalize()
+            .map_err(|e| HarnessError::Config(format!("grants.workspace: {e}")))?;
+        if !canon.starts_with(&root) {
+            return Err(HarnessError::Config(
+                "cwd is outside the workspace the operator's config permits".into(),
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+/// Build an engine from a loaded config. Fails with structured errors on missing
+/// model/endpoint/credential or unsupported grants (fail closed).
+pub fn build_engine(
+    loaded: &config::Loaded,
+    home: &Path,
+    sink: Arc<dyn events::EventSink>,
+) -> Result<Engine, HarnessError> {
+    build_engine_with(loaded, home, sink, EngineOptions::default())
+}
+
+pub fn build_engine_with(
+    loaded: &config::Loaded,
+    home: &Path,
+    sink: Arc<dyn events::EventSink>,
+    opts: EngineOptions,
+) -> Result<Engine, HarnessError> {
+    let provider = provider::from_config(&loaded.config.provider)?;
+    build_engine_from(loaded, home, sink, opts, provider)
+}
+
+/// An engine for OFFLINE inspection (`context preview`): the same instructions,
+/// skills catalog, grants, policy and session store as [`build_engine_with`],
+/// but its provider is only the configured identity (kind, endpoint hash,
+/// model). No model client is built, no credential is resolved and it can make
+/// no request. MCP servers are not started (they add tools, not message
+/// content).
+pub fn build_offline_engine(
+    loaded: &config::Loaded,
+    home: &Path,
+    workspace: Option<PathBuf>,
+) -> Result<Engine, HarnessError> {
+    let identity = provider::OfflineIdentity::from_config(&loaded.config.provider)?;
+    build_engine_from(
+        loaded,
+        home,
+        Arc::new(events::VecSink::default()),
+        EngineOptions {
+            workspace,
+            ..Default::default()
+        },
+        Arc::new(identity),
+    )
+}
+
+fn build_engine_from(
+    loaded: &config::Loaded,
+    home: &Path,
+    sink: Arc<dyn events::EventSink>,
+    opts: EngineOptions,
+    provider: Arc<dyn provider::Provider>,
+) -> Result<Engine, HarnessError> {
+    let cfg = &loaded.config;
+    if let Some(launch) = cfg.trusted_launch {
+        launch.validate(cfg)?;
+        if opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some() {
+            return Err(HarnessError::Config(
+                "[trusted_launch] workspace overrides and MCP are unavailable".into(),
+            ));
+        }
+        launch.admit(home)?;
+    }
+    let sources = instructions::load(loaded)?;
+    let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
+    let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
+        (Some(ws), false) => {
+            let ws = tools::Workspace::new(
+                ws,
+                cfg.limits.tool_output_max_bytes,
+                cfg.limits.max_write_bytes,
+            )
+            .map_err(|e| HarnessError::Config(format!("workspace: {e}")))?;
+            if cfg
+                .grants
+                .tools
+                .iter()
+                .any(|name| name == tools::READ_BATCH)
+            {
+                check_read_batch_authority(loaded, home, ws.root(), &opts.client_mcp)?;
+            }
+            let root = ws.root().to_string_lossy().into_owned();
+            let ws = Arc::new(ws);
+            let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
+            if cfg.grants_commands() {
+                check_command_authority(loaded, home, Some(ws.root()))?;
+                // One validated runner: the synchronous tool and background
+                // jobs share the exact argv/cwd/env/sandbox implementation.
+                let runner = Arc::new(command_tool(loaded, ws)?);
+                if cfg.grants.tools.iter().any(|t| t == "run_command") {
+                    reg.register(runner.clone());
+                }
+                if let Some(j) = cfg
+                    .jobs_config()
+                    .filter(|_| cfg.grants.tools.iter().any(|t| t == "job_start"))
+                {
+                    let jobs = Arc::new(tools::CommandJobs::new(
+                        runner,
+                        j.clone(),
+                        cfg.limits.tool_output_max_bytes,
+                    ));
+                    for name in config::JOB_TOOLS {
+                        reg.register(Arc::new(tools::JobTool(name, jobs.clone())));
+                    }
+                    job_runner = Some(jobs);
+                }
+            }
+            (reg, Some(root))
+        }
+        _ => (tools::ToolRegistry::empty(), None),
+    };
+    if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
+        engine::delegation::validate_paths(d, ws_path.as_deref(), home, &loaded.config_file)?;
+        if !opts.client_mcp.is_empty() || opts.mcp.is_some() {
+            return Err(error::HarnessError::Config(
+                "delegation does not admit MCP tools in this increment".into(),
+            ));
+        }
+    }
+    // Skills: discovered from this agent's explicit roots only.
+    let skill_set: Option<Arc<skills::SkillSet>> =
+        if !cfg.skills.roots.is_empty() && cfg.skills.approval != policy::ApprovalMode::Deny {
+            let roots: Vec<PathBuf> = cfg
+                .skills
+                .roots
+                .iter()
+                .map(|r| loaded.config_dir.join(r))
+                .collect();
+            // Fail closed: the built-in write tools must not be able to reach
+            // skill files (canonicalized comparison, both directions, against
+            // the operator's workspace grant AND the effective workspace).
+            let mut reach: Vec<&Path> = vec![];
+            if let Some(g) = &cfg.grants.workspace {
+                reach.push(g);
+            }
+            if let Some(w) = &ws_path {
+                reach.push(w);
+            }
+            skills::refuse_overlap(&roots, &reach)?;
+            let set = skills::discover_with(&roots, &cfg.limits, cfg.grants_commands());
+            skill_admission(&set)?;
+            Some(Arc::new(set))
+        } else {
+            None
+        };
+    let mut tool_names: Vec<String> = cfg.grants.tools.clone();
+    // The discovered skill set (names + SKILL.md hashes) is pinned like grants.
+    if let Some(set) = &skill_set {
+        tool_names.extend(set.pins());
+    }
+    // What run_command may execute (and how it is confined) is pinned too.
+    if cfg.grants_commands() {
+        if let Some(c) = &cfg.commands {
+            tool_names.push(c.identity());
+        }
+    }
+    if cfg.grants.tools.iter().any(|t| t == "job_start") {
+        if let Some(j) = cfg.jobs_config() {
+            tool_names.push(j.identity());
+        }
+    }
+    // The MCP server configuration identities are part of the pinned grants.
+    tool_names.extend(
+        cfg.mcp_servers
+            .iter()
+            .chain(opts.client_mcp.iter())
+            .map(|c| c.identity()),
+    );
+    if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
+        tool_names.push(format!("delegation:{}", d.identity()));
+    }
+    if cfg.grants_a2a_send() {
+        tool_names.extend(cfg.a2a_peers.iter().map(|(name, peer)| peer.identity(name)));
+    }
+    if let Some(launch) = cfg.trusted_launch {
+        tool_names.push(launch.identity());
+    }
+    tool_names.extend(cfg.hooks.before_tool.identity());
+    tool_names.sort();
+    tool_names.dedup();
+    let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
+    let mut registry = registry;
+    let mut policy = policy::Policy::new(&cfg.grants, &cfg.limits);
+    policy.before_tool = cfg.hooks.before_tool;
+    // run_command defaults to `ask` (a human decides each command) unless the
+    // operator set its mode explicitly.
+    if cfg.grants.tools.iter().any(|t| t == "run_command") {
+        policy
+            .approval
+            .entry("run_command".into())
+            .or_insert(policy::ApprovalMode::Ask);
+    }
+    // Starting a background job is an effect like run_command: `ask` unless
+    // the operator chose. Status/wait/cancel act only on this run's own jobs.
+    if cfg.grants.tools.iter().any(|t| t == "job_start") {
+        policy
+            .approval
+            .entry("job_start".into())
+            .or_insert(policy::ApprovalMode::Ask);
+    }
+    if let Some(h) = &opts.mcp {
+        h.register_into(&mut registry, &mut policy);
+    }
+    if cfg.grants_a2a_send() {
+        let mode = policy
+            .approval_mode(a2a::SEND_TOOL)
+            .max(policy::ApprovalMode::Ask);
+        policy.approval.insert(a2a::SEND_TOOL.into(), mode);
+        registry.register(Arc::new(a2a::SendTool::new(cfg)));
+    }
+    let system_pin_text = instructions::compose_system_prompt(&sources);
+    let mut system_prompt = system_pin_text.clone();
+    if let Some(set) = &skill_set {
+        if !set.skills.is_empty() {
+            system_prompt.push_str(&set.catalog());
+            registry.register(Arc::new(skills::SkillActivate {
+                set: set.clone(),
+                max_bytes: cfg.limits.skills_max_skill_md_bytes,
+            }));
+            registry.register(Arc::new(skills::SkillRead {
+                set: set.clone(),
+                max_bytes: cfg.limits.skills_max_resource_bytes,
+            }));
+            policy.granted_tools.insert("skill_activate".into());
+            policy.granted_tools.insert("skill_read".into());
+            for t in ["skill_activate", "skill_read"] {
+                policy.approval.insert(t.into(), cfg.skills.approval);
+            }
+        }
+    }
+    registry.register(Arc::new(tasks::TaskListTool));
+    let delegation = cfg.delegation.clone().filter(|d| d.enabled);
+    if delegation.is_some() {
+        registry.register(Arc::new(engine::delegation::DelegateTool));
+        for name in engine::delegation::LIFECYCLE_TOOLS {
+            registry.register(Arc::new(engine::delegation::LifecycleTool(name)));
+        }
+        if delegation.as_ref().is_some_and(|d| d.group.is_some()) {
+            registry.register(Arc::new(engine::delegation::DelegateGroupTool));
+        }
+    }
+    Ok(Engine {
+        jobs: job_runner,
+        delegation,
+        provider,
+        registry,
+        policy,
+        store: journal::SessionStore::new(home, &cfg.agent.id)
+            .with_single_link(cfg.grants_commands()),
+        system_prompt,
+        system_pin_text,
+        instruction_provenance: sources
+            .iter()
+            .map(|s| (s.label.clone(), s.sha256.clone()))
+            .collect(),
+        sink,
+        approver: opts.approver.unwrap_or_else(|| Arc::new(policy::DenyAsk)),
+        grants: GrantsIdentity {
+            workspace: grants,
+            tools: tool_names,
+        },
+        mcp: opts.mcp,
+        mcp_expected,
+        skills: skill_set,
+        before_stop: cfg
+            .hooks
+            .before_stop
+            .clone()
+            .filter(|h| h.enabled)
+            .map(hooks::BeforeStopHook::new),
+    })
+}
+
+/// Absolute form of `p` (relative to the current directory), canonicalised as
+/// far as it exists (symlinks resolved), the missing tail appended.
+fn resolved(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    skills::canonical_or_projected(&abs)
+}
+
+/// The spellings under which `p` is protected: its canonical target, and its
+/// own name in its canonical parent (a symlink or name in a writable directory
+/// could be REPLACED even when its target lies elsewhere).
+fn protected_forms(p: &Path) -> Vec<PathBuf> {
+    let mut v = vec![resolved(p)];
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        let lexical = resolved(parent).join(name);
+        if !v.contains(&lexical) {
+            v.push(lexical);
+        }
+    }
+    v
+}
+
+/// A batch may return source contents from its entire workspace. Keep the
+/// harness's private home, config and other configured control files outside
+/// that scope. The scanner also rejects aliases with multiple hard links.
+fn check_read_batch_authority(
+    loaded: &config::Loaded,
+    home: &Path,
+    workspace: &Path,
+    client_mcp: &[config::McpServerConfig],
+) -> Result<(), HarnessError> {
+    let overlaps = protected_forms(home)
+        .iter()
+        .any(|path| path.starts_with(workspace) || workspace.starts_with(path));
+    let config_files = std::iter::once(loaded.config_file.clone())
+        .chain(
+            loaded
+                .config
+                .agent
+                .instructions_files
+                .iter()
+                .map(|p| loaded.config_dir.join(p)),
+        )
+        .chain(
+            loaded
+                .config
+                .mcp_servers
+                .iter()
+                .chain(client_mcp)
+                .filter_map(|m| m.ca_file.as_ref())
+                .map(|p| loaded.config_dir.join(p)),
+        );
+    if overlaps
+        || config_files
+            .flat_map(|path| protected_forms(&path))
+            .any(|path| path.starts_with(workspace))
+    {
+        return Err(HarnessError::Config(
+            "read_batch requires a workspace disjoint from the harness home and control files"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Q1 guard. When `run_command` is granted, nothing a command may write (the
+/// effective workspace, and for `landlock` the `[commands].writable` roots)
+/// may cover the harness's own controlling state:
+/// * directories `--home` (journals, locks) and every `[skills].roots` entry:
+///   refused if one contains the other in either direction;
+/// * files: the config file, `[agent].instructions_files` and MCP `ca_file`s:
+///   refused if inside a writable root.
+///
+/// Compared after resolving symlinks (and also by the name as written, which
+/// a writable parent could replace), so an alias cannot hide an overlap. A
+/// config file BESIDE the workspace is fine. Hard links are not detected. This
+/// does not confine `sandbox = "none"` commands, which can write anywhere the
+/// user can; it only refuses to hand them the harness state as their workspace.
+pub fn check_command_authority(
+    loaded: &config::Loaded,
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Result<(), HarnessError> {
+    let cfg = &loaded.config;
+    if !cfg.grants_commands() {
+        return Ok(());
+    }
+    let mut roots: Vec<(String, PathBuf)> = vec![];
+    if let Some(w) = workspace
+        .map(Path::to_path_buf)
+        .or_else(|| cfg.grants.workspace.clone())
+    {
+        roots.push(("the workspace".into(), resolved(&w)));
+    }
+    if let Some(c) = &cfg.commands {
+        if c.mode() == config::SandboxMode::Landlock {
+            for w in &c.writable {
+                let p = if w.is_absolute() {
+                    w.clone()
+                } else {
+                    loaded.config_dir.join(w)
+                };
+                roots.push((format!("[commands].writable {}", w.display()), resolved(&p)));
+            }
+        }
+    }
+    let mut dirs: Vec<(String, &Path)> = vec![("the harness home (--home)".into(), home)];
+    let skill_roots: Vec<PathBuf> = cfg
+        .skills
+        .roots
+        .iter()
+        .map(|r| loaded.config_dir.join(r))
+        .collect();
+    for r in &skill_roots {
+        dirs.push((format!("skills root {}", r.display()), r));
+    }
+    let mut files: Vec<(String, PathBuf)> =
+        vec![("the config file".into(), loaded.config_file.clone())];
+    for f in &cfg.agent.instructions_files {
+        files.push((
+            format!("instructions file {}", f.display()),
+            loaded.config_dir.join(f),
+        ));
+    }
+    for m in &cfg.mcp_servers {
+        if let Some(ca) = &m.ca_file {
+            files.push((
+                format!("ca_file of mcp server `{}`", m.name),
+                loaded.config_dir.join(ca),
+            ));
+        }
+    }
+    let refuse = |what: &str, wname: &str, w: &Path| {
+        HarnessError::Config(format!(
+            "run_command: {wname} ({}) would let commands write {what}; refused so a command cannot rewrite the harness's own state or configuration. Use a workspace/writable directory disjoint from it",
+            w.display()
+        ))
+    };
+    // QB1: hard links. A second name for a protected file defeats every path
+    // comparison above; refuse any protected file with more than one link
+    // (fstat on an opened descriptor; the consumers re-check on the
+    // descriptors they read/append through). Links made later: not detected.
+    // Admission is FAIL CLOSED: anything that exists but cannot be verified
+    // (unreadable/unlistable, stat failure) refuses; only absence is benign.
+    // Files are inspected without being read (a write-only file is checked).
+    for (what, f) in &files {
+        config::admit_single_link_path(f, what)
+            .map_err(|m| HarnessError::Config(format!("run_command: {m}")))?;
+    }
+    match journal::linked_session_files(home) {
+        Ok(v) => {
+            if let Some(j) = v.first() {
+                return Err(HarnessError::Config(format!(
+                    "run_command: harness session file {} has more than one hard link; with run_command granted every protected harness file must have exactly one (another name for it, e.g. inside a command workspace, would let a command rewrite it). Remove the extra hard link (or copy the file)",
+                    j.display()
+                )));
+            }
+        }
+        Err(m) => {
+            return Err(HarnessError::Config(format!(
+                "run_command: {m}; with run_command granted the harness state must be verifiable (fail closed)"
+            )))
+        }
+    }
+    if cfg.skills.approval != policy::ApprovalMode::Deny {
+        skill_admission(&skills::discover_with(&skill_roots, &cfg.limits, true))?;
+    }
+    for (wname, w) in &roots {
+        for (what, d) in &dirs {
+            for p in protected_forms(d) {
+                if p.starts_with(w) || w.starts_with(&p) {
+                    return Err(refuse(&format!("{what} ({})", p.display()), wname, w));
+                }
+            }
+        }
+        for (what, f) in &files {
+            for p in protected_forms(f) {
+                if p.starts_with(w) {
+                    return Err(refuse(&format!("{what} ({})", p.display()), wname, w));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a skill set (with `require_single_link`) that has a hard-linked or
+/// unverifiable file.
+fn skill_admission(set: &skills::SkillSet) -> Result<(), HarnessError> {
+    if let Some(f) = set.hard_linked.first() {
+        return Err(HarnessError::Config(format!(
+            "run_command: skill file {f} has more than one hard link; with run_command granted every protected harness file must have exactly one (another name for it, e.g. inside a command workspace, would let a command rewrite it). Remove the extra hard link (or copy the file)"
+        )));
+    }
+    if let Some(u) = set.unverifiable.first() {
+        return Err(HarnessError::Config(format!(
+            "run_command: skill path {u} cannot be verified; with run_command granted the skill files must be verifiable (fail closed)"
+        )));
+    }
+    Ok(())
+}
+
+/// The `run_command` tool for an effective workspace. For `sandbox =
+/// "landlock"` the ruleset is built now and any failure (no Landlock, ABI too
+/// old, a declared writable path missing) refuses the engine: fail closed.
+fn command_tool(
+    loaded: &config::Loaded,
+    ws: Arc<tools::Workspace>,
+) -> Result<tools::RunCommand, HarnessError> {
+    let cfg = &loaded.config;
+    let mut cc = cfg
+        .commands
+        .clone()
+        .ok_or_else(|| HarnessError::Config("run_command requires a [commands] table".into()))?;
+    cc.writable = cc
+        .writable
+        .iter()
+        .map(|p| {
+            let p = if p.is_absolute() {
+                p.clone()
+            } else {
+                loaded.config_dir.join(p)
+            };
+            p.canonicalize().map_err(|e| {
+                HarnessError::Config(format!(
+                    "[commands].writable {} is not usable: {e}",
+                    p.display()
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let ruleset = match cc.mode() {
+        config::SandboxMode::None => None,
+        config::SandboxMode::Landlock => {
+            let mut dirs: Vec<&Path> = vec![ws.root()];
+            dirs.extend(cc.writable.iter().map(PathBuf::as_path));
+            Some(Arc::new(
+                sandbox::Ruleset::new(&dirs, !cc.network)
+                    .map_err(|e| HarnessError::SandboxUnavailable(e.to_string()))?,
+            ))
+        }
+    };
+    let command = tools::RunCommand::new(ws, cc, ruleset, cfg.limits.tool_output_max_bytes);
+    Ok(match cfg.trusted_launch {
+        Some(launch) => command.with_trusted_launch(launch),
+        None => command,
+    })
+}

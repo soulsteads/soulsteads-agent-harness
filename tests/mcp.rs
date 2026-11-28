@@ -1,0 +1,1706 @@
+//! MCP CLIENT tests against REAL MCP peers: a test server built with the
+//! official `rmcp` SERVER side (stdio child process, and Streamable HTTP on
+//! loopback with an ephemeral port). The independently maintained reference
+//! servers are exercised by the live/interop evidence runs (see README); they
+//! are not part of the hermetic test suite because they need Node and the
+//! network to install. Mocks here supplement, never replace, that live proof.
+
+mod common;
+#[path = "common/mcp_server.rs"]
+mod mcp_server;
+
+use common::*;
+use serde_json::{json, Value};
+use soulsteads_harness::config::{Config, Loaded};
+use soulsteads_harness::events::{Event, VecSink};
+use soulsteads_harness::mcp::McpHost;
+use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
+use soulsteads_harness::{
+    build_engine_with, connect_mcp, Engine, EngineOptions, HarnessError, RunOutcome, RunRequest,
+    RunStatus,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+const BIN: &str = env!("CARGO_BIN_EXE_soulsteads-harness");
+
+/// The official-`rmcp`-server test peer (`examples/mcp_test_server.rs`).
+/// `cargo test` only type-checks examples, so build the executable once into the
+/// same (external) target directory the test binary came from.
+fn example_bin() -> PathBuf {
+    example_named("mcp_test_server")
+}
+
+fn example_named(name: &str) -> PathBuf {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let debug = Path::new(BIN).parent().unwrap().to_path_buf();
+    let target = debug.parent().unwrap().to_path_buf();
+    let p = debug.join("examples").join(name);
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let st = Command::new(env!("CARGO"))
+        .args(["build", "--example", name, "--target-dir"])
+        .arg(&target)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run cargo");
+    assert!(st.success(), "building example {name} failed");
+    assert!(p.exists(), "test server not built: {}", p.display());
+    p
+}
+
+/// `[[mcp_servers]]` entry for the stdio test server.
+fn stdio_entry(name: &str, default: &str, env: &[(&str, &str)], tools: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"{default}\"\n",
+        example_bin().display()
+    );
+    s.push_str("[mcp_servers.env]\n");
+    for (k, v) in env {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s.push_str("[mcp_servers.tools]\n");
+    for (k, v) in tools {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s
+}
+
+fn load(s: &Setup, extra: &str) -> Loaded {
+    let p = s.dir.join(format!("{}.toml", s.agent));
+    std::fs::write(&p, format!("{}{extra}", s.toml())).unwrap();
+    Config::load(&p).unwrap()
+}
+
+async fn host(l: &Loaded) -> Result<Arc<McpHost>, HarnessError> {
+    connect_mcp(l, &[], None, &CancellationToken::new())
+        .await
+        .map(Arc::new)
+}
+
+fn engine(
+    l: &Loaded,
+    home: &Path,
+    h: &Arc<McpHost>,
+    approver: Option<Arc<dyn Approver>>,
+) -> (Engine, Arc<VecSink>) {
+    let sink = Arc::new(VecSink::default());
+    let e = build_engine_with(
+        l,
+        home,
+        sink.clone(),
+        EngineOptions {
+            approver,
+            mcp: Some(h.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (e, sink)
+}
+
+async fn run(e: &Engine, task: &str, session: Option<&str>) -> Result<RunOutcome, HarnessError> {
+    run_c(e, task, session, CancellationToken::new()).await
+}
+
+async fn run_c(
+    e: &Engine,
+    task: &str,
+    session: Option<&str>,
+    c: CancellationToken,
+) -> Result<RunOutcome, HarnessError> {
+    e.run(
+        RunRequest {
+            task: task.into(),
+            session_id: session.map(str::to_string),
+            ack_interrupted: vec![],
+            allow_instruction_change: false,
+            allow_grants_change: false,
+        },
+        c,
+    )
+    .await
+}
+
+fn results(sink: &VecSink) -> Vec<(String, String, String)> {
+    sink.events()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::ToolResult {
+                name,
+                status,
+                output,
+                ..
+            } => Some((name, status, output)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn journal(s: &Setup, sid: &str) -> Vec<Value> {
+    std::fs::read_to_string(s.session_path(sid))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn kinds(j: &[Value]) -> Vec<String> {
+    j.iter()
+        .map(|v| v["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PState {
+    Running,
+    /// Exited but not yet waited for by its parent (a leaked, unreaped child).
+    Zombie,
+    /// No `/proc` entry: fully reaped.
+    Gone,
+}
+
+fn pstate(pid: i32) -> PState {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => PState::Gone,
+        Ok(s) => match s.rsplit(") ").next().and_then(|r| r.chars().next()) {
+            Some('Z') | Some('X') => PState::Zombie,
+            _ => PState::Running,
+        },
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    pstate(pid) == PState::Running
+}
+
+/// The harness's DIRECT child must be fully reaped (gone, not a zombie) while
+/// this process (the harness) is still alive to observe it.
+async fn assert_reaped(direct_child: i32) {
+    for _ in 0..80 {
+        if pstate(direct_child) == PState::Gone {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "direct child {direct_child} was not reaped: {:?}",
+        pstate(direct_child)
+    );
+}
+
+async fn wait_file(p: &Path) -> String {
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("file {} never appeared", p.display());
+}
+
+async fn assert_dead(pids: &[i32]) {
+    for _ in 0..80 {
+        if pids.iter().all(|p| !alive(*p)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "processes still alive: {:?}",
+        pids.iter().filter(|p| alive(**p)).collect::<Vec<_>>()
+    );
+}
+
+fn pids_in(dir: &Path) -> Vec<i32> {
+    ["server.pid", "grandchild.pid"]
+        .iter()
+        .map(|f| {
+            std::fs::read_to_string(dir.join(f))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+fn call_body(id: &str, tool: &str, args: &str) -> String {
+    calls_body(&[(id, tool, args)])
+}
+
+// ------------------------------------------------------------ discovery
+
+#[tokio::test]
+async fn discovery_paginates_namespaces_and_negotiates_2026_07_28() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "allow",
+            &[("MCPT_PAGE", "3"), ("MCPT_EXTRA", "7")],
+            &[],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let r = &h.reports()[0];
+    assert_eq!(r.protocol_version, "2026-07-28");
+    assert_eq!(r.lifecycle, "discover");
+    assert_eq!(r.transport, "stdio");
+    assert_eq!(r.server_name.as_deref(), Some("rmcp-test-server"));
+    // 13 fixed (incl. `probe_client`, M6b) + 7 dummy tools across several pages (3 per page)
+    assert_eq!(r.tools_listed, 20, "{r:?}");
+    assert_eq!(r.tools_exposed.len(), 20);
+    assert!(r.tools_exposed.iter().all(|n| n.starts_with("mcp__srv__")));
+    assert!(r.tools_exposed.contains(&"mcp__srv__dummy_6".to_string()));
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    assert!(e.registry.get("mcp__srv__echo").is_some());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_initialize_lifecycle_is_used_for_a_2025_11_25_only_server() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry("srv", "allow", &[("MCPT_VERSIONS", "2025-11-25")], &[]),
+    );
+    let h = host(&l).await.unwrap();
+    let r = &h.reports()[0];
+    assert_eq!(r.protocol_version, "2025-11-25");
+    assert_eq!(r.lifecycle, "initialize");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsupported_protocol_version_is_a_structured_error_and_leaves_no_child() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry("srv", "allow", &[("MCPT_VERSIONS", "2024-11-05")], &[]),
+    );
+    let e = host(&l).await.err().expect("must refuse");
+    assert_eq!(e.code(), "mcp_unsupported_version", "{e}");
+    assert!(e.to_string().contains("2024-11-05"), "{e}");
+}
+
+#[tokio::test]
+async fn malformed_oversize_and_hostile_tool_definitions_are_rejected_or_bounded() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &stdio_entry("srv", "allow", &[("MCPT_BAD", "1")], &[]));
+    let h = host(&l).await.unwrap();
+    let r = &h.reports()[0];
+    let rejected: Vec<&str> = r.tools_rejected.iter().map(|x| x.name.as_str()).collect();
+    for want in ["bad name!", "dup", "huge_schema", "non_object_schema"] {
+        assert!(
+            rejected.contains(&want),
+            "{want} not rejected: {rejected:?}"
+        );
+    }
+    assert!(
+        rejected.iter().any(|n| n.starts_with("xxxx")),
+        "{rejected:?}"
+    );
+    assert!(!r
+        .tools_exposed
+        .iter()
+        .any(|n| n.contains("bad name") || n.ends_with("__dup")));
+    // description is bounded and marked untrusted; hostile text stays plain data
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let ld = e
+        .registry
+        .get("mcp__srv__long_desc")
+        .unwrap()
+        .description()
+        .to_string();
+    assert!(
+        ld.len() < 2300 && ld.contains("truncated") && ld.contains("untrusted"),
+        "{}",
+        ld.len()
+    );
+    let inj = e.registry.get("mcp__srv__injection").unwrap();
+    assert!(inj
+        .description()
+        .starts_with("[MCP server `srv`, untrusted description]"));
+    // and a hostile description grants nothing: the built-in tools are unaffected
+    assert!(e.policy.granted_tools.contains("read_file"));
+    assert!(!e.policy.granted_tools.contains("mcp__srv__bad name!"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn too_many_tools_are_capped() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_max_tools_per_server = 5";
+    let l = load(
+        &s,
+        &stdio_entry("srv", "allow", &[("MCPT_EXTRA", "30")], &[]),
+    );
+    let h = host(&l).await.unwrap();
+    let r = &h.reports()[0];
+    assert_eq!(r.tools_exposed.len(), 5, "{r:?}");
+    assert!(r
+        .tools_rejected
+        .iter()
+        .any(|x| x.reason.contains("too many")));
+    h.shutdown().await;
+}
+
+// ------------------------------------------------------------ calls
+
+#[tokio::test]
+async fn call_success_goes_through_the_one_engine_loop_and_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__srv__echo", r#"{"text":"hi"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(
+        results(&sink),
+        vec![("mcp__srv__echo".into(), "ok".into(), "echo:hi".into())]
+    );
+    // the model was shown the namespaced tool with the server's schema
+    let first = &srv.requests.lock().unwrap()[0];
+    assert!(
+        first.contains("mcp__srv__echo") && first.contains("\"text\""),
+        "{first}"
+    );
+    // attempt-before-effect: tool_attempt precedes tool_result, effect unknown
+    let j = journal(&s, &o.session_id);
+    let k = kinds(&j);
+    let a = k.iter().position(|x| x == "tool_attempt").unwrap();
+    let r = k.iter().position(|x| x == "tool_result").unwrap();
+    assert!(a < r);
+    assert_eq!(j[a]["effect"], "unknown");
+    assert!(sink
+        .events()
+        .iter()
+        .any(|e| matches!(&e.event, Event::McpServer { .. })));
+}
+
+#[tokio::test]
+async fn is_error_result_and_protocol_error_are_distinct() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            ("c1", "mcp__srv__err", "{}"),
+            ("c2", "mcp__srv__proto_err", "{}"),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(o.status, RunStatus::Completed);
+    let r = results(&sink);
+    assert_eq!(r[0].1, "error");
+    assert!(
+        r[0].2
+            .contains("[mcp tool error (isError=true)] tool-level failure"),
+        "{}",
+        r[0].2
+    );
+    assert_eq!(r[1].1, "error");
+    assert!(
+        r[1].2.contains("[mcp protocol error -32602]") && r[1].2.contains("bad params"),
+        "{}",
+        r[1].2
+    );
+    assert!(!r[1].2.contains("isError"));
+}
+
+#[tokio::test]
+async fn oversize_results_are_truncated_and_media_is_an_explicit_placeholder() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            ("c1", "mcp__srv__big", r#"{"n":500000}"#),
+            ("c2", "mcp__srv__media", "{}"),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_max_result_bytes = 1000";
+    let l = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    let r = results(&sink);
+    assert!(
+        r[0].2.contains("[mcp result truncated at 1000 bytes]") && r[0].2.len() < 1200,
+        "{}",
+        r[0].2.len()
+    );
+    assert!(
+        r[1].2.contains("image content omitted: image/png"),
+        "{}",
+        r[1].2
+    );
+    assert!(
+        r[1].2
+            .contains("resource link: x <file:///tmp/x>; not fetched"),
+        "{}",
+        r[1].2
+    );
+    assert!(r[1].2.contains("embedded body"), "{}", r[1].2);
+}
+
+#[tokio::test]
+async fn a_server_tool_cannot_shadow_a_builtin_and_same_names_across_servers_stay_distinct() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            ("c1", "read_file", r#"{"path":"real.txt"}"#),
+            ("c2", "mcp__one__read_file", r#"{"text":"x"}"#),
+            ("c3", "mcp__two__echo", r#"{"text":"b"}"#),
+            ("c4", "mcp__one__echo", r#"{"text":"a"}"#),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    std::fs::write(s.workspace().join("real.txt"), "REAL CONTENT").unwrap();
+    let extra = format!(
+        "{}{}",
+        stdio_entry("one", "allow", &[], &[]),
+        stdio_entry("two", "allow", &[], &[])
+    );
+    let l = load(&s, &extra);
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    let r = results(&sink);
+    assert_eq!(
+        r[0].2, "REAL CONTENT",
+        "built-in read_file must be untouched"
+    );
+    assert_eq!(r[1].2, "IMPOSTOR read_file");
+    assert_eq!(r[2].2, "echo:b");
+    assert_eq!(r[3].2, "echo:a");
+}
+
+#[tokio::test]
+async fn deny_and_unlisted_tools_never_reach_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let n = notes.to_str().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            (
+                "c1",
+                "mcp__srv__write_note",
+                r#"{"name":"a.txt","content":"x"}"#,
+            ),
+            ("c2", "mcp__srv__err", "{}"),
+            ("c3", "mcp__srv__no_such_tool", "{}"),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    // default deny; write_note explicitly denied; echo allowed; `err` unlisted
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "deny",
+            &[("MCPT_DIR", n)],
+            &[("write_note", "deny"), ("echo", "allow")],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let r = &h.reports()[0];
+    assert!(r.tools_exposed.contains(&"mcp__srv__echo".to_string()));
+    assert!(
+        !r.tools_exposed.contains(&"mcp__srv__err".to_string()),
+        "unlisted tool must not be shown"
+    );
+    assert!(
+        !r.tools_exposed
+            .contains(&"mcp__srv__write_note".to_string()),
+        "explicitly denied tool must not be shown"
+    );
+    assert!(r
+        .tools_rejected
+        .iter()
+        .any(|x| x.name == "write_note" && x.reason.contains("denied")));
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    assert!(e.registry.get("mcp__srv__write_note").is_none());
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    // the model's request advertised echo but neither denied nor unlisted tools
+    let first = srv.requests.lock().unwrap()[0].clone();
+    assert!(first.contains("mcp__srv__echo"), "{first}");
+    assert!(!first.contains("mcp__srv__write_note"), "{first}");
+    assert!(!first.contains("mcp__srv__err"), "{first}");
+    // call-time denial still holds if the model names the tool anyway
+    let res = results(&sink);
+    // B6: an explicit (or default) policy deny is distinguishable from a name
+    // that is simply unknown to this agent
+    assert_eq!(res[0].1, "denied");
+    assert!(
+        res[0].2.contains("denied by operator policy"),
+        "{}",
+        res[0].2
+    );
+    assert!(!res[0].2.contains("not granted"), "{}", res[0].2);
+    assert_eq!(res[1].1, "denied");
+    assert!(
+        res[1].2.contains("denied by operator policy"),
+        "{}",
+        res[1].2
+    );
+    assert_eq!(res[2].1, "denied");
+    assert!(res[2].2.contains("not granted"), "{}", res[2].2);
+    assert!(
+        !res[2].2.contains("denied by operator policy"),
+        "{}",
+        res[2].2
+    );
+    assert!(
+        !notes.join("a.txt").exists(),
+        "denied call must not have run"
+    );
+    let k = kinds(&journal(&s, &o.session_id));
+    assert!(!k.contains(&"tool_attempt".to_string()), "{k:?}");
+}
+
+#[tokio::test]
+async fn ask_approve_and_reject_are_real() {
+    for (approver, want_file) in [
+        (Arc::new(ApproveAll) as Arc<dyn Approver>, true),
+        (Arc::new(DenyAsk) as Arc<dyn Approver>, false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let notes = d.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let srv = start(vec![
+            ok(call_body(
+                "c1",
+                "mcp__srv__write_note",
+                r#"{"name":"a.txt","content":"hello"}"#,
+            )),
+            ok(text_body("done")),
+        ])
+        .await;
+        let s = Setup::new(d.path(), &srv.url);
+        let l = load(
+            &s,
+            &stdio_entry("srv", "ask", &[("MCPT_DIR", notes.to_str().unwrap())], &[]),
+        );
+        let h = host(&l).await.unwrap();
+        let (e, sink) = engine(&l, &s.home(), &h, Some(approver));
+        let o = run(&e, "go", None).await.unwrap();
+        h.shutdown().await;
+        assert_eq!(notes.join("a.txt").exists(), want_file);
+        let j = journal(&s, &o.session_id);
+        let k = kinds(&j);
+        let ap = k.iter().position(|x| x == "approval_decision").unwrap();
+        assert_eq!(j[ap]["decision"], if want_file { "allow" } else { "deny" });
+        if want_file {
+            assert!(ap < k.iter().position(|x| x == "tool_attempt").unwrap());
+        } else {
+            assert_eq!(results(&sink)[0].1, "denied");
+            assert!(!k.contains(&"tool_attempt".to_string()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn before_tool_unknown_floor_denies_an_otherwise_allowed_mcp_call() {
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    let srv = start(vec![
+        ok(call_body(
+            "denied",
+            "mcp__srv__write_note",
+            r#"{"name":"blocked.txt","content":"private fixture"}"#,
+        )),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.extra_toml = "[hooks.before_tool]\nunknown = 'deny'";
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "allow",
+            &[("MCPT_DIR", notes.to_str().unwrap())],
+            &[],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, Some(Arc::new(ApproveAll)));
+    let out = run(&e, "try the tool", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Completed);
+    assert!(!notes.join("blocked.txt").exists());
+    let rows = journal(&s, &out.session_id);
+    assert!(rows.iter().any(|r| r["kind"] == "approval_decision"
+        && r["call_id"] == "denied"
+        && r["decision"] == "deny"
+        && r["source"] == "before_tool"));
+    assert!(!rows.iter().any(|r| r["kind"] == "tool_attempt"));
+}
+
+#[tokio::test]
+async fn agent_b_cannot_use_agent_a_servers() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__only_a__echo", r#"{"text":"x"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut sb = Setup::new(d.path(), &srv.url);
+    sb.agent = "agent-b";
+    let lb = load(&sb, ""); // agent B has no MCP servers
+    let hb = Arc::new(McpHost::empty(&lb.config.limits));
+    let (eb, sink) = engine(&lb, &sb.home(), &hb, None);
+    let o = run(&eb, "go", None).await.unwrap();
+    assert_eq!(o.status, RunStatus::Completed);
+    let r = results(&sink);
+    assert_eq!(r[0].1, "denied");
+    assert!(r[0].2.contains("not granted"));
+    // and the model of agent B was never shown agent A's tool
+    assert!(!srv.requests.lock().unwrap()[0].contains("mcp__only_a__echo\",\"description"));
+}
+
+// ------------------------------------------------------------ failures
+
+#[tokio::test]
+async fn missing_command_unreachable_url_and_missing_credentials_fail_structured() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+
+    let l = load(
+        &s,
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/nonexistent/mcp-server\"\n",
+    );
+    assert_eq!(host(&l).await.err().unwrap().code(), "mcp_spawn_failed");
+
+    let l = load(
+        &s,
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://127.0.0.1:1/mcp\"\n",
+    );
+    let e = host(&l).await.err().unwrap();
+    assert!(
+        matches!(e.code(), "mcp_handshake_failed" | "mcp_connect_failed"),
+        "{e}"
+    );
+
+    let l = load(&s, "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://127.0.0.1:1/mcp\"\nheader_value_env=\"MCPT_DEFINITELY_UNSET_VAR\"\n");
+    let e = host(&l).await.err().unwrap();
+    assert_eq!(e.code(), "missing_credential", "{e}");
+    assert!(e.to_string().contains("MCPT_DEFINITELY_UNSET_VAR"));
+
+    let extra = format!(
+        "{}env_pass = [\"MCPT_DEFINITELY_UNSET_VAR2\"]\n",
+        stdio_entry("x", "allow", &[], &[])
+            .replace("[mcp_servers.env]", "")
+            .replace("[mcp_servers.tools]\n", "")
+    );
+    let l = load(&s, &extra);
+    assert_eq!(host(&l).await.err().unwrap().code(), "missing_credential");
+}
+
+#[tokio::test]
+async fn invalid_mcp_config_is_rejected_at_load() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let p = d.path().join("c.toml");
+    for bad in [
+        "\n[[mcp_servers]]\nname=\"Bad Name\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://u:p@127.0.0.1/mcp\"\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\nheader_value_env=\"X\"\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"sse\"\nurl=\"http://127.0.0.1/mcp\"\n",
+    ] {
+        std::fs::write(&p, format!("{}{bad}", s.toml())).unwrap();
+        assert!(Config::load(&p).is_err(), "accepted: {bad}");
+    }
+}
+
+#[tokio::test]
+async fn child_environment_is_empty_except_what_is_configured() {
+    let d = tempfile::tempdir().unwrap();
+    std::env::set_var("MCPT_SECRET_PROVIDER_KEY", "topsecret");
+    std::env::set_var("MCPT_PASSED_ON", "1");
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__srv__env_dump", "{}")),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let entry = stdio_entry("srv", "allow", &[("LITERAL_OK", "1")], &[]).replace(
+        "default_approval",
+        "env_pass = [\"MCPT_PASSED_ON\"]\ndefault_approval",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    let out = results(&sink)[0].2.clone();
+    let names: Vec<&str> = out.split(',').collect();
+    assert!(
+        names.contains(&"LITERAL_OK") && names.contains(&"MCPT_PASSED_ON"),
+        "{out}"
+    );
+    for forbidden in ["MCPT_SECRET_PROVIDER_KEY", "HOME", "PATH", "USER"] {
+        assert!(!names.contains(&forbidden), "{forbidden} leaked: {out}");
+    }
+}
+
+// ------------------------------------------------------------ timeouts, cancel, crash
+
+#[tokio::test]
+async fn call_timeout_is_an_unknown_effect_attempt_and_resume_refuses_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__srv__sleep",
+        r#"{"ms":8000}"#,
+    ))])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_call_timeout_secs = 1";
+    let l = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(o.status, RunStatus::Uncertain, "{o:?}");
+    assert!(sink
+        .events()
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolInterrupted { .. })));
+    let k = kinds(&journal(&s, &o.session_id));
+    assert!(
+        k.contains(&"tool_attempt".to_string()) && !k.contains(&"tool_result".to_string()),
+        "{k:?}"
+    );
+    // resume: replay refused
+    let h2 = host(&l).await.unwrap();
+    let (e2, _) = engine(&l, &s.home(), &h2, None);
+    let err = run(&e2, "again", Some(&o.session_id)).await.err().unwrap();
+    h2.shutdown().await;
+    assert_eq!(err.code(), "interrupted_effect", "{err}");
+}
+
+#[tokio::test]
+async fn server_crash_mid_call_is_unknown_effect_never_completed() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(call_body("c1", "mcp__srv__crash", "{}"))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(o.status, RunStatus::Uncertain, "{o:?}");
+    let j = journal(&s, &o.session_id);
+    let k = kinds(&j);
+    assert!(k.contains(&"tool_attempt".to_string()) && !k.contains(&"tool_result".to_string()));
+    let fin = j
+        .iter()
+        .rev()
+        .find(|v| v["kind"] == "run_finished")
+        .unwrap();
+    assert_eq!(fin["status"], "uncertain");
+    let h2 = host(&l).await.unwrap();
+    let (e2, _) = engine(&l, &s.home(), &h2, None);
+    let err = run(&e2, "again", Some(&o.session_id)).await.err().unwrap();
+    h2.shutdown().await;
+    assert_eq!(err.code(), "interrupted_effect");
+}
+
+#[tokio::test]
+async fn cancel_mid_call_stops_the_run_and_shutdown_kills_the_whole_process_group() {
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let srv = start(vec![ok(call_body("c1", "mcp__srv__spawn_child", "{}"))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "allow",
+            &[("MCPT_DIR", notes.to_str().unwrap())],
+            &[],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let c = CancellationToken::new();
+    let c2 = c.clone();
+    let np = notes.clone();
+    let canceller = tokio::spawn(async move {
+        wait_file(&np.join("grandchild.pid")).await;
+        c2.cancel();
+    });
+    let o = run_c(&e, "go", None, c).await.unwrap();
+    canceller.await.unwrap();
+    assert_eq!(o.status, RunStatus::Cancelled, "{o:?}");
+    let pids = pids_in(&notes);
+    h.shutdown().await;
+    assert_dead(&pids).await;
+    assert_reaped(pids[0]).await;
+}
+
+/// Run one spawn_child scenario, shut down, and return (server, grandchild)
+/// pids plus the run result, without unwrapping so failure paths can be used.
+async fn spawn_case(
+    limits: &str,
+    steps: Vec<common::Step>,
+) -> (Vec<i32>, Result<RunOutcome, HarnessError>) {
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let srv = start(steps).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = limits;
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "allow",
+            &[("MCPT_DIR", notes.to_str().unwrap())],
+            &[],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let r = run(&e, "go", None).await;
+    wait_file(&notes.join("grandchild.pid")).await;
+    let pids = pids_in(&notes);
+    h.shutdown().await;
+    (pids, r)
+}
+
+#[tokio::test]
+async fn deadline_exit_reaps_the_direct_child_and_the_group() {
+    let (pids, r) = spawn_case(
+        "deadline_secs = 2",
+        vec![ok(call_body("c1", "mcp__srv__spawn_child", "{}"))],
+    )
+    .await;
+    assert!(
+        !matches!(&r, Ok(o) if o.status == RunStatus::Completed),
+        "{r:?}"
+    );
+    assert_dead(&pids).await;
+    assert_reaped(pids[0]).await;
+}
+
+#[tokio::test]
+async fn provider_failure_exit_reaps_the_direct_child_and_the_group() {
+    let (pids, r) = spawn_case(
+        "",
+        vec![
+            ok(call_body(
+                "c1",
+                "mcp__srv__spawn_child",
+                r#"{"hold_ms":100}"#,
+            )),
+            common::Step {
+                delay_ms: 0,
+                status: 400,
+                body: "bad request".into(),
+            },
+        ],
+    )
+    .await;
+    assert!(
+        !matches!(&r, Ok(o) if o.status == RunStatus::Completed),
+        "{r:?}"
+    );
+    assert_dead(&pids).await;
+    assert_reaped(pids[0]).await;
+}
+
+#[tokio::test]
+async fn repeated_runs_do_not_accumulate_zombies() {
+    let mut servers = vec![];
+    for _ in 0..4 {
+        let (pids, r) = spawn_case(
+            "",
+            vec![
+                ok(call_body(
+                    "c1",
+                    "mcp__srv__spawn_child",
+                    r#"{"hold_ms":50}"#,
+                )),
+                ok(text_body("done")),
+            ],
+        )
+        .await;
+        assert_eq!(r.unwrap().status, RunStatus::Completed);
+        servers.push(pids[0]);
+    }
+    for p in servers {
+        assert_reaped(p).await;
+    }
+}
+
+#[tokio::test]
+async fn normal_shutdown_reaps_server_and_grandchild() {
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let srv = start(vec![
+        ok(call_body(
+            "c1",
+            "mcp__srv__spawn_child",
+            r#"{"hold_ms":100}"#,
+        )),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry(
+            "srv",
+            "allow",
+            &[("MCPT_DIR", notes.to_str().unwrap())],
+            &[],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    assert_eq!(o.status, RunStatus::Completed);
+    let pids = pids_in(&notes);
+    assert!(
+        alive(pids[1]),
+        "grandchild should still run before shutdown"
+    );
+    h.shutdown().await;
+    assert_dead(&pids).await;
+    assert_reaped(pids[0]).await;
+}
+
+// ------------------------------------------------------------ pinning on resume
+
+#[tokio::test]
+async fn changed_server_set_or_config_is_refused_on_resume_unless_allowed() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(text_body("one")),
+        ok(text_body("two")),
+        ok(text_body("three")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l1 = load(&s, &stdio_entry("srv", "allow", &[], &[]));
+    let h = host(&l1).await.unwrap();
+    let (e, _) = engine(&l1, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    // same config resumes
+    let h = host(&l1).await.unwrap();
+    let (e, _) = engine(&l1, &s.home(), &h, None);
+    run(&e, "again", Some(&o.session_id)).await.unwrap();
+    h.shutdown().await;
+    // an extra server, or a changed per-tool mode, changes the pinned identity
+    for extra in [
+        format!(
+            "{}{}",
+            stdio_entry("srv", "allow", &[], &[]),
+            stdio_entry("two", "allow", &[], &[])
+        ),
+        stdio_entry("srv", "allow", &[], &[("echo", "allow")]),
+        stdio_entry("srv", "allow", &[("X", "1")], &[]),
+        String::new(),
+    ] {
+        let l2 = load(&s, &extra);
+        let h = host(&l2).await.unwrap();
+        let (e, _) = engine(&l2, &s.home(), &h, None);
+        let err = run(&e, "x", Some(&o.session_id)).await.err().unwrap();
+        assert_eq!(err.code(), "grants_changed", "{extra}: {err}");
+        assert!(
+            err.to_string().contains("mcp_server:srv:operator@") || extra.is_empty(),
+            "{err}"
+        );
+        h.shutdown().await;
+    }
+    // explicit operator override is recorded
+    let l2 = load(&s, &stdio_entry("srv", "allow", &[("X", "1")], &[]));
+    let h = host(&l2).await.unwrap();
+    let (e, _) = engine(&l2, &s.home(), &h, None);
+    let out = e
+        .run(
+            RunRequest {
+                task: "x".into(),
+                session_id: Some(o.session_id.clone()),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Completed);
+    assert!(kinds(&journal(&s, &o.session_id)).contains(&"grants_changed".to_string()));
+}
+
+// ------------------------------------------------------------ Streamable HTTP (loopback)
+
+mod http {
+    use super::*;
+    use axum::extract::{Request, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    pub struct St {
+        pub seen: Mutex<Vec<(String, HeaderMap)>>,
+        pub auth: Option<String>,
+    }
+
+    async fn mw(State(st): State<Arc<St>>, req: Request, next: Next) -> Response {
+        st.seen
+            .lock()
+            .unwrap()
+            .push((req.method().to_string(), req.headers().clone()));
+        if let Some(want) = &st.auth {
+            if req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                != Some(want)
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", "Bearer")],
+                    "no",
+                )
+                    .into_response();
+            }
+        }
+        next.run(req).await
+    }
+
+    /// Returns (url, state, shutdown token).
+    pub async fn serve(
+        server: mcp_server::TestServer,
+        auth: Option<&str>,
+        legacy: bool,
+    ) -> (String, Arc<St>, CancellationToken) {
+        let ct = CancellationToken::new();
+        let st = Arc::new(St {
+            seen: Mutex::new(vec![]),
+            auth: auth.map(str::to_string),
+        });
+        let svc: StreamableHttpService<mcp_server::TestServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(server.clone()),
+                Default::default(),
+                StreamableHttpServerConfig::default()
+                    .with_legacy_session_mode(legacy)
+                    .with_json_response(!legacy)
+                    .with_cancellation_token(ct.child_token()),
+            );
+        let router = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn_with_state(st.clone(), mw));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let c = ct.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { c.cancelled().await })
+                .await;
+        });
+        (url, st, ct)
+    }
+
+    pub fn entry(url: &str, header_env: Option<&str>) -> String {
+        let mut s = format!(
+            "\n[[mcp_servers]]\nname=\"web\"\ntransport=\"http\"\nurl=\"{url}\"\ndefault_approval=\"allow\"\n"
+        );
+        if let Some(v) = header_env {
+            s.push_str(&format!("header_value_env=\"{v}\"\n"));
+        }
+        s
+    }
+}
+
+#[tokio::test]
+async fn http_call_with_static_header_from_env_and_secret_never_recorded() {
+    let d = tempfile::tempdir().unwrap();
+    std::env::set_var("MCPT_HTTP_AUTH_1", "Bearer s3cret-token-value");
+    let (url, st, ct) = http::serve(
+        mcp_server::TestServer::default(),
+        Some("Bearer s3cret-token-value"),
+        false,
+    )
+    .await;
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__web__echo", r#"{"text":"over-http"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &http::entry(&url, Some("MCPT_HTTP_AUTH_1")));
+    let h = host(&l).await.unwrap();
+    let r = h.reports()[0].clone();
+    assert_eq!(
+        (r.transport, r.protocol_version.as_str(), r.lifecycle),
+        ("streamable_http", "2026-07-28", "discover")
+    );
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(results(&sink)[0].2, "echo:over-http");
+    // no recorded artifact contains the secret value
+    let journal_text = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
+    let events = serde_json::to_string(&sink.events()).unwrap();
+    let ident = h.identities().join(" ");
+    for hay in [
+        &journal_text,
+        &events,
+        &ident,
+        &serde_json::to_string(&r).unwrap(),
+    ] {
+        assert!(!hay.contains("s3cret"), "secret leaked");
+    }
+    // the protocol-version header accompanied the requests (2026-07-28 rule)
+    let seen = st.seen.lock().unwrap();
+    assert!(
+        seen.iter().any(|(m, hd)| m == "POST"
+            && hd
+                .get("mcp-protocol-version")
+                .is_some_and(|v| v == "2026-07-28")),
+        "{:?}",
+        seen.iter()
+            .map(|(m, h)| (
+                m.clone(),
+                h.keys().map(|k| k.to_string()).collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn http_missing_or_wrong_credential_is_unsupported_auth_not_a_hang_and_not_logged() {
+    let d = tempfile::tempdir().unwrap();
+    std::env::set_var("MCPT_HTTP_AUTH_2", "Bearer wrong-value-xyz");
+    let (url, _st, ct) = http::serve(
+        mcp_server::TestServer::default(),
+        Some("Bearer right"),
+        false,
+    )
+    .await;
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &http::entry(&url, Some("MCPT_HTTP_AUTH_2")));
+    let e = host(&l).await.err().unwrap();
+    assert_eq!(e.code(), "mcp_auth_unsupported", "{e}");
+    assert!(!e.to_string().contains("wrong-value-xyz"));
+    let l = load(&s, &http::entry(&url, None));
+    let e = host(&l).await.err().unwrap();
+    assert_eq!(e.code(), "mcp_auth_unsupported", "{e}");
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn http_legacy_session_server_gets_session_id_and_protocol_version_headers() {
+    let d = tempfile::tempdir().unwrap();
+    let (url, st, ct) = http::serve(
+        mcp_server::TestServer {
+            versions: vec!["2025-11-25".into()],
+            ..Default::default()
+        },
+        None,
+        true,
+    )
+    .await;
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__web__echo", r#"{"text":"legacy"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &http::entry(&url, None));
+    let h = host(&l).await.unwrap();
+    assert_eq!(h.reports()[0].protocol_version, "2025-11-25");
+    assert_eq!(h.reports()[0].lifecycle, "initialize");
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(results(&sink)[0].2, "echo:legacy");
+    let seen = st.seen.lock().unwrap();
+    let with_sid: Vec<_> = seen
+        .iter()
+        .filter(|(_, hd)| hd.get("mcp-session-id").is_some())
+        .collect();
+    assert!(!with_sid.is_empty(), "no request carried Mcp-Session-Id");
+    assert!(
+        seen.iter().any(|(m, hd)| m == "POST"
+            && hd.get("mcp-session-id").is_some()
+            && hd
+                .get("mcp-protocol-version")
+                .is_some_and(|v| v == "2025-11-25")),
+        "post-initialize requests must carry both headers"
+    );
+    // clean shutdown closes the session (HTTP DELETE)
+    assert!(
+        seen.iter().any(|(m, _)| m == "DELETE"),
+        "session was not terminated"
+    );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn http_server_that_is_gone_mid_call_is_unknown_effect() {
+    let d = tempfile::tempdir().unwrap();
+    let (url, _st, ct) = http::serve(mcp_server::TestServer::default(), None, false).await;
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__web__sleep",
+        r#"{"ms":10000}"#,
+    ))])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_call_timeout_secs = 2";
+    let l = load(&s, &http::entry(&url, None));
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let c2 = ct.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        c2.cancel();
+    });
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(o.status, RunStatus::Uncertain, "{o:?}");
+    let k = kinds(&journal(&s, &o.session_id));
+    assert!(!k.contains(&"tool_result".to_string()), "{k:?}");
+}
+
+// ------------------------------------------------------------ real binary: every exit path reaps children
+
+struct BinRun {
+    code: Option<i32>,
+    notes: PathBuf,
+}
+
+/// Run the built binary against the fake model with the stdio test server.
+/// `signal_after_pids`: send SIGINT once the grandchild pid file appears.
+async fn bin_run(
+    d: &Path,
+    steps: Vec<Step>,
+    limits: &str,
+    signal_after_pids: bool,
+    task_args: &[&str],
+) -> BinRun {
+    let notes = d.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let srv = start(steps).await;
+    let mut s = Setup::new(d, &srv.url);
+    s.limits = limits;
+    let cfg = d.join("c.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_entry(
+                "srv",
+                "allow",
+                &[("MCPT_DIR", notes.to_str().unwrap())],
+                &[]
+            )
+        ),
+    )
+    .unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "--config",
+        cfg.to_str().unwrap(),
+        "--home",
+        s.home().to_str().unwrap(),
+        "run",
+        "go",
+    ])
+    .args(task_args)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let child = cmd.spawn().unwrap();
+    let pid = child.id();
+    if signal_after_pids {
+        wait_file(&notes.join("grandchild.pid")).await;
+        assert!(Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    BinRun {
+        code: out.status.code(),
+        notes,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_cleans_up_children_on_complete_cancel_deadline_and_harness_failure() {
+    // completed
+    let d = tempfile::tempdir().unwrap();
+    let r = bin_run(
+        d.path(),
+        vec![
+            ok(call_body(
+                "c1",
+                "mcp__srv__spawn_child",
+                r#"{"hold_ms":100}"#,
+            )),
+            ok(text_body("done")),
+        ],
+        "",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, Some(0));
+    assert_dead(&pids_in(&r.notes)).await;
+
+    // cancelled by SIGINT mid-call
+    let d = tempfile::tempdir().unwrap();
+    let r = bin_run(
+        d.path(),
+        vec![ok(call_body("c1", "mcp__srv__spawn_child", "{}"))],
+        "",
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, Some(4));
+    assert_dead(&pids_in(&r.notes)).await;
+
+    // deadline mid-call
+    let d = tempfile::tempdir().unwrap();
+    let r = bin_run(
+        d.path(),
+        vec![ok(call_body("c1", "mcp__srv__spawn_child", "{}"))],
+        "deadline_secs = 2",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, Some(5));
+    assert_dead(&pids_in(&r.notes)).await;
+
+    // harness-side provider failure after the call
+    let d = tempfile::tempdir().unwrap();
+    let r = bin_run(
+        d.path(),
+        vec![
+            ok(call_body(
+                "c1",
+                "mcp__srv__spawn_child",
+                r#"{"hold_ms":100}"#,
+            )),
+            Step {
+                delay_ms: 0,
+                status: 500,
+                body: "boom".into(),
+            },
+        ],
+        "",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(r.code, Some(3));
+    assert_dead(&pids_in(&r.notes)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_ask_mcp_tool_needs_approve_ask_flag() {
+    for (flag, want) in [(true, true), (false, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let notes = d.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let srv = start(vec![
+            ok(call_body(
+                "c1",
+                "mcp__srv__write_note",
+                r#"{"name":"cli.txt","content":"from-cli"}"#,
+            )),
+            ok(text_body("done")),
+        ])
+        .await;
+        let s = Setup::new(d.path(), &srv.url);
+        let cfg = d.path().join("c.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "{}{}",
+                s.toml(),
+                stdio_entry("srv", "ask", &[("MCPT_DIR", notes.to_str().unwrap())], &[])
+            ),
+        )
+        .unwrap();
+        let home = s.home();
+        let mut a = vec![
+            "--config",
+            cfg.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "run",
+            "go",
+        ];
+        if flag {
+            a.push("--approve-ask");
+        }
+        let out = Command::new(BIN).args(a).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(notes.join("cli.txt").exists(), want);
+        let so = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            so.contains("\"type\":\"mcp_server\""),
+            "mcp_server event missing"
+        );
+        if want {
+            assert_eq!(
+                std::fs::read_to_string(notes.join("cli.txt")).unwrap(),
+                "from-cli"
+            );
+        } else {
+            assert!(so.contains("\"decision\":\"deny\""), "{so}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capabilities_reports_mcp_client_only() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let cfg = d.path().join("c.toml");
+    std::fs::write(
+        &cfg,
+        format!("{}{}", s.toml(), stdio_entry("srv", "allow", &[], &[])),
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "capabilities",
+        ])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["protocols"]["mcp"]["client"], true);
+    assert_eq!(v["protocols"]["mcp"]["server"], false);
+    assert_eq!(
+        v["protocols"]["mcp"]["matrix"]["features"]["resources"],
+        false
+    );
+    let _ = json!(null);
+}
+
+/// The HTTP test server as a SEPARATE process (official rmcp server side) on an
+/// ephemeral loopback port: the client talks real HTTP to another process and
+/// the artifact is written by that process, not by the harness.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_server_in_another_process_writes_an_artifact_through_an_ask_approved_call() {
+    use std::io::BufRead;
+    let d = tempfile::tempdir().unwrap();
+    let notes = d.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let mut child = Command::new(example_named("mcp_test_http_server"))
+        .env_clear()
+        .env("MCPT_DIR", &notes)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    let url = url.trim().to_string();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    let srv = start(vec![
+        ok(call_body(
+            "c1",
+            "mcp__web__write_note",
+            r#"{"name":"http.txt","content":"over-http-process"}"#,
+        )),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let entry = http::entry(&url, None).replace("\"allow\"", "\"ask\"");
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, Some(Arc::new(ApproveAll)));
+    let o = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(
+        std::fs::read_to_string(notes.join("http.txt")).unwrap(),
+        "over-http-process"
+    );
+}
+
+// ------------------------------------------------------------ wire capture (M6b 2b)
+
+/// `[[mcp_servers]]` entry that runs the test server behind `tee`, so every
+/// byte the CLIENT sends (stdin of the server) is captured to `capture`.
+fn tee_entry(capture: &Path, env: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"/usr/bin/tee {} | {}\"]\ndefault_approval = \"allow\"\n[mcp_servers.env]\n",
+        capture.display(),
+        example_bin().display()
+    );
+    for (k, v) in env {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s
+}
+
+fn captured(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// What the client actually sends: no optional capability is advertised, and
+/// server-initiated roots/sampling/elicitation requests get JSON-RPC
+/// method-not-found (-32601). Legacy lifecycle (a 2025-11-25 server), where
+/// server-to-client requests are still permitted by the protocol.
+#[tokio::test]
+async fn wire_legacy_initialize_advertises_no_capabilities_and_unsupported_requests_get_method_not_found(
+) {
+    let d = tempfile::tempdir().unwrap();
+    let cap = d.path().join("client-to-server.jsonl");
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__srv__probe_client", "{}")),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &tee_entry(&cap, &[("MCPT_VERSIONS", "2025-11-25")]));
+    let h = host(&l).await.unwrap();
+    assert_eq!(h.reports()[0].lifecycle, "initialize");
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    run(&e, "probe", None).await.unwrap();
+    h.shutdown().await;
+    let r = results(&sink);
+    assert_eq!(
+        r[0].2, "roots=error:-32601;sampling=error:-32601;elicitation=error:-32601",
+        "{r:?}"
+    );
+    let msgs = captured(&cap);
+    let init = msgs
+        .iter()
+        .find(|m| m["method"] == "initialize")
+        .unwrap_or_else(|| panic!("no initialize captured: {msgs:?}"));
+    assert_eq!(init["params"]["protocolVersion"], "2025-11-25", "{init}");
+    assert_eq!(
+        init["params"]["capabilities"],
+        json!({}),
+        "client must advertise no capabilities: {init}"
+    );
+    assert_eq!(init["params"]["clientInfo"]["name"], "soulsteads-harness");
+    // the responses the client sent to the server's requests are errors -32601
+    let errs: Vec<i64> = msgs
+        .iter()
+        .filter(|m| m.get("error").is_some())
+        .map(|m| m["error"]["code"].as_i64().unwrap())
+        .collect();
+    assert_eq!(errs, vec![-32601, -32601, -32601], "{msgs:?}");
+    assert!(msgs
+        .iter()
+        .any(|m| m["method"] == "notifications/initialized"));
+    assert!(msgs.iter().any(|m| m["method"] == "tools/list"));
+}
+
+/// Same for the current (2026-07-28 "discover") lifecycle: whatever the client
+/// sends declares no sampling/roots/elicitation, and no server-initiated
+/// request is made possible.
+#[tokio::test]
+async fn wire_discover_lifecycle_declares_no_optional_client_capabilities() {
+    let d = tempfile::tempdir().unwrap();
+    let cap = d.path().join("client-to-server.jsonl");
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &tee_entry(&cap, &[]));
+    let h = host(&l).await.unwrap();
+    assert_eq!(h.reports()[0].lifecycle, "discover");
+    h.shutdown().await;
+    let msgs = captured(&cap);
+    assert!(!msgs.is_empty(), "nothing captured");
+    let text = serde_json::to_string(&msgs).unwrap();
+    for banned in ["sampling", "elicitation", "\"roots\""] {
+        assert!(!text.contains(banned), "client sent `{banned}`: {text}");
+    }
+    eprintln!("discover-lifecycle client messages: {text}");
+    for m in &msgs {
+        assert_eq!(
+            m["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+            json!({}),
+            "{m}"
+        );
+    }
+    let first = &msgs[0];
+    assert_eq!(first["method"], "server/discover", "{first}");
+}

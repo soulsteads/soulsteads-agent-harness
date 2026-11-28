@@ -1,0 +1,17 @@
+[agent]
+id = "coordinator"
+instructions_files = ["coordinator.md"]
+
+[provider]
+base_url_env = "COORDINATOR_MODEL_URL"
+# Set this to the model ID served by your coordinator endpoint.
+model = "coordinator-scripted"
+
+[grants]
+workspace = "coordinator-work"
+tools = ["a2a_send"]
+approval = { a2a_send = "ask" }
+
+[a2a_peers.reviewer]
+address = "127.0.0.1:8470"
+token_env = "REVIEWER_A2A_TOKEN"

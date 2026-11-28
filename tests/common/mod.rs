@@ -1,0 +1,272 @@
+//! Test-only in-process fake OpenAI-compatible server. This SUPPLEMENTS the live
+//! real-model proof; it never replaces it.
+#![allow(dead_code)]
+
+use serde_json::{json, Value};
+use soulsteads_harness::config::Config;
+use soulsteads_harness::events::VecSink;
+use soulsteads_harness::instructions::sha256_hex;
+use soulsteads_harness::{build_engine, Engine};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// A 1 × 1 red RGB PNG fixture.
+pub const PNG64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+#[derive(Clone)]
+pub struct Step {
+    pub delay_ms: u64,
+    pub status: u16,
+    pub body: String,
+}
+
+pub struct FakeServer {
+    pub url: String,
+    pub requests: Arc<Mutex<Vec<String>>>,
+}
+
+/// One raw journal record: `{"ts_ms":1,"kind":kind, ...fields}`.
+pub fn rec(kind: &str, fields: Value) -> Value {
+    let mut v = json!({"ts_ms": 1, "kind": kind});
+    for (k, x) in fields.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+pub fn ok(body: String) -> Step {
+    Step {
+        delay_ms: 0,
+        status: 200,
+        body,
+    }
+}
+
+pub fn text_body(text: &str) -> String {
+    serde_json::json!({"model":"fake-served","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":text}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}).to_string()
+}
+
+/// calls: (id, name, raw arguments string)
+pub fn calls_body(calls: &[(&str, &str, &str)]) -> String {
+    let tcs: Vec<_> = calls
+        .iter()
+        .map(|(id, n, a)| serde_json::json!({"id":id,"type":"function","function":{"name":n,"arguments":a}}))
+        .collect();
+    serde_json::json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":tcs}}]}).to_string()
+}
+
+/// SSE body of chat-completion chunks (`data: {json}\n\n` each, then
+/// `data: [DONE]`).
+pub fn sse(chunks: &[serde_json::Value]) -> String {
+    let mut s = String::new();
+    for c in chunks {
+        s.push_str(&format!("data: {c}\n\n"));
+    }
+    s.push_str("data: [DONE]\n\n");
+    s
+}
+
+pub async fn start(steps: Vec<Step>) -> FakeServer {
+    // Tests build their own `reqwest::Client`s; the product installs the TLS
+    // provider itself before it builds one (see `soulsteads_harness::tls`).
+    soulsteads_harness::tls::ensure_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(vec![]));
+    let reqs = requests.clone();
+    let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let reqs = reqs.clone();
+            let steps = steps.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let (head_end, clen) = loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        break (p + 4, cl);
+                    }
+                };
+                while buf.len() < head_end + clen {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let step = {
+                    // Observers use the request log as a cutpoint. Reserve the
+                    // response and publish the request in the same order.
+                    let mut log = reqs.lock().unwrap();
+                    let step = steps.lock().unwrap().pop_front().unwrap_or(Step {
+                        delay_ms: 0,
+                        status: 500,
+                        body: "no scripted step".into(),
+                    });
+                    log.push(String::from_utf8_lossy(&buf[head_end..]).into_owned());
+                    step
+                };
+                if step.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms)).await;
+                }
+                // A body that starts with `data:` is served as SSE (streaming).
+                let ctype = if step.body.starts_with("data:") {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    step.status,
+                    step.body.len(),
+                    step.body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    FakeServer { url, requests }
+}
+
+pub struct Setup<'a> {
+    pub dir: &'a Path,
+    pub agent: &'a str,
+    pub url: &'a str,
+    pub model: &'a str,
+    pub tools: &'a [&'a str],
+    pub limits: &'a str,
+    pub instructions: &'a str,
+    /// Extra lines inside `[grants]`, e.g. `approval = { write_file = "ask" }`.
+    pub grants_extra: &'a str,
+    /// Extra top-level TOML appended after `[limits]` (e.g. a `[skills]` table).
+    pub extra_toml: &'a str,
+    /// Extra lines inside `[provider]`, e.g. `vision = true`.
+    pub provider_extra: &'a str,
+}
+
+impl<'a> Setup<'a> {
+    pub fn new(dir: &'a Path, url: &'a str) -> Self {
+        Self {
+            dir,
+            agent: "tester",
+            url,
+            model: "fake-model",
+            tools: &["read_file", "write_file", "list_dir"],
+            limits: "",
+            instructions: "Be brief.",
+            grants_extra: "",
+            extra_toml: "",
+            provider_extra: "",
+        }
+    }
+
+    pub fn workspace(&self) -> std::path::PathBuf {
+        let w = self.dir.join("ws");
+        std::fs::create_dir_all(&w).unwrap();
+        w
+    }
+
+    pub fn home(&self) -> std::path::PathBuf {
+        self.dir.join("home")
+    }
+
+    pub fn toml(&self) -> String {
+        let tools = self
+            .tools
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "[agent]\nid = \"{}\"\ninstructions = \"{}\"\n[provider]\nbase_url = \"{}\"\nmodel = \"{}\"\n{}\n[grants]\nworkspace = \"{}\"\ntools = [{}]\n{}\n[limits]\n{}\n{}\n",
+            self.agent,
+            self.instructions,
+            self.url,
+            self.model,
+            self.provider_extra,
+            self.workspace().display(),
+            tools,
+            self.grants_extra,
+            self.limits,
+            self.extra_toml
+        )
+    }
+
+    pub fn session_path(&self, sid: &str) -> std::path::PathBuf {
+        self.home()
+            .join("agents")
+            .join(self.agent)
+            .join("sessions")
+            .join(format!("{sid}.jsonl"))
+    }
+
+    /// Write a raw-JSON journal (header derived from this setup's engine, then
+    /// `lines`) so seeded fixtures do not depend on the Rust record types.
+    pub fn seed(&self, sid: &str, lines: &[Value]) -> std::path::PathBuf {
+        self.seed_with(sid, json!({}), lines)
+    }
+
+    pub fn seed_with(&self, sid: &str, header_patch: Value, lines: &[Value]) -> std::path::PathBuf {
+        let (e, _) = self.engine();
+        let mut header = rec(
+            "session_started",
+            json!({"agent_id": self.agent, "session_id": sid, "provider": "openai-compat",
+                   "endpoint_sha256": e.provider.endpoint_id(), "model": self.model,
+                   "system_sha256": sha256_hex(e.system_prompt.as_bytes()), "instructions": [],
+                   "workspace": e.grants.workspace, "tools": e.grants.tools}),
+        );
+        for (k, v) in header_patch.as_object().unwrap() {
+            header[k] = v.clone();
+        }
+        let p = self.session_path(sid);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for l in std::iter::once(&header).chain(lines) {
+            text.push_str(&l.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    pub fn engine(&self) -> (Engine, Arc<VecSink>) {
+        let p = self.dir.join(format!("{}.toml", self.agent));
+        std::fs::write(&p, self.toml()).unwrap();
+        let loaded = Config::load(&p).unwrap();
+        let sink = Arc::new(VecSink::default());
+        let engine = build_engine(&loaded, &self.home(), sink.clone()).unwrap();
+        (engine, sink)
+    }
+
+    pub fn loaded(&self) -> soulsteads_harness::config::Loaded {
+        let p = self.dir.join(format!("{}.toml", self.agent));
+        std::fs::write(&p, self.toml()).unwrap();
+        Config::load(&p).unwrap()
+    }
+
+    pub fn config_path(&self) -> std::path::PathBuf {
+        let p = self.dir.join(format!("{}.toml", self.agent));
+        std::fs::write(&p, self.toml()).unwrap();
+        p
+    }
+}

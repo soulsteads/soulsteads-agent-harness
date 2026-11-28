@@ -1,0 +1,906 @@
+use super::*;
+use serde_json::json;
+use std::time::Duration;
+
+pub struct OpenAiCompat {
+    client: reqwest::Client,
+    url: String,
+    endpoint_sha256: String,
+    model: String,
+    api_key: Option<String>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    extra: Option<serde_json::Map<String, Value>>,
+    stream: bool,
+    /// Declared by the operator (`provider.vision`), never probed.
+    vision: bool,
+}
+
+impl OpenAiCompat {
+    /// Fails with a structured error when model/endpoint/credential are missing.
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        if cfg.kind()? != ProviderKind::ChatCompletions {
+            return Err(HarnessError::Unsupported(
+                "Chat Completions requires openai-compat".into(),
+            ));
+        }
+        let model = cfg.resolve_model()?;
+        let base = cfg.resolve_base_url()?;
+        let api_key = cfg.resolve_api_key()?;
+        crate::tls::ensure_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| HarnessError::provider("client_build", e.to_string()))?;
+        let extra = match &cfg.extra_body {
+            Some(t) => {
+                match serde_json::to_value(t).map_err(|e| HarnessError::Config(e.to_string()))? {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        Ok(Self {
+            client,
+            endpoint_sha256: endpoint_hash(&base),
+            url: format!("{}/chat/completions", base.trim_end_matches('/')),
+            model,
+            api_key,
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+            extra,
+            stream: cfg.stream.unwrap_or(false),
+            vision: cfg.vision.unwrap_or(false),
+        })
+    }
+
+    fn build_body(&self, req: &ModelRequest) -> Result<Value, HarnessError> {
+        self.build_body_with(req, false)
+    }
+
+    fn build_body_with(&self, req: &ModelRequest, stream: bool) -> Result<Value, HarnessError> {
+        check_images(self.vision, req)?;
+        let messages = req
+            .messages
+            .iter()
+            .map(message_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut body = json!({"model": self.model, "messages": messages, "stream": stream});
+        let obj = body.as_object_mut().expect("object");
+        if stream {
+            obj.insert("stream_options".into(), json!({"include_usage": true}));
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}}))
+                .collect();
+            obj.insert("tools".into(), Value::Array(tools));
+        }
+        if let Some(t) = self.temperature {
+            obj.insert("temperature".into(), json!(t));
+        }
+        if let Some(m) = self.max_tokens {
+            obj.insert("max_tokens".into(), json!(m));
+        }
+        if let Some(extra) = &self.extra {
+            for (k, v) in extra {
+                // Never let extra_body override the explicitly configured model.
+                if k != "model" && k != "messages" && k != "tools" && k != "stream" {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        // Explicit investigation policy wins over extra_body. With the flag
+        // off, preserve the existing wire body, including operator extras.
+        if req.require_tool_call {
+            obj.insert("tool_choice".into(), json!("required"));
+        }
+        // A bounded summary request cannot inherit extra-body tools or larger
+        // output limits. The configured cap may only narrow this request.
+        if let Some(cap) = req.max_output_tokens {
+            let cap = self.max_tokens.map_or(cap, |m| m.min(cap));
+            obj.insert("max_tokens".into(), json!(cap));
+            obj.insert("n".into(), json!(1));
+            obj.remove("max_completion_tokens");
+            obj.remove("functions");
+            obj.remove("function_call");
+            obj.remove("tool_choice");
+            obj.remove("parallel_tool_calls");
+        }
+        Ok(body)
+    }
+}
+
+pub(super) fn declared(
+    kind: ProviderKind,
+    model: &str,
+    stream: bool,
+    vision: bool,
+) -> Capabilities {
+    Capabilities {
+        provider: kind.as_str(),
+        model: model.to_string(),
+        tool_calls: true,
+        parallel_tool_calls_executed: false,
+        streaming: stream,
+        vision,
+        source: "declared by adapter; not probed from the server",
+    }
+}
+
+/// The configured provider IDENTITY only (kind, model, endpoint hash), for
+/// offline inspection. Resolves the model and base URL as the adapter does.
+/// It has no HTTP client and needs no credential value.
+pub struct OfflineIdentity {
+    kind: ProviderKind,
+    model: String,
+    endpoint_sha256: String,
+    stream: bool,
+    vision: bool,
+}
+
+impl OfflineIdentity {
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        let kind = cfg.kind()?;
+        let model = cfg.resolve_model()?;
+        let endpoint = match kind {
+            ProviderKind::ChatCompletions => cfg.resolve_base_url()?,
+            ProviderKind::Responses => super::responses::base_url(cfg)?.to_string(),
+        };
+        Ok(Self {
+            kind,
+            model,
+            endpoint_sha256: endpoint_hash(&endpoint),
+            stream: cfg.stream.unwrap_or(false),
+            vision: cfg.vision.unwrap_or(false),
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for OfflineIdentity {
+    fn capabilities(&self) -> Capabilities {
+        declared(self.kind, &self.model, self.stream, self.vision)
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn endpoint_id(&self) -> String {
+        self.endpoint_sha256.clone()
+    }
+
+    async fn complete(&self, _req: &ModelRequest) -> Result<ModelResponse, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "offline provider identity: no model request can be made".into(),
+        ))
+    }
+}
+
+/// Hash the normalized URL without userinfo, query, fragment or trailing slashes.
+pub(crate) fn endpoint_hash(base: &str) -> String {
+    let norm = match reqwest::Url::parse(base) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => base.trim().trim_end_matches('/').to_string(),
+    };
+    crate::instructions::sha256_hex(norm.as_bytes())
+}
+
+fn message_json(m: &Message) -> Result<Value, HarnessError> {
+    Ok(match m {
+        Message::System { content } => json!({"role":"system","content":content}),
+        Message::User { content } => json!({"role":"user","content":content}),
+        Message::UserImages { content, images } => {
+            let mut parts: Vec<Value> = vec![];
+            if !content.is_empty() {
+                parts.push(json!({"type":"text","text":content}));
+            }
+            for i in images {
+                parts.push(json!({"type":"image_url","image_url":{"url": i.data_uri()?}}));
+            }
+            json!({"role":"user","content":parts})
+        }
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => {
+            let mut v = json!({"role":"assistant","content":content});
+            if !tool_calls.is_empty() {
+                v["tool_calls"] = Value::Array(
+                    tool_calls
+                        .iter()
+                        .map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}}))
+                        .collect(),
+                );
+            }
+            v
+        }
+        Message::Tool {
+            tool_call_id,
+            content,
+        } => {
+            json!({"role":"tool","tool_call_id":tool_call_id,"content":content})
+        }
+    })
+}
+
+#[async_trait]
+impl Provider for OpenAiCompat {
+    fn capabilities(&self) -> Capabilities {
+        declared(
+            ProviderKind::ChatCompletions,
+            &self.model,
+            self.stream,
+            self.vision,
+        )
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn endpoint_id(&self) -> String {
+        self.endpoint_sha256.clone()
+    }
+
+    async fn complete(&self, req: &ModelRequest) -> Result<ModelResponse, HarnessError> {
+        let body = self.build_body(req)?;
+        let resp = self.send(&body).await?;
+        read_json_response(resp, req.max_response_bytes, parse_response)
+            .await
+            .map(|r| self.scrub_ok(r))
+            .map_err(|e| self.scrub(e))
+    }
+
+    async fn complete_streaming(
+        &self,
+        req: &ModelRequest,
+        on_text: &OnText<'_>,
+    ) -> Result<ModelResponse, HarnessError> {
+        if !self.stream {
+            return self.complete(req).await;
+        }
+        let body = self.build_body_with(req, true)?;
+        let resp = self.send(&body).await?;
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
+        if !resp.status().is_success() || !is_sse {
+            // An error, or a server that ignored `stream: true`.
+            return read_json_response(resp, req.max_response_bytes, parse_response)
+                .await
+                .map(|r| self.scrub_ok(r))
+                .map_err(|e| self.scrub(e));
+        }
+        read_sse_response(resp, req.max_response_bytes, on_text)
+            .await
+            .map(|r| self.scrub_ok(r))
+            .map_err(|e| self.scrub(e))
+    }
+}
+
+impl OpenAiCompat {
+    async fn send(&self, body: &Value) -> Result<reqwest::Response, HarnessError> {
+        let mut rb = self.client.post(&self.url).json(body);
+        if let Some(k) = &self.api_key {
+            rb = rb.bearer_auth(k);
+        }
+        rb.send().await.map_err(|e| {
+            self.scrub(HarnessError::provider_at(
+                "send",
+                "transport",
+                transport_detail("sending the request failed", &e),
+            ))
+        })
+    }
+
+    /// The configured credential never appears in error text or in a
+    /// recorded served model, even if a server echoes it back. Error text is
+    /// adapter-authored; a served model that is not a plain id (see
+    /// [`safe_served_model`]) is dropped, never rewritten. That omission
+    /// checks EVERY nonempty configured key, of any length: omitting a model
+    /// id is always safe, publishing a key is not.
+    fn scrub(&self, e: HarnessError) -> HarnessError {
+        let model_key = self.api_key.as_deref().filter(|k| !k.is_empty());
+        let key = self.api_key.as_deref().filter(|k| k.len() >= 4);
+        match e {
+            HarnessError::Provider {
+                kind,
+                message,
+                facts,
+            } => HarnessError::Provider {
+                kind,
+                message: match key {
+                    Some(k) => message.replace(k, "<redacted-credential>"),
+                    None => message,
+                },
+                facts: facts.map(|mut f| {
+                    f.served_model = f
+                        .served_model
+                        .as_deref()
+                        .and_then(|m| safe_served_model(m, model_key));
+                    f
+                }),
+            },
+            e => e,
+        }
+    }
+
+    /// Same served-model rule for a successful response (it is evented).
+    fn scrub_ok(&self, mut r: ModelResponse) -> ModelResponse {
+        let key = self.api_key.as_deref().filter(|k| !k.is_empty());
+        r.served_model = r
+            .served_model
+            .as_deref()
+            .and_then(|m| safe_served_model(m, key));
+        r
+    }
+}
+
+pub(super) async fn read_json_response(
+    mut resp: reqwest::Response,
+    max_response_bytes: usize,
+    parse: impl FnOnce(&[u8]) -> Result<ModelResponse, HarnessError>,
+) -> Result<ModelResponse, HarnessError> {
+    let status = resp.status();
+    let code = status.as_u16();
+    async {
+        let cap = if status.is_success() {
+            max_response_bytes
+        } else {
+            2048
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(c)) => {
+                    if buf.len() + c.len() > cap {
+                        if status.is_success() {
+                            return Err(HarnessError::provider_at(
+                                "response_too_large",
+                                "response_too_large",
+                                format!("model response exceeded {cap} bytes"),
+                            ));
+                        }
+                        buf.extend_from_slice(&c[..cap - buf.len()]);
+                        break;
+                    }
+                    buf.extend_from_slice(&c);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(HarnessError::provider_at(
+                        "read_body",
+                        "transport",
+                        transport_detail("reading the response body failed", &e),
+                    ))
+                }
+            }
+        }
+        if !status.is_success() {
+            // The body is server prose (may echo keys, tokens, URLs): only
+            // its size is recorded, never its content.
+            return Err(HarnessError::provider_at(
+                "http_status",
+                "http_status",
+                format!(
+                    "HTTP {} {}; provider error body withheld ({} bytes read)",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("(non-standard status)"),
+                    buf.len()
+                ),
+            ));
+        }
+        parse(&buf).map_err(|e| e.with_stage("parse"))
+    }
+    .await
+    // Once a response line arrived its status is a typed fact.
+    .map_err(|e| e.with_http_status(code))
+}
+
+/// One tool call being assembled from stream fragments (keyed by `index`).
+#[derive(Default)]
+struct PartialCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+/// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
+/// arrive; the complete message is returned only after the stream finished
+/// properly (`[DONE]` or a `finish_reason`). Anything else is an error, so
+/// partially received tool calls are never executed.
+async fn read_sse_response(
+    resp: reqwest::Response,
+    max_response_bytes: usize,
+    on_text: &OnText<'_>,
+) -> Result<ModelResponse, HarnessError> {
+    let code = resp.status().as_u16();
+    // Shared with the chunk handler so a failure can report a served model
+    // the server already announced.
+    let served_seen: std::sync::Mutex<Option<String>> = Default::default();
+    let r = read_sse_inner(resp, max_response_bytes, on_text, &served_seen).await;
+    r.map_err(|e| {
+        e.with_http_status(code)
+            .with_served_model(served_seen.lock().unwrap().clone())
+    })
+}
+
+async fn read_sse_inner(
+    mut resp: reqwest::Response,
+    max_response_bytes: usize,
+    on_text: &OnText<'_>,
+    served_seen: &std::sync::Mutex<Option<String>>,
+) -> Result<ModelResponse, HarnessError> {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    let mut content = String::new();
+    let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
+    let mut finish: Option<String> = None;
+    let mut served: Option<String> = None;
+    let mut usage = Usage::default();
+    let mut done = false;
+    let mut handle = |data: &str| -> Result<bool, HarnessError> {
+        let data = data.trim();
+        if data == "[DONE]" {
+            return Ok(true);
+        }
+        let v: Value = serde_json::from_str(data).map_err(|e| {
+            HarnessError::provider_at(
+                "stream_parse",
+                "malformed_response",
+                format!("stream chunk is not JSON: {}", json_error_position(&e)),
+            )
+        })?;
+        if let Some(m) = v.get("model").and_then(Value::as_str) {
+            served = Some(m.to_string());
+            *served_seen.lock().unwrap() = served.clone();
+        }
+        if v.get("error").is_some() {
+            // An error object inside a 200 stream: NOT an HTTP status. Its
+            // content is server prose and is withheld.
+            return Err(HarnessError::provider_at(
+                "stream_error_event",
+                "stream_error",
+                "the provider sent an error event in the stream; its content is withheld",
+            ));
+        }
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
+            usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+        }
+        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(false);
+        };
+        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+            finish = Some(f.to_string());
+        }
+        let Some(delta) = choice.get("delta") else {
+            return Ok(false);
+        };
+        match delta.get("content") {
+            Some(Value::String(t)) if !t.is_empty() => {
+                content.push_str(t);
+                on_text(t);
+            }
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err(HarnessError::provider_at(
+                    "stream_parse",
+                    "malformed_response",
+                    "delta.content is not a string",
+                ))
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").filter(|t| !t.is_null()) {
+            let arr = tcs.as_array().ok_or_else(|| {
+                HarnessError::provider_at(
+                    "stream_parse",
+                    "malformed_response",
+                    "delta.tool_calls is not an array",
+                )
+            })?;
+            for (pos, tc) in arr.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                let pc = calls.entry(idx).or_default();
+                if let Some(id) = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    pc.id = Some(id.to_string());
+                }
+                if let Some(f) = tc.get("function") {
+                    if let Some(n) = f.get("name").and_then(Value::as_str) {
+                        pc.name.push_str(n);
+                    }
+                    match f.get("arguments") {
+                        Some(Value::String(a)) => pc.arguments.push_str(a),
+                        None | Some(Value::Null) => {}
+                        Some(other) => pc.arguments.push_str(&other.to_string()),
+                    }
+                }
+            }
+        }
+        Ok(false)
+    };
+    'read: loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                return Err(HarnessError::provider_at(
+                    "stream_read",
+                    "transport",
+                    transport_detail("reading the response stream failed", &e),
+                ))
+            }
+        };
+        total += chunk.len();
+        if total > max_response_bytes {
+            return Err(HarnessError::provider_at(
+                "response_too_large",
+                "response_too_large",
+                format!("model response exceeded {max_response_bytes} bytes"),
+            ));
+        }
+        pending.extend_from_slice(&chunk);
+        // Events end with a blank line ("\n\n" or "\r\n\r\n").
+        while let Some((end, sep)) = find_event_end(&pending) {
+            let event: Vec<u8> = pending.drain(..end + sep).collect();
+            let text = String::from_utf8_lossy(&event[..end]).into_owned();
+            let mut data = String::new();
+            for line in text.lines() {
+                if let Some(d) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(d.strip_prefix(' ').unwrap_or(d));
+                }
+            }
+            if !data.is_empty() && handle(&data)? {
+                done = true;
+                break 'read;
+            }
+        }
+    }
+    if !done && finish.is_none() {
+        return Err(HarnessError::provider_at(
+            "stream_incomplete",
+            "transport",
+            "the response stream ended before the message was complete (no finish_reason or [DONE]); nothing from it was executed",
+        ));
+    }
+    let mut tool_calls = vec![];
+    for (i, pc) in calls.into_values().enumerate() {
+        if pc.name.is_empty() {
+            return Err(HarnessError::provider_at(
+                "stream_parse",
+                "malformed_response",
+                format!("streamed tool_calls[{i}] lacks name"),
+            ));
+        }
+        tool_calls.push(ToolCall {
+            id: pc
+                .id
+                .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple())),
+            name: pc.name,
+            arguments: if pc.arguments.is_empty() {
+                "{}".into()
+            } else {
+                pc.arguments
+            },
+        });
+    }
+    Ok(ModelResponse {
+        content: (!content.is_empty()).then_some(content),
+        tool_calls,
+        finish_reason: finish,
+        usage,
+        served_model: served,
+    })
+}
+
+fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let a = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let b = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (x, y) => x.or(y),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_rejects_loaded_image_whose_hash_or_type_is_forged() {
+        let cfg: ProviderConfig =
+            toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nvision = true")
+                .unwrap();
+        let p = OpenAiCompat::from_config(&cfg).unwrap();
+        let data = b"\x89PNG\r\n\x1a\nxxxx".to_vec();
+        let mut image = crate::image::ImageRef::from_bytes(data, None, 1024).unwrap();
+        image.sha256 = "0".repeat(64);
+        let req = ModelRequest {
+            max_output_tokens: None,
+            messages: vec![Message::UserImages {
+                content: "inspect".into(),
+                images: vec![image],
+            }],
+            tools: vec![],
+            require_tool_call: false,
+            max_response_bytes: 32768,
+        };
+        assert!(p.build_body(&req).is_err());
+    }
+
+    #[test]
+    fn summary_cap_overrides_extras_and_cannot_add_tools() {
+        let cfg: ProviderConfig = toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nmax_completion_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'").unwrap();
+        let p = OpenAiCompat::from_config(&cfg).unwrap();
+        let req = ModelRequest {
+            max_output_tokens: Some(1024),
+            messages: vec![],
+            tools: vec![],
+            require_tool_call: false,
+            max_response_bytes: 32768,
+        };
+        let body = p.build_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["n"], 1);
+        for key in ["tools", "tool_choice", "functions", "max_completion_tokens"] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn required_tool_choice_is_explicit_and_default_body_is_unchanged() {
+        let cfg: ProviderConfig =
+            toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'").unwrap();
+        let mut p = OpenAiCompat::from_config(&cfg).unwrap();
+        let mut req = ModelRequest {
+            max_output_tokens: None,
+            messages: vec![Message::User {
+                content: "verify".into(),
+            }],
+            tools: vec![ToolDef {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type":"object"}),
+            }],
+            require_tool_call: false,
+            max_response_bytes: 1024,
+        };
+        let baseline = p.build_body(&req).unwrap();
+        assert_eq!(
+            baseline,
+            json!({"model":"test", "stream":false,
+            "messages":[{"role":"user","content":"verify"}],
+            "tools":[{"type":"function","function":{"name":"read_file","description":"read","parameters":{"type":"object"}}}]})
+        );
+        req.require_tool_call = true;
+        let mut required = baseline.clone();
+        required["tool_choice"] = json!("required");
+        assert_eq!(p.build_body(&req).unwrap(), required);
+        p.extra = Some(serde_json::from_value(json!({"tool_choice":"none"})).unwrap());
+        assert_eq!(
+            p.build_body(&req).unwrap(),
+            required,
+            "extras cannot downgrade required"
+        );
+        req.require_tool_call = false;
+        let mut optional = baseline;
+        optional["tool_choice"] = json!("none");
+        assert_eq!(
+            p.build_body(&req).unwrap(),
+            optional,
+            "default keeps existing extra-body semantics"
+        );
+    }
+
+    #[test]
+    fn served_model_containing_any_nonempty_configured_key_is_omitted() {
+        let cfg: ProviderConfig =
+            toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'").unwrap();
+        let mut p = OpenAiCompat::from_config(&cfg).unwrap();
+        let ok = |m: &str| ModelResponse {
+            content: None,
+            tool_calls: vec![],
+            finish_reason: None,
+            usage: Usage::default(),
+            served_model: Some(m.into()),
+        };
+        let err = |m: &str| {
+            HarnessError::provider_at("stream_error_event", "stream_error", "x")
+                .with_served_model(Some(m.into()))
+        };
+        let served = |e: HarnessError| match e {
+            HarnessError::Provider { facts, .. } => facts.and_then(|f| f.served_model),
+            _ => None,
+        };
+        for (key, bad) in [
+            ("a7Z", "a7Z"),
+            ("a7Z", "llama-a7Z-8b"),
+            ("Q", "Q"),
+            ("Q", "mQ-1"),
+            ("k9", "k9"),
+            ("k9", "org/k9-chat"),
+        ] {
+            p.api_key = Some(key.into());
+            assert_eq!(p.scrub_ok(ok(bad)).served_model, None, "{key} {bad}");
+            assert_eq!(served(p.scrub(err(bad))), None, "{key} {bad}");
+        }
+        // Plain ids without the key, and no key at all, are kept unchanged.
+        p.api_key = Some("a7Z".into());
+        assert_eq!(
+            p.scrub_ok(ok("fixture-served-model"))
+                .served_model
+                .as_deref(),
+            Some("fixture-served-model")
+        );
+        assert_eq!(
+            served(p.scrub(err("fixture-served-model"))).as_deref(),
+            Some("fixture-served-model")
+        );
+        p.api_key = None;
+        assert_eq!(p.scrub_ok(ok("a7Z")).served_model.as_deref(), Some("a7Z"));
+        assert_eq!(served(p.scrub(err("a7Z"))).as_deref(), Some("a7Z"));
+    }
+}
+
+/// Adapter-authored transport detail: what failed, reqwest's error class and
+/// the underlying I/O error kind. reqwest's display text (which embeds the
+/// request URL) is never used.
+pub(super) fn transport_detail(what: &str, e: &reqwest::Error) -> String {
+    let class = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_decode() {
+        "decode"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "other"
+    };
+    let mut io = None;
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        if let Some(x) = s.downcast_ref::<std::io::Error>() {
+            io = Some(x.kind());
+            break;
+        }
+        src = s.source();
+    }
+    match io {
+        Some(k) => format!("{what} ({class} error, io: {k:?})"),
+        None => format!("{what} ({class} error)"),
+    }
+}
+
+/// serde_json's category and position only (no input excerpt).
+pub(super) fn json_error_position(e: &serde_json::Error) -> String {
+    format!(
+        "{:?} error at line {} column {}",
+        e.classify(),
+        e.line(),
+        e.column()
+    )
+}
+
+pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> {
+    let v: Value = serde_json::from_slice(buf).map_err(|e| {
+        HarnessError::provider(
+            "malformed_response",
+            format!("not JSON: {}", json_error_position(&e)),
+        )
+    })?;
+    let choice = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .ok_or_else(|| HarnessError::provider("malformed_response", "missing choices[0]"))?;
+    let msg = choice
+        .get("message")
+        .filter(|m| m.is_object())
+        .ok_or_else(|| {
+            HarnessError::provider("malformed_response", "missing choices[0].message")
+        })?;
+    let content = match msg.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(HarnessError::provider(
+                "malformed_response",
+                "message.content is not a string",
+            ))
+        }
+    };
+    let mut calls = vec![];
+    match msg.get("tool_calls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for (i, c) in arr.iter().enumerate() {
+                let f = c.get("function").ok_or_else(|| {
+                    HarnessError::provider(
+                        "malformed_response",
+                        format!("tool_calls[{i}] lacks function"),
+                    )
+                })?;
+                let name = f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| {
+                        HarnessError::provider(
+                            "malformed_response",
+                            format!("tool_calls[{i}] lacks name"),
+                        )
+                    })?
+                    .to_string();
+                let arguments = match f.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => "{}".to_string(),
+                    Some(other) => other.to_string(),
+                };
+                let id = c
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+                calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+        Some(_) => {
+            return Err(HarnessError::provider(
+                "malformed_response",
+                "tool_calls is not an array",
+            ))
+        }
+    }
+    let usage = v.get("usage");
+    Ok(ModelResponse {
+        content,
+        tool_calls: calls,
+        finish_reason: choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        usage: Usage {
+            prompt_tokens: usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_u64),
+            completion_tokens: usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_u64),
+        },
+        served_model: v.get("model").and_then(Value::as_str).map(str::to_string),
+    })
+}

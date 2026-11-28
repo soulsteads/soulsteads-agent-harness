@@ -1,0 +1,163 @@
+# Example agent config (loaded by a test: tests/example_config.rs). Placeholders only: supply real
+# endpoints via config outside source control or via the environment variable named in base_url_env.
+# See docs/OPERATIONS.md for configuration boundaries. Unknown keys are
+# errors. Use absolute workspace and command paths. Instruction files and skill roots may be relative to this file.
+
+[agent]
+id = "scribe"                      # [a-z0-9_-]{1,64}; scopes sessions (agents/<id>/sessions)
+instructions = "You are a careful assistant. Use tools to act; never claim an action you did not perform."
+# instructions_files = ["AGENT.md"]  # relative to this file, max 64 KiB each
+
+[provider]
+kind = "openai-compat"             # use "openai-responses" only for the opt-in Responses path
+base_url_env = "HARNESS_BASE_URL"  # or base_url = "http://HOST:PORT/v1"
+model = "MODEL_ID"                 # required; never defaulted or substituted
+# api_key_env = "HARNESS_API_KEY"  # optional; if named it must be set
+# temperature = 0.0
+# max_tokens = 1024
+# connect_timeout_secs = 10
+# stream = false                   # true: SSE streaming, `assistant_delta` events / ACP chunks
+# vision = false                   # true: declare OpenAI-compatible image_url support for run --image and ACP inline images
+# [provider.extra_body]            # merged into each request (server-specific knobs)
+# chat_template_kwargs = { enable_thinking = false }
+
+[limits]                           # defaults shown
+max_turns = 16
+max_tool_calls = 64
+deadline_secs = 300
+max_model_response_bytes = 1048576
+tool_output_max_bytes = 32768
+max_write_bytes = 1048576
+max_acp_sessions = 16              # sessions per ACP connection (at most one active prompt each)
+mcp_connect_timeout_secs = 30
+mcp_call_timeout_secs = 60
+mcp_max_tools_per_server = 64
+mcp_max_list_pages = 16
+mcp_max_description_bytes = 2048
+mcp_max_schema_bytes = 16384
+mcp_max_result_bytes = 262144
+skills_max_skills = 64
+skills_max_skill_md_bytes = 65536
+skills_max_resource_bytes = 65536
+skills_max_catalog_bytes = 8192
+skills_max_package_files = 256
+skills_max_package_depth = 6
+skills_max_root_entries = 256
+max_context_bytes = 0              # 0 = off (default); e.g. 393216 bounds each agent model request (oldest tool results elided, request only; still too large = not sent, limit_exceeded)
+auto_compact_bytes = 0             # 0 = off (default); nonzero sets the byte threshold for automatic compaction at eligible resume and tool-round checkpoints
+# max_image_bytes = 4194304        # decoded bytes per image; ACP also has a 4 MiB serialized frame limit
+# max_images_per_message = 4       # CLI and ACP attachment count; provider image parts also have a 24 MiB request cap
+max_session_tokens = 0             # 0 = off; pre-request threshold on reported session tokens. An admitted response can cross it. Unverifiable usage blocks the next request.
+
+[grants]
+workspace = "/path/to/workspace"   # file tools resolve beneath this directory (NOT an OS sandbox)
+tools = ["read_file", "write_file", "list_dir"]
+# Coding tools (granted explicitly): "edit_file", "search_files", and "run_command" (needs [commands]).
+# Per-tool approval: allow (default) | ask | deny. `ask` needs an approver: the ACP client
+# (session/request_permission) or `run --approve-ask`; with none it is denied (fail closed).
+approval = { write_file = "ask" }
+
+# Agent Skills: explicit per-agent roots ONLY (each subdirectory with a SKILL.md is a skill; nothing
+# else is scanned, no home-directory or network lookup). Skills are untrusted procedural context and
+# grant nothing; `allowed-tools` is recorded as declared metadata only. Bundled scripts are never run.
+[skills]
+roots = ["skills"]                 # relative to this file; a missing root is a diagnostic, not an error
+approval = "allow"                 # allow (default) | ask | deny (deny = skills not offered at all)
+
+# ACP clients may supply stdio MCP servers on new/load/resume only if you opt in (their tools always `ask`).
+[acp]
+client_mcp_servers = "deny"        # "deny" (default) | "allow"
+steering = false                   # opt-in same-connection corrections
+
+# A2A server (declared subset): OFF unless enabled here AND started with `a2a serve`.
+# Loopback only (a non-loopback bind is refused); every task operation needs the bearer
+# token held in the environment variable NAMED by token_env (never put the token here).
+[a2a]
+enabled = false
+bind = "127.0.0.1:8470"
+# token_env = "SOULSTEADS_A2A_TOKEN"   # required when enabled; value >= 32 visible ASCII characters
+# description = "Optional card description"
+max_body_bytes = 1048576
+max_message_bytes = 262144
+max_concurrent_tasks = 4
+max_tasks_retained = 256
+max_contexts = 1000
+max_streams = 8
+request_timeout_secs = 120
+
+# MCP CLIENT servers (the harness is not an MCP server). A stdio server is an arbitrary
+# subprocess with your OS privileges: NOT sandboxed. Its environment is EMPTY except env_pass/env.
+# Uncomment one or more blocks; they are validated by a test when uncommented.
+# @mcp-example-begin
+# [[mcp_servers]]
+# name = "fs"                         # [a-z0-9-]{1,24}; tools appear as mcp__fs__<tool>
+# transport = "stdio"
+# command = "/usr/bin/node"
+# args = ["/opt/mcp/server-filesystem/dist/index.js", "/srv/scratch"]
+# env_pass = ["PATH"]                 # names of harness env vars copied to the child
+# cwd = "/srv/scratch"                # default: the agent workspace, else the config dir
+# default_approval = "deny"           # allow | ask | deny for unlisted tools (default deny)
+# [mcp_servers.env]                   # literal, NON-secret values only (they are fingerprinted into the journal)
+# LOG_LEVEL = "warn"
+# [mcp_servers.tools]
+# read_text_file = "allow"
+# write_file = "ask"
+#
+# [[mcp_servers]]
+# name = "web"
+# transport = "http"                  # Streamable HTTP; plain http:// only to a loopback host
+# url = "http://127.0.0.1:8931/mcp"
+# header_name = "Authorization"       # optional (default Authorization)
+# header_value_env = "WEB_MCP_AUTH"   # the VALUE comes from this env var
+# [mcp_servers.tools]
+# get-sum = "allow"
+#
+# [[mcp_servers]]
+# name = "secure"
+# transport = "http"
+# url = "https://mcp.internal.example/mcp"
+# ca_file = "certs/internal-ca.pem"   # trust ONLY this CA for this server (relative to this file)
+# header_value_env = "SECURE_MCP_AUTH"
+# default_approval = "ask"
+# @mcp-example-end
+
+# run_command (only when "run_command" is in grants.tools): allowlisted argv, NO shell.
+# `sandbox` has NO default: "landlock" = kernel-enforced (writes only beneath the workspace and
+# `writable`; TCP denied unless network = true; reads and UDP are NOT confined; refused where the
+# kernel lacks Landlock ABI >= 4), "none" = trusted and UNCONFINED (full OS privileges). Allowing a
+# build tool or interpreter allows whatever code it runs. Default approval for run_command: "ask".
+# @commands-example-begin
+# [commands]
+# sandbox = "landlock"
+# allow = [["cargo", "test"], ["cargo", "fmt"], ["cargo", "build"], ["python3", "-m", "pytest"]]
+# timeout_secs = 120                  # default and maximum per command; the process group is killed
+# max_output_bytes = 16384            # per stream (head + tail kept)
+# env_pass = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"]
+# env = { CARGO_TARGET_DIR = "/srv/build/target", TMPDIR = "/srv/build/tmp" }
+# writable = ["/srv/build"]           # landlock only: extra writable directories (must exist)
+# network = false                     # landlock only
+# @commands-example-end
+
+# before_tool (opt-in): require approval for mutating tools and deny MCP tool calls.
+# [hooks.before_tool]
+# mutating = "ask"
+# unknown = "deny"
+# read_only = "ask"  # optional; leave commented to keep read approvals unchanged
+
+# before_stop completion check (opt-in; the checker uses the same provider and has NO tools).
+# It runs only when the agent proposes to finish, and judges the task's acceptance criteria
+# against actual tool evidence. See docs/OPERATIONS.md for checker limits.
+# @before-stop-example-begin
+# [hooks.before_stop]
+# enabled = true
+# prompt = "Check the original acceptance criteria against the actual tool evidence. Continue if implementation or verification remains unfinished and name the next concrete action. Report a blocker only when progress needs a permission, dependency or user decision."
+# max_checks = 4
+# max_continuations = 3
+# max_no_progress = 2
+# check_timeout_secs = 120
+# max_evidence_bytes = 49152
+# @before-stop-example-end
+# Optional: let the checker read the workspace itself (read-only; each tool must also be in
+# grants.tools). Adds to the example above inside [hooks.before_stop]:
+#   tools = ["read_file", "list_dir", "search_files"]
+#   max_check_tool_calls = 8

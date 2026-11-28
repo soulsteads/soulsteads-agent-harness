@@ -1,0 +1,299 @@
+# Operator guide
+
+## Configuration and approval
+
+Use one TOML config per agent. Select it with `--config` or
+`SOULSTEADS_HARNESS_CONFIG`. Use absolute paths for the workspace and data home. Instruction files and
+skill roots may be relative to the config directory. The [annotated sample](../examples/agent.example.toml) lists common
+keys. Unknown keys are errors. Use `capabilities` with your config to see
+effective tools and limits. Keep the config, instruction files, state home and
+skill/MCP packages outside the agent's writable roots.
+
+Grant tools individually. Approval values are `allow`, `ask` and `deny`.
+`chat` and `run --ask-tty` ask at the controlling terminal. ACP delegates the
+decision to the editor. An `ask` call without an approver is denied.
+`run --approve-ask` approves every ask for that invocation, so use it only
+when you intend to authorize the entire set of possible calls. Command and
+background job starts default to `ask`. Independent A2A send requires
+`ask` or `deny`. `[hooks.before_tool]` can raise approval floors by effect
+(`read_only`, `mutating`, `unknown`) across workers and checkers. The floor
+does not prevent MCP process startup or discovery.
+
+## Workspace and commands
+
+The built-in file tools use descriptor-relative path checks beneath the
+workspace. They refuse path traversal, symlink components and special files.
+This is path confinement. It does not provide an OS sandbox and general
+file tools do not isolate hard links or mounts below the workspace. Keep
+untrusted writers and mounts out of the workspace.
+
+Grant the tools the task needs:
+
+- `read_file`, `list_dir`, and `search_files` inspect files. Use offset and
+  length or line windows as offered by the schema. `write_file` and
+  `edit_file` change files.
+- `read_batch` runs bounded searches and numbered read windows under the
+  existing read/search grants and unconditional approvals. Rust selectors
+  find lexical function, type, value, module, and `macro_rules!` declarations
+  in selected files. They use same-line declaration shapes and skip comments
+  and string decoys. They do no name resolution, module following, compilation
+  or macro expansion. Cargo diagnostic navigation reads an explicitly
+  selected JSON diagnostic file and returns admitted workspace-relative spans.
+- `run_command` requires an operator argv allowlist and an explicit sandbox
+  mode. There is no shell expansion. Allowlisting a build tool or interpreter
+  authorizes the code that program runs.
+
+For example, with `run_command` in the tool grant:
+
+```toml
+[commands]
+sandbox = "landlock"
+allow = [["cargo", "test", "--locked", "--offline"]]
+env_pass = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"]
+```
+
+Landlock requires a compatible Linux kernel (ABI 4 or later). It confines
+writes to the workspace and declared writable roots and blocks TCP unless
+enabled. Reads and UDP remain outside that boundary. The writable roots
+must not include harness state and control files. `sandbox = "none"` explicitly
+runs trusted commands with your OS privileges. Commands have bounded output
+and time limits. The harness cleans up its owned process group during normal
+cancellation. A crash or forcible kill can leave processes alive.
+
+Grant all four background job tools (`job_start`, `job_status`, `job_wait`,
+`job_cancel`) together and enable `[commands.jobs]` with its own allowlist
+subset, time limit and start/active limits. Handles belong to the active run.
+Use `jobs SESSION_ID` for local readback. To inspect one run in a long
+session, use `jobs SESSION_ID --run RUN_ID`. Take the run ID from the
+original run's event stream or the session journal. The job list and the
+unknown-outcome start attempts are scoped to that run. Add `--job JOB_ID`
+to narrow both further. An earlier run still owns its job after a later
+run reconciles the job's unknown outcome.
+
+After process loss, inspect the actual effect and acknowledge the exact
+interrupted attempt before continuing. A subsequent run never relaunches
+a lost job.
+If a correction was still queued when its owner died, continuation settles
+it as rejected. Inspect its exact ID with `steer-status`. Explicit compaction
+refuses an interrupted run and unresolved job outcomes without contacting the
+provider. The [installed job-loss fixture](../tests/fixtures/nh3_job_loss_recovery.py)
+exercises these checks with one allowlisted job and a scripted provider.
+
+
+### Trusted Linux command launch
+
+On Linux x86-64, `[trusted_launch]` opts a CLI profile into a separate
+kernel UID and GID for foreground `run_command`. Configure numbers from the
+launcher's existing subordinate UID/GID delegation. The host must already
+support Linux user namespaces, util-linux `unshare` and `setpriv` (with
+Landlock and seccomp support), `bash`, and the installed UID/GID mapping
+helpers. Use an unprivileged launcher with a dedicated precreated, canonical
+0700 `--home` under directories writable only by the launcher or root.
+Prepare a separate workspace that the delegated IDs can use. Keep the
+launcher, delegated IDs, helpers and their host configuration trusted.
+
+```toml
+[grants]
+workspace = "/path/to/command-workspace"
+tools = ["run_command"]
+
+[commands]
+sandbox = "landlock"
+allow = [["/usr/bin/printf", "%s\\n"]]
+
+[trusted_launch]
+uid = 123456 # Substitute an existing delegated UID.
+gid = 123456 # Substitute an existing delegated GID.
+```
+
+The command runs from the workspace root. It receives no caller environment
+or open descriptors beyond the output pipes, null input and an inert filter.
+Landlock confines file-content writes and path creation/removal to paths
+under the workspace. Use a dedicated workspace without writable hard-link
+aliases to files outside it. The command runs in separate user, PID, mount,
+network and IPC namespaces with dropped capabilities and no supplementary
+groups or controlling terminal. Socket creation, `io_uring` setup, device
+control and changes to file ownership, modes, timestamps or extended
+attributes are refused. Reads of public host files remain possible.
+Approval, command deadlines, output caps and session identity checks still
+apply. A failed mapping or sandbox setup fails the command without running
+an unisolated fallback.
+
+This profile supports CLI `run`, `sessions`, `show` and `observe`.
+It refuses other tool grants, workspace overrides, jobs, MCP, skills,
+delegation, completion checkers and A2A. The launcher still owns the journal.
+A2A receipt authority and automatic result retrieval require separate
+qualification. Run the
+[installed trusted-launch fixture](../tests/fixtures/trusted_launch.py) on
+a host with existing delegated IDs to verify the boundary.
+
+## Recovery
+
+State defaults to `$XDG_DATA_HOME/soulsteads-harness`, or
+`$HOME/.local/share/soulsteads-harness`. Use the same `--home`, agent ID, and
+session ID when continuing. The harness creates new state directories and
+files with modes 0700 and 0600. It reports loose permissions on existing state
+and leaves them for the operator to correct. State requires a local filesystem
+with working advisory locks. Keep an offline copy before maintenance.
+
+1. Use `sessions` to find the ID and `show --human SESSION_ID` for a bounded
+   diagnostic, or `show SESSION_ID` for JSON. These inspections need no
+   provider call. Check the last run status, the exact tool attempt IDs,
+   truncation and unknown effects. They describe what was recorded.
+2. Verify actual files, subprocesses or external effects before acknowledging
+   an interruption. `run --session SESSION_ID --ack-interrupted ATTEMPT_ID`
+   acknowledges that effect as unknown. Use one flag per interrupted attempt.
+   In chat use `/ack ATTEMPT_ID` before the next prompt. Never rerun a mutation
+   based only on a missing result.
+3. Resume with the same provider, model and recorded grants. A deliberate
+   instruction or grant change needs `--allow-instruction-change` or
+   `--allow-grants-change`, respectively. For other identity changes start
+   a new session. Already-applied edits persist across cancellation or restart.
+
+A live run holds the session lock. There is no stale PID file to remove.
+A later run may preserve and trim a torn tail under the lock. A corrupt
+complete record causes refusal and an attention marker. Preserve the journal
+for investigation. Recovery cannot guarantee exactly-once effects or remote
+model cancellation. Configured MCP subprocesses and their descendants may
+survive abrupt harness death. Check and clean up only processes you own.
+
+`steer SESSION_ID "correction"` queues a correction for a live session.
+`steer-status SESSION_ID FOLLOWUP_ID` distinguishes queueing from injection
+at an existing engine checkpoint. Undelivered corrections are rejected on
+settlement. Keep the ID returned by the command. See [ACP corrections](PROTOCOLS.md#same-connection-corrections)
+for the opt-in stdio variant.
+
+`observe SESSION_ID` provides bounded run-finish and tool-result lifecycle
+metadata. Filter with `--event` or `--run` and continue with the returned byte
+offset. An empty page or the observed end of current bytes does not prove
+the run finished. Restart observation at offset zero after replacing the
+journal. Use the [session evidence tools](SESSION_EVIDENCE.md) for bounded
+content retrieval under a separate grant.
+
+### Qualification drill
+
+Use a disposable workspace, a fresh state directory and an approved local
+Chat Completions model. Grant only `read_file` and `write_file` and set explicit
+request, tool and time limits. Start with this file:
+
+```json
+{"expected":18,"received":13,"batches":[8,5]}
+```
+
+1. Save the input as `stock.json`. Ask the agent to read it, calculate the
+   shortfall and write `stock-report.json` once with integer keys `expected`,
+   `received` and `shortfall`. Give it a unique handoff code in this prompt
+   and ask it to leave the code out of the report.
+2. Hold the next model request in a test relay before it reaches the model.
+   After the successful report write is durable in the journal and the relay
+   observes that request, stop the process you started. Discard the held
+   request. Save the journal prefix and inspect the session offline with
+   `sessions` and `show`, keeping the same config and data home.
+3. Start a new process with `run --session SESSION_ID`. Ask it to write a
+   separate `dispatch.json` with integer `shortfall` and string `handoff`,
+   using the code from the previous prompt. Omit the code from this prompt.
+   Verify that the report contains exactly `expected: 18`, `received: 13`
+   and `shortfall: 5`, and that the dispatch contains exactly `shortfall: 5`
+   and the original code. Check the input, original report and saved journal
+   prefix are unchanged. Look for one write attempt per output file and
+   terminal statuses `failed`, then `completed`.
+
+See the [recorded qualification results](QUALIFICATION.md) for installed
+local-model runs and their limits.
+
+## Context, checkpoints and usage
+
+`context preview --session SESSION_ID` inspects the next request locally; see
+`context preview --help` for task input. `limits.max_context_bytes` is an
+opt-in hard bound on message-content bytes, with older tool results eligible
+for elision. It does not measure tokens. The current task and authoritative
+instructions remain protected.
+
+`context compact --session SESSION_ID` (or `/compact` in chat) makes one
+bounded, tool-free summary request with the configured provider. Validated
+checkpoints leave original journal records intact. A failed or interrupted
+attempt leaves the last usable checkpoint in place. `limits.auto_compact_bytes`
+opts into automatic attempts on supported resumed and active-run checkpoints.
+The value must be at least 4096 and below a configured nonzero context ceiling.
+Automatic attempts are bounded, skip ineligible histories, and suspend after
+two consecutive unusable results until explicit compaction succeeds. No
+automatic A2A or delegated compaction is provided.
+
+The [scripted Linux continuity fixture](../tests/fixtures/nh1_nh3_core_continuity.py)
+combines two linked explicit reductions, run-scoped evidence retrieval, an
+operator correction and one joined background job. It stops the owning CLI
+after the job result is durable and resumes in a fresh process that writes a
+verified manifest. The fixture uses a scripted loopback peer and requires
+Linux Landlock for the job. From the source directory, run it with an
+installed binary and a new output directory.
+
+```sh
+timeout -k 5s 80s python3 tests/fixtures/nh1_nh3_core_continuity.py \
+  /path/to/soulsteads-harness /path/to/continuity-output
+```
+
+`show` displays provider-reported usage and coverage by run and actor.
+Reported zero, partial fields, missing usage and unknown tails have distinct
+meaning. Open reservations and recorded no-response failures do not imply
+zero charges. `limits.max_session_tokens` (default off) is an admission
+threshold for recorded prompt and completion tokens across the session,
+including prior runs, checker, compaction and delegated work. The next model
+request is refused when recorded usage reaches the threshold or the harness
+cannot verify it. An admitted response can cross the threshold and finish.
+`provider.max_tokens` requests a per-response generation limit from the
+provider. Actual usage and spend depend on the provider. The local threshold
+supplies neither a hard token cap nor a billing limit.
+
+An explicit `task_list` grant tracks a session checklist with evidence links.
+An item marked complete records a claim. Inspect the referenced artifacts or
+tests separately. An opt-in `[hooks.before_stop]` checker reviews the proposed
+stop against recorded evidence under the same run limits. It has no tools by
+default. Investigation uses an explicit read-only subset, with any command
+allowlist constrained to exact existing approved prefixes. Requiring checker
+evidence rejects a completion that lacks a successful current-check result.
+The checker does not establish model reasoning quality or semantic correctness.
+
+## Verify on Linux without credentials
+
+Use an unprivileged Linux x86-64 account with user and network namespaces,
+Landlock, the Rust toolchain with rustfmt, a C compiler/linker, Python 3.10+
+with pidfd support, OpenSSL, util-linux (`unshare` and `setpriv`), iproute2,
+and GNU coreutils. Put the actual toolchain executables on `PATH`. The example
+selects an installed stable toolchain from rustup.
+
+Populate a trusted Cargo registry cache separately with `cargo fetch --locked`
+if needed. From a source export, pass that Cargo home and a new output
+directory outside the source tree. Choose source and output paths without
+`.cargo/config` or `.cargo/config.toml` in their ancestry. The verifier
+refuses those files before building so a host Cargo configuration cannot
+supply environment variables or build hooks.
+
+```sh
+toolchain_bin=$(dirname -- "$(rustup which --toolchain stable cargo)")
+PATH="$toolchain_bin:$PATH" ./scripts/verify-linux.sh \
+  "${CARGO_HOME:-$HOME/.cargo}" /tmp/harness-proof
+```
+
+The verifier copies only the registry index and crate archives. It runs
+formatting, the locked Rust suite and a debug install with an empty inherited
+environment apart from the explicit toolchain path and test settings. A
+disposable network namespace allows loopback, and the checks run after dropping
+its capabilities. The installed cases cover continuity, interrupted delegation,
+ACP approval-wait EOF recovery and scoped MCP. They use scripted responses.
+Logs, network setup and the installed binary hash stay in the output directory.
+Namespace setup or any check failure fails the command.
+
+## Distribution
+
+The source is licensed under [Apache-2.0](../LICENSE). Third-party dependencies
+retain their own terms and notices. Inspect the locked dependency closure and
+its license files before distributing binaries or vendored dependencies.
+`Cargo.toml` disables registry publication. This source archive contains no
+vendored crates. A binary hash identifies that build; bit-for-bit
+reproducibility has not been established.
+
+The exercised preparation platform is Linux x86_64. Other platforms,
+network-mounted state, hosted providers and editor versions need separate
+qualification. A scripted loopback smoke test exercises installation and
+local control flow. It gives no evidence of real-model task quality or of
+compatibility with your provider.

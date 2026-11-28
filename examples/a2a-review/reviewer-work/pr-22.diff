@@ -1,0 +1,8 @@
+diff --git a/title.py b/title.py
+--- a/title.py
++++ b/title.py
+@@ -1,4 +1,2 @@
+ def normalized_title(title: str) -> str:
+-    if not title.strip():
+-        raise ValueError("Title is required")
+     return title.strip()

@@ -1,0 +1,1404 @@
+//! ACP (Agent Client Protocol, agentclientprotocol.com) agent surface over
+//! stdio. NOT the older Agent Communication Protocol.
+//!
+//! This is a thin protocol adapter: every prompt turn runs the same
+//! [`Engine::run`](crate::Engine::run) (same policy, journal, limits) as the
+//! CLI. ACP updates and the CLI's JSONL are two renderings of the same engine
+//! events (`events::Event`). stdout carries protocol frames only; logs go to
+//! stderr. Protocol/crate versions and the supported-method matrix are in
+//! `docs/PROTOCOLS.md`.
+
+use crate::config::{ClientMcpMode, Loaded, McpServerConfig, McpSource, McpTransport};
+use crate::engine::{RunOutcome, RunRequest, RunStatus};
+use crate::events::{Envelope, Event, EventSink, NullSink};
+use crate::journal::{valid_session_id, Record, SessionStore};
+use crate::policy::{ApprovalDecision, ApprovalRequest, Approver};
+use crate::{build_engine_with, connect_mcp, permitted_workspace, EngineOptions, HarnessError};
+use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as s;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::{Agent, Client};
+use async_trait::async_trait;
+use futures::{Sink, Stream};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+mod steering;
+
+/// Largest accepted protocol frame (one JSON-RPC line). A longer line closes
+/// the connection (the peer is told nothing: the frame cannot be trusted to
+/// have a usable id); it is not buffered beyond this bound.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Largest accepted prompt text after content blocks are joined.
+pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const INVENTORY_PAGE_SIZE: usize = 50;
+const INVENTORY_DIGEST_BYTES: usize = 32;
+const INVENTORY_CURSOR_BYTES: usize = INVENTORY_DIGEST_BYTES + 64;
+
+type Conn = ConnectionTo<Client>;
+
+struct Session {
+    workspace: PathBuf,
+    /// MCP servers the ACP client supplied for this session (stdio only), when
+    /// the operator enabled `acp.client_mcp_servers`. Every tool asks.
+    client_mcp: Vec<McpServerConfig>,
+    active: Mutex<Option<ActiveTurn>>,
+}
+
+struct ActiveTurn {
+    cancel: CancellationToken,
+    /// Published by this connection's event sink after inbox activation.
+    run_id: Option<String>,
+}
+
+struct Shared {
+    loaded: Arc<Loaded>,
+    home: PathBuf,
+    initialized: AtomicBool,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    runs: Mutex<tokio::task::JoinSet<()>>,
+    corrections: Mutex<steering::Corrections>,
+}
+
+fn rpc(mut e: acp::Error, msg: impl Into<String>, data: Value) -> acp::Error {
+    e.message = msg.into();
+    e.data = Some(data);
+    e
+}
+
+/// `-32002` resource not found (ACP: unknown / inactive session).
+fn not_found() -> acp::Error {
+    acp::Error::from(acp::ErrorCode::RESOURCE_NOT_FOUND)
+}
+
+fn invalid_params(msg: impl Into<String>) -> acp::Error {
+    rpc(acp::Error::invalid_params(), msg, json!({}))
+}
+
+fn inventory_scope(home: &Path, agent: &str, cwd: Option<&Path>) -> Sha256 {
+    let mut scope = Sha256::new();
+    scope.update(b"soulsteads/acp/session-list/v1");
+    let cwd = cwd.map_or(&[][..], |p| p.as_os_str().as_encoded_bytes());
+    for field in [home.as_os_str().as_encoded_bytes(), agent.as_bytes(), cwd] {
+        scope.update((field.len() as u64).to_be_bytes());
+        scope.update(field);
+    }
+    scope
+}
+
+fn inventory_digest(scope: &Sha256, anchor: &str) -> [u8; INVENTORY_DIGEST_BYTES] {
+    let mut digest = scope.clone();
+    digest.update(anchor.as_bytes());
+    digest.finalize().into()
+}
+
+/// Surface an engine/journal refusal as a protocol error. Refusals that mean
+/// "the operator must act" (interrupted effect, pinned provider/model/
+/// instructions/grants changed, locked, corrupt) are never auto-resolved.
+pub fn map_harness(e: &HarnessError) -> acp::Error {
+    let data = json!({"code": e.code(), "detail": e.to_string()});
+    match e {
+        HarnessError::SessionNotFound(_)
+        | HarnessError::SessionAgentMismatch
+        | HarnessError::SessionInvalid(_) => rpc(not_found(), "session not found", data),
+        HarnessError::Config(_)
+        | HarnessError::Unsupported(_)
+        | HarnessError::UnsupportedMedia(_)
+        | HarnessError::InvalidImage(_) => rpc(acp::Error::invalid_params(), e.to_string(), data),
+        HarnessError::InterruptedEffect(_)
+        | HarnessError::ProviderMismatch { .. }
+        | HarnessError::ModelMismatch { .. }
+        | HarnessError::InstructionsChanged { .. }
+        | HarnessError::GrantsChanged { .. }
+        | HarnessError::SessionLocked(_)
+        | HarnessError::UnknownAck(_) => rpc(acp::Error::invalid_request(), e.to_string(), data),
+        _ => rpc(acp::Error::internal_error(), e.to_string(), data),
+    }
+}
+
+fn text_block(t: impl Into<String>) -> s::ContentBlock {
+    s::ContentBlock::Text(s::TextContent::new(t))
+}
+
+fn tool_kind(name: &str) -> s::ToolKind {
+    match name {
+        "read_file" | "list_dir" | "skill_activate" | "skill_read" => s::ToolKind::Read,
+        "write_file" | "edit_file" => s::ToolKind::Edit,
+        "search_files" => s::ToolKind::Search,
+        "run_command" => s::ToolKind::Execute,
+        _ => s::ToolKind::Other,
+    }
+}
+
+fn tool_title(name: &str, args: &Value) -> String {
+    match name {
+        "run_command" | "search_files" => {
+            format!("{name} {}", crate::interactive::args_summary(name, args))
+        }
+        _ => match args.get("path").and_then(Value::as_str) {
+            Some(p) => format!("{name} {p}"),
+            None => name.to_string(),
+        },
+    }
+}
+
+fn status_for(result_status: &str) -> s::ToolCallStatus {
+    if result_status == "ok" {
+        s::ToolCallStatus::Completed
+    } else {
+        s::ToolCallStatus::Failed
+    }
+}
+
+fn tool_call_update(id: &str, fields: s::ToolCallUpdateFields) -> s::SessionUpdate {
+    s::SessionUpdate::ToolCallUpdate(s::ToolCallUpdate::new(id.to_string(), fields))
+}
+
+/// One tool result as the ACP projector sees it: identical whether it comes
+/// from a live engine event or from the journal on `session/load`.
+pub struct ResultView<'a> {
+    pub attempt_id: &'a str,
+    pub call_id: &'a str,
+    pub tool: &'a str,
+    pub status: &'a str,
+    pub output: &'a str,
+    pub truncated: bool,
+}
+
+/// THE result projector (live and replay). `status`/`content`/`rawOutput`
+/// keep their existing shape; the harness identity of the result is added
+/// under the ACP-reserved `_meta` extension key `soulsteads` (no new ACP
+/// field or method).
+pub fn result_update(r: &ResultView) -> s::SessionUpdate {
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "soulsteads".into(),
+        json!({"attempt_id": r.attempt_id, "call_id": r.call_id, "tool": r.tool,
+               "status": r.status, "truncated": r.truncated}),
+    );
+    s::SessionUpdate::ToolCallUpdate(
+        s::ToolCallUpdate::new(
+            r.attempt_id.to_string(),
+            s::ToolCallUpdateFields::new()
+                .status(status_for(r.status))
+                .content(vec![s::ToolCallContent::from(text_block(r.output))])
+                .raw_output(json!({"status": r.status, "output": r.output})),
+        )
+        .meta(meta),
+    )
+}
+
+/// Render one engine event as ACP session updates (possibly none). The same
+/// events the CLI prints as JSONL.
+pub fn updates_for(event: &Event) -> Vec<s::SessionUpdate> {
+    match event {
+        Event::GroupProgress { parent_attempt, group_id, status } => vec![tool_call_update(parent_attempt,
+            s::ToolCallUpdateFields::new().status(s::ToolCallStatus::InProgress)
+                .raw_output(json!({"group_id":group_id,"group_status":status,"joined_result_pending":true})))],
+        Event::ChildProgress { parent_attempt, task_id, child_session, status, group_id, role } => vec![tool_call_update(parent_attempt,
+            s::ToolCallUpdateFields::new().status(s::ToolCallStatus::InProgress)
+                .raw_output(json!({"group_id":group_id,"role":role,"task_id":task_id,"child_session":child_session,"child_status":status,"joined_result_pending":true})))],
+        // Streaming provider (`provider.stream = true`): each real fragment
+        // is one chunk (the sink then skips the complete message). Otherwise
+        // the whole message arrives at once and is sent as ONE chunk. No fake
+        // token streaming.
+        Event::AssistantDelta { text } if !text.is_empty() => {
+            vec![s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+                text_block(text.clone()),
+            ))]
+        }
+        Event::AssistantMessage {
+            content: Some(text),
+        } if !text.is_empty() => vec![s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+            text_block(text.clone()),
+        ))],
+        Event::ToolProposed {
+            attempt_id,
+            name,
+            arguments,
+            ..
+        } => vec![s::SessionUpdate::ToolCall(
+            s::ToolCall::new(attempt_id.clone(), tool_title(name, arguments))
+                .name(name.clone())
+                .kind(tool_kind(name))
+                .status(s::ToolCallStatus::Pending)
+                .raw_input(arguments.clone()),
+        )],
+        Event::ToolAttempt { attempt_id, .. } => vec![tool_call_update(
+            attempt_id,
+            s::ToolCallUpdateFields::new().status(s::ToolCallStatus::InProgress),
+        )],
+        Event::ToolResult {
+            attempt_id,
+            call_id,
+            name,
+            status,
+            output,
+            truncated,
+        } => vec![result_update(&ResultView {
+            attempt_id,
+            call_id,
+            tool: name,
+            status,
+            output,
+            truncated: *truncated,
+        })],
+        Event::ToolInterrupted {
+            attempt_id,
+            call_id,
+            name,
+            reason,
+        } => vec![result_update(&ResultView {
+            attempt_id,
+            call_id,
+            tool: name,
+            status: "interrupted",
+            output: &format!("interrupted ({reason}) while running: effect unknown, not replayed"),
+            truncated: false,
+        })],
+        _ => vec![],
+    }
+}
+
+/// Renders engine events as `session/update` notifications on the connection
+/// they belong to. Notifications and permission requests share one ordered
+/// outgoing queue, so a tool call is always announced before it is approved.
+struct AcpSink {
+    cx: Conn,
+    session_id: String,
+    /// Text of the current model response was already sent as streamed chunks.
+    streamed: std::sync::atomic::AtomicBool,
+    steering: Option<Arc<Session>>,
+}
+
+impl EventSink for AcpSink {
+    fn emit(&self, env: &Envelope) {
+        use std::sync::atomic::Ordering;
+        match &env.event {
+            Event::RunStarted { .. } | Event::RunFinished { .. } => {
+                if let Some(session) = &self.steering {
+                    if let Some(turn) = session.active.lock().unwrap().as_mut() {
+                        turn.run_id = match env.event {
+                            Event::RunStarted { .. } => env.run_id.clone(),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            Event::ModelRequest { .. } => self.streamed.store(false, Ordering::SeqCst),
+            Event::AssistantDelta { .. } => self.streamed.store(true, Ordering::SeqCst),
+            Event::AssistantMessage { .. } if self.streamed.load(Ordering::SeqCst) => return,
+            _ => {}
+        }
+        for u in updates_for(&env.event) {
+            let _ = self
+                .cx
+                .send_notification(s::SessionNotification::new(self.session_id.clone(), u));
+        }
+    }
+}
+
+/// Asks the ACP client (`session/request_permission`). Only `allow_once` and
+/// `reject_once` are offered: the harness persists no "always" grants. Anything
+/// that is not an explicit allow (reject, unknown option, client error,
+/// cancelled) is a real denial / cancellation.
+struct AcpApprover {
+    cx: Conn,
+}
+
+#[async_trait]
+impl Approver for AcpApprover {
+    async fn approve(&self, req: &ApprovalRequest, cancel: &CancellationToken) -> ApprovalDecision {
+        let fields = s::ToolCallUpdateFields::new()
+            .title(tool_title(&req.tool, &req.arguments))
+            .kind(tool_kind(&req.tool))
+            .status(s::ToolCallStatus::Pending)
+            .raw_input(req.arguments.clone());
+        let options = vec![
+            s::PermissionOption::new(
+                "allow",
+                format!("Allow {}", req.tool),
+                s::PermissionOptionKind::AllowOnce,
+            ),
+            s::PermissionOption::new(
+                "reject",
+                format!("Reject {}", req.tool),
+                s::PermissionOptionKind::RejectOnce,
+            ),
+        ];
+        let sent = self.cx.send_request(s::RequestPermissionRequest::new(
+            req.session_id.clone(),
+            s::ToolCallUpdate::new(req.attempt_id.clone(), fields),
+            options,
+        ));
+        let source = "acp_client".to_string();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ApprovalDecision::Cancelled { source },
+            r = sent.block_task() => match r {
+                // The SDK can report EOF here before serve() cancels active
+                // runs. End the turn before it can drain the correction inbox.
+                Err(e) if acp::is_incoming_transport_closed(&e) => {
+                    ApprovalDecision::Cancelled { source }
+                }
+                Err(e) => ApprovalDecision::Deny {
+                    source,
+                    reason: format!("permission request failed: {}", e.message),
+                },
+                Ok(resp) => match resp.outcome {
+                    s::RequestPermissionOutcome::Cancelled => ApprovalDecision::Cancelled { source },
+                    s::RequestPermissionOutcome::Selected(sel) if &*sel.option_id.0 == "allow" => {
+                        ApprovalDecision::Allow { source }
+                    }
+                    s::RequestPermissionOutcome::Selected(sel) => ApprovalDecision::Deny {
+                        source,
+                        reason: format!("client selected `{}`", sel.option_id.0),
+                    },
+                    _ => ApprovalDecision::Deny {
+                        source,
+                        reason: "unrecognised permission outcome".into(),
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Turn prompt content blocks into the task text. Baseline `text` and
+/// `resource_link` are supported (a link is passed to the model as a reference,
+/// not fetched). Image, audio and embedded resources are NOT advertised and are
+/// refused, never dropped. (Image blocks are accepted only by
+/// [`prompt_content`] when the agent declares vision.)
+pub fn prompt_text(blocks: &[s::ContentBlock]) -> Result<String, acp::Error> {
+    prompt_content(blocks, None).map(|(t, _)| t)
+}
+
+/// [`prompt_text`] plus images: with `images = Some(limits)` (the agent declares
+/// `provider.vision`), `image` blocks carrying base64 `data` become validated
+/// attachments of the turn's one user message, after its text. The `uri` of an
+/// image block is never fetched; a block without data is refused. Without
+/// `images` every image block is refused.
+pub fn prompt_content(
+    blocks: &[s::ContentBlock],
+    images: Option<&crate::config::Limits>,
+) -> Result<(String, Vec<crate::image::ImageRef>), acp::Error> {
+    if blocks.is_empty() {
+        return Err(invalid_params("prompt has no content blocks"));
+    }
+    let mut parts = vec![];
+    let mut attached: Vec<crate::image::ImageRef> = vec![];
+    for b in blocks {
+        match b {
+            s::ContentBlock::Text(t) => parts.push(t.text.clone()),
+            s::ContentBlock::ResourceLink(l) => {
+                parts.push(format!("[referenced resource: {} <{}>]", l.name, l.uri))
+            }
+            s::ContentBlock::Image(img) => {
+                let Some(lim) = images else {
+                    return Err(invalid_params(
+                        "image content is not supported (promptCapabilities.image=false)",
+                    ));
+                };
+                if attached.len() >= lim.max_images_per_message {
+                    return Err(invalid_params(format!(
+                        "more than limits.max_images_per_message={} images in one prompt",
+                        lim.max_images_per_message
+                    )));
+                }
+                if img.data.is_empty() {
+                    return Err(invalid_params(
+                        "an image block must carry base64 `data`; a `uri` is never fetched",
+                    ));
+                }
+                let bytes = crate::image::base64_decode(&img.data, lim.max_image_bytes)
+                    .map_err(|e| invalid_params(e.to_string()))?;
+                attached.push(
+                    crate::image::ImageRef::from_bytes(
+                        bytes,
+                        Some(&img.mime_type),
+                        lim.max_image_bytes,
+                    )
+                    .map_err(|e| invalid_params(e.to_string()))?,
+                );
+            }
+            s::ContentBlock::Audio(_) => {
+                return Err(invalid_params(
+                    "audio content is not supported (promptCapabilities.audio=false)",
+                ))
+            }
+            s::ContentBlock::Resource(_) => return Err(invalid_params(
+                "embedded resources are not supported (promptCapabilities.embeddedContext=false)",
+            )),
+            _ => return Err(invalid_params("unsupported content block type")),
+        }
+    }
+    let text = parts.join("\n");
+    if text.len() > MAX_PROMPT_BYTES {
+        return Err(invalid_params(format!(
+            "prompt exceeds {MAX_PROMPT_BYTES} bytes"
+        )));
+    }
+    Ok((text, attached))
+}
+
+/// Map an engine outcome to the prompt turn's result. Statuses without an ACP
+/// stop reason (`timed_out`, `failed`, `uncertain`) are protocol errors, not
+/// relabelled as a stop reason. The engine status is always in `_meta`.
+pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
+    let meta = |extra: &str| {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "soulsteads".into(),
+            json!({"status": o.status.as_str(), "reason": o.reason, "detail": extra,
+                   "turns": o.turns, "tool_calls": o.tool_calls, "run_id": o.run_id}),
+        );
+        m
+    };
+    let reason = o.reason.clone().unwrap_or_default();
+    let stop = match o.status {
+        RunStatus::Completed if reason.contains("finish_reason=length") => s::StopReason::MaxTokens,
+        RunStatus::Completed if reason.contains("finish_reason=content_filter") => {
+            s::StopReason::Refusal
+        }
+        RunStatus::Completed => s::StopReason::EndTurn,
+        RunStatus::Cancelled => s::StopReason::Cancelled,
+        // Refused before any model request: not a turn-request limit. The
+        // typed `context_limit` (numbers, remedy) is in the error data.
+        // A permanent session token ceiling is likewise not a retryable turn limit.
+        RunStatus::LimitExceeded
+            if matches!(
+                o.reason.as_deref(),
+                Some(
+                    "max_context_bytes" | "max_session_tokens" | "session_token_usage_unverifiable"
+                )
+            ) =>
+        {
+            return Err(rpc(
+                acp::Error::internal_error(),
+                format!(
+                    "run limit_exceeded: {}",
+                    o.error
+                        .as_ref()
+                        .and_then(|e| e["message"].as_str())
+                        .unwrap_or("limit refused before the next model request")
+                ),
+                json!({"status": o.status.as_str(), "reason": o.reason, "error": o.error,
+                       "run_id": o.run_id}),
+            ))
+        }
+        RunStatus::LimitExceeded => s::StopReason::MaxTurnRequests,
+        RunStatus::TimedOut | RunStatus::Failed | RunStatus::Uncertain | RunStatus::Blocked => {
+            return Err(rpc(
+                acp::Error::internal_error(),
+                format!("run {}: {reason}", o.status.as_str()),
+                json!({"status": o.status.as_str(), "reason": o.reason, "error": o.error,
+                       "run_id": o.run_id}),
+            ))
+        }
+    };
+    Ok(s::PromptResponse::new(stop).meta(meta("")))
+}
+
+/// Replay a journal as the updates `session/load` requires (history is sent
+/// before the response). `dangling` attempts are shown as failed/interrupted.
+pub fn replay_updates(records: &[Record], dangling: &[String]) -> Vec<s::SessionUpdate> {
+    let mut out = vec![];
+    // attempt id -> (provider call id, tool name), from the assistant messages.
+    let mut calls: std::collections::HashMap<&str, (&str, &str)> = Default::default();
+    for r in records {
+        if let Record::AssistantMessage {
+            tool_calls,
+            attempt_ids,
+            ..
+        } = r
+        {
+            for (c, aid) in tool_calls.iter().zip(attempt_ids) {
+                calls.insert(aid, (&c.id, &c.name));
+            }
+        }
+    }
+    let ident = |aid: &str| calls.get(aid).copied().unwrap_or(("", ""));
+    for r in records {
+        match r {
+            Record::UserMessage {
+                content, images, ..
+            } => out.push(s::SessionUpdate::UserMessageChunk(s::ContentChunk::new(
+                text_block(crate::image::with_placeholders(content.clone(), images)),
+            ))),
+            Record::AssistantMessage {
+                content,
+                tool_calls,
+                attempt_ids,
+                ..
+            } => {
+                if let Some(t) = content.as_ref().filter(|t| !t.is_empty()) {
+                    out.push(s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+                        text_block(t.clone()),
+                    )));
+                }
+                for (c, aid) in tool_calls.iter().zip(attempt_ids) {
+                    let args: Value = serde_json::from_str(&c.arguments)
+                        .unwrap_or(Value::String(c.arguments.clone()));
+                    out.push(s::SessionUpdate::ToolCall(
+                        s::ToolCall::new(aid.clone(), tool_title(&c.name, &args))
+                            .name(c.name.clone())
+                            .kind(tool_kind(&c.name))
+                            .status(s::ToolCallStatus::Pending)
+                            .raw_input(args),
+                    ));
+                }
+            }
+            Record::ToolAttempt { attempt_id, .. } => out.push(tool_call_update(
+                attempt_id,
+                s::ToolCallUpdateFields::new().status(s::ToolCallStatus::InProgress),
+            )),
+            Record::ToolResult {
+                attempt_id,
+                call_id,
+                status,
+                content,
+                truncated,
+                ..
+            } => out.push(result_update(&ResultView {
+                attempt_id,
+                call_id,
+                tool: ident(attempt_id).1,
+                status,
+                output: content,
+                truncated: *truncated,
+            })),
+            _ => {}
+        }
+    }
+    for aid in dangling {
+        let (call_id, tool) = ident(aid);
+        out.push(result_update(&ResultView {
+            attempt_id: aid,
+            call_id,
+            tool,
+            status: "interrupted",
+            output: "interrupted before a result was recorded: effect unknown, not replayed",
+            truncated: false,
+        }));
+    }
+    out
+}
+
+impl Shared {
+    fn require_init(&self) -> Result<(), acp::Error> {
+        if self.initialized.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(rpc(
+                acp::Error::invalid_request(),
+                "initialize must be called first",
+                json!({}),
+            ))
+        }
+    }
+
+    /// Convert the ACP `mcpServers` of a session request. Empty is always fine.
+    /// Otherwise the operator must have set `acp.client_mcp_servers = "allow"`;
+    /// only stdio (the transport ACP v1 requires of all agents) is accepted and
+    /// every tool of these servers is forced to `ask`.
+    fn client_mcp(&self, servers: &[s::McpServer]) -> Result<Vec<McpServerConfig>, acp::Error> {
+        if servers.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.loaded.config.acp.client_mcp_servers != ClientMcpMode::Allow {
+            return Err(invalid_params(
+                "client-supplied MCP servers are disabled by the operator (acp.client_mcp_servers = \"deny\"). ACP v1 says all agents MUST support stdio MCP servers; this agent supports them only when the operator sets acp.client_mcp_servers = \"allow\" because a client-supplied server is an arbitrary command run with the operator's privileges. Retry with an empty mcpServers",
+            ));
+        }
+        if servers.len() > 8 {
+            return Err(invalid_params(
+                "at most 8 client-supplied MCP servers per session",
+            ));
+        }
+        let mut out: Vec<McpServerConfig> = vec![];
+        for srv in servers {
+            let s::McpServer::Stdio(st) = srv else {
+                return Err(invalid_params(
+                    "only stdio MCP servers are supported (mcpCapabilities.http=false, sse=false)",
+                ));
+            };
+            if !st.command.is_absolute() {
+                return Err(invalid_params(
+                    "MCP stdio command must be an absolute path (ACP v1)",
+                ));
+            }
+            let cfg = McpServerConfig {
+                name: st.name.clone(),
+                transport: McpTransport::Stdio,
+                command: Some(st.command.to_string_lossy().into_owned()),
+                args: st.args.clone(),
+                env_pass: vec![],
+                env: st
+                    .env
+                    .iter()
+                    .map(|e| (e.name.clone(), e.value.clone()))
+                    .collect(),
+                cwd: None,
+                url: None,
+                header_name: None,
+                header_value_env: None,
+                ca_file: None,
+                default_approval: crate::policy::ApprovalMode::Ask,
+                tools: Default::default(),
+                source: McpSource::AcpClient,
+                require_single_link: false, // set by effective_mcp_configs
+            };
+            cfg.validate().map_err(|e| invalid_params(e.to_string()))?;
+            if self
+                .loaded
+                .config
+                .mcp_servers
+                .iter()
+                .chain(out.iter())
+                .any(|m| m.name == cfg.name)
+            {
+                return Err(invalid_params(format!(
+                    "MCP server name `{}` collides with another configured server",
+                    cfg.name
+                )));
+            }
+            out.push(cfg);
+        }
+        Ok(out)
+    }
+
+    fn check_session_params(
+        &self,
+        cwd: &std::path::Path,
+        additional: &[PathBuf],
+        mcp: &[s::McpServer],
+        system_prompt: bool,
+    ) -> Result<(PathBuf, Vec<McpServerConfig>), acp::Error> {
+        if !additional.is_empty() {
+            return Err(invalid_params(
+                "additionalDirectories is not supported; the workspace is bound to cwd within the operator's config",
+            ));
+        }
+        let client = self.client_mcp(mcp)?;
+        if system_prompt {
+            return Err(invalid_params(
+                "systemPrompt is not supported; instructions come from the operator's config",
+            ));
+        }
+        let ws = permitted_workspace(&self.loaded, cwd).map_err(|e| map_harness(&e))?;
+        Ok((ws, client))
+    }
+
+    /// Reserve a slot in ONE critical section: check the cap and insert. A
+    /// session this connection already holds is not new (returns false). The
+    /// caller must `release` the key if the rest of setup fails.
+    fn reserve(&self, key: &str, session: Arc<Session>) -> Result<bool, acp::Error> {
+        let max = self.loaded.config.limits.max_acp_sessions;
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.contains_key(key) {
+            return Ok(false);
+        }
+        if sessions.len() >= max {
+            return Err(rpc(
+                acp::Error::invalid_request(),
+                format!("session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); slots are held until the connection closes"),
+                json!({"limit": max}),
+            ));
+        }
+        sessions.insert(key.to_string(), session);
+        Ok(true)
+    }
+
+    fn release(&self, key: &str) {
+        self.sessions.lock().unwrap().remove(key);
+    }
+
+    fn engine_for(
+        &self,
+        workspace: &std::path::Path,
+        client_mcp: &[McpServerConfig],
+        sink: Arc<dyn EventSink>,
+        approver: Option<Arc<dyn Approver>>,
+        mcp: Option<Arc<crate::mcp::McpHost>>,
+    ) -> Result<crate::Engine, acp::Error> {
+        build_engine_with(
+            &self.loaded,
+            &self.home,
+            sink,
+            EngineOptions {
+                workspace: Some(workspace.to_path_buf()),
+                approver,
+                client_mcp: client_mcp.to_vec(),
+                mcp,
+            },
+        )
+        .map_err(|e| map_harness(&e))
+    }
+
+    fn new_session(&self, req: &s::NewSessionRequest) -> Result<s::NewSessionResponse, acp::Error> {
+        self.require_init()?;
+        let (ws, client) = self.check_session_params(
+            &req.cwd,
+            &req.additional_directories,
+            &req.mcp_servers,
+            req.system_prompt.is_some(),
+        )?;
+        let session = |ws: &PathBuf, client: &Vec<McpServerConfig>| {
+            Arc::new(Session {
+                workspace: ws.clone(),
+                client_mcp: client.clone(),
+                active: Mutex::new(None),
+            })
+        };
+        // Reserve the slot (check + insert in one critical section) under a
+        // placeholder key, then swap in the real id.
+        let placeholder = format!("pending-{}", uuid::Uuid::new_v4());
+        self.reserve(&placeholder, session(&ws, &client))?;
+        let created = self
+            .engine_for(&ws, &client, Arc::new(NullSink), None, None)
+            .and_then(|e| e.create_session().map_err(|e| map_harness(&e)));
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.remove(&placeholder);
+        let id = created?;
+        sessions.insert(id.clone(), session(&ws, &client));
+        Ok(s::NewSessionResponse::new(id))
+    }
+
+    /// Read-only inventory of this agent's journals, never session admission.
+    /// A listing is advisory: load/prompt still enforce grants, pins and effects.
+    fn list_sessions(
+        &self,
+        req: &s::ListSessionsRequest,
+    ) -> Result<s::ListSessionsResponse, acp::Error> {
+        self.require_init()?;
+        let bad_cursor = || invalid_params("invalid session/list cursor");
+        let cursor = req
+            .cursor
+            .as_deref()
+            .map(|cursor| {
+                if cursor.len() > INVENTORY_CURSOR_BYTES.div_ceil(3) * 4 {
+                    return Err(bad_cursor());
+                }
+                crate::image::base64_decode(cursor, INVENTORY_CURSOR_BYTES)
+                    .map_err(|_| bad_cursor())
+            })
+            .transpose()?;
+        let filter = req
+            .cwd
+            .as_deref()
+            .map(|cwd| permitted_workspace(&self.loaded, cwd))
+            .transpose()
+            .map_err(|e| map_harness(&e))?;
+        // Resolve the operator's home once and use the same path for both
+        // cursor scope and store access, including when --home is an alias.
+        let home = match self.home.canonicalize() {
+            Ok(home) => home,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return if cursor.is_some() {
+                    Err(bad_cursor())
+                } else {
+                    Ok(s::ListSessionsResponse::new(vec![]))
+                };
+            }
+            Err(e) => return Err(map_harness(&e.into())),
+        };
+        let agent = &self.loaded.config.agent.id;
+        let scope = inventory_scope(&home, agent, filter.as_deref());
+        // A cursor supplies a sort boundary only. Do not look up its anchor
+        // or use it as a path: every returned row passes the existing checks.
+        let anchor = cursor
+            .as_deref()
+            .map(|cursor| {
+                let (digest, anchor) = cursor
+                    .split_at_checked(INVENTORY_DIGEST_BYTES)
+                    .ok_or_else(bad_cursor)?;
+                let anchor = std::str::from_utf8(anchor)
+                    .ok()
+                    .filter(|id| valid_session_id(id))
+                    .ok_or_else(bad_cursor)?;
+                if digest != inventory_digest(&scope, anchor) {
+                    return Err(bad_cursor());
+                }
+                Ok(anchor)
+            })
+            .transpose()?;
+        let store = SessionStore::new(&home, agent);
+        let names = store.list().map_err(|e| map_harness(&e))?;
+        let start = anchor.map_or(0, |anchor| {
+            names.partition_point(|sid| sid.as_str() <= anchor)
+        });
+        let mut sessions: Vec<s::SessionInfo> = Vec::with_capacity(INVENTORY_PAGE_SIZE);
+        for sid in &names[start..] {
+            // No exclusive lock, repair, engine construction or MCP connection.
+            // Unreadable/corrupt/foreign entries cannot become SessionInfo.
+            let state = match store.inspect(sid) {
+                Ok(state) => state,
+                Err(e) => {
+                    eprintln!("acp: session/list skipped journal: {}", e.code());
+                    continue;
+                }
+            };
+            if !state.grants_recorded || state.torn_tail.is_some() {
+                continue;
+            }
+            let Some(recorded) = state.grants_workspace.as_deref() else {
+                continue; // No recorded cwd: never invent one from the config.
+            };
+            let Ok(cwd) = permitted_workspace(&self.loaded, Path::new(recorded)) else {
+                continue;
+            };
+            // A changed symlink must not retarget a recorded workspace.
+            if cwd != Path::new(recorded) || filter.as_ref().is_some_and(|wanted| wanted != &cwd) {
+                continue;
+            }
+            match store.writer_live(sid) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    eprintln!("acp: session/list skipped lock: {}", e.code());
+                    continue;
+                }
+            }
+            // Only emit a cursor after finding one more eligible row.
+            if sessions.len() == INVENTORY_PAGE_SIZE {
+                let last = sessions.last().expect("full inventory page");
+                let anchor = &*last.session_id.0;
+                let mut cursor = inventory_digest(&scope, anchor).to_vec();
+                cursor.extend_from_slice(anchor.as_bytes());
+                let cursor = crate::image::base64_encode(&cursor);
+                return Ok(s::ListSessionsResponse::new(sessions).next_cursor(cursor));
+            }
+            // No stored title and no atomic activity timestamp in inspect.
+            // Leave optional metadata unset instead of using filesystem times.
+            sessions.push(s::SessionInfo::new(state.session_id, cwd));
+        }
+        Ok(s::ListSessionsResponse::new(sessions))
+    }
+
+    /// Admit a journal-backed session with its recorded grants. Only load
+    /// supplies a connection for projecting history back to the client.
+    fn restore_session(
+        &self,
+        session_id: &s::SessionId,
+        cwd: &Path,
+        additional: &[PathBuf],
+        mcp: &[s::McpServer],
+        system_prompt: bool,
+        replay: Option<&Conn>,
+    ) -> Result<(), acp::Error> {
+        self.require_init()?;
+        let (workspace, client_mcp) =
+            self.check_session_params(cwd, additional, mcp, system_prompt)?;
+        let sid: &str = &session_id.0;
+        let session = Arc::new(Session {
+            workspace,
+            client_mcp,
+            active: Mutex::new(None),
+        });
+        let reserved = self.reserve(sid, session.clone())?;
+        let r = self.restore_reserved(sid, &session, replay);
+        match &r {
+            Ok(()) => {
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .insert(sid.to_string(), session);
+            }
+            Err(_) if reserved => self.release(sid),
+            Err(_) => {}
+        }
+        r
+    }
+
+    fn restore_reserved(
+        &self,
+        sid: &str,
+        session: &Session,
+        replay: Option<&Conn>,
+    ) -> Result<(), acp::Error> {
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(sid)
+            .is_some_and(|s| s.active.lock().unwrap().is_some())
+        {
+            return Err(rpc(
+                acp::Error::invalid_request(),
+                "session has a prompt turn in flight",
+                json!({}),
+            ));
+        }
+        let engine = self.engine_for(
+            &session.workspace,
+            &session.client_mcp,
+            Arc::new(NullSink),
+            None,
+            None,
+        )?;
+        let state = engine.store.inspect(sid).map_err(|e| map_harness(&e))?;
+        // Both methods require the recorded grant, including client MCP pins.
+        if !state.grants_recorded
+            || state.grants_workspace != engine.grants.workspace
+            || state.grants_tools != engine.grants.tools
+        {
+            return Err(map_harness(&HarnessError::GrantsChanged {
+                session: format!(
+                    "workspace={:?} tools={:?}",
+                    state.grants_workspace, state.grants_tools
+                ),
+                config: format!(
+                    "workspace={:?} tools={:?}",
+                    engine.grants.workspace, engine.grants.tools
+                ),
+            }));
+        }
+        engine
+            .check_history_images(sid, &state.messages)
+            .map_err(|e| map_harness(&e))?;
+        if let Some(cx) = replay {
+            let records = engine.store.records(sid).map_err(|e| map_harness(&e))?;
+            let dangling: Vec<String> = state
+                .dangling
+                .iter()
+                .map(|d| d.attempt_id.clone())
+                .collect();
+            for u in replay_updates(&records, &dangling) {
+                cx.send_notification(s::SessionNotification::new(sid.to_string(), u))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit a prompt turn: validate, mark the session busy, return its cancel token.
+    fn begin_prompt(
+        &self,
+        req: &s::PromptRequest,
+    ) -> Result<
+        (
+            Arc<Session>,
+            String,
+            String,
+            Vec<crate::image::ImageRef>,
+            CancellationToken,
+        ),
+        acp::Error,
+    > {
+        self.require_init()?;
+        let sid = req.session_id.0.to_string();
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .cloned()
+            .ok_or_else(|| {
+                rpc(
+                    not_found(),
+                    "unknown session (use session/new, session/load or session/resume on this connection)",
+                    json!({"sessionId": sid}),
+                )
+            })?;
+        let vision = self.loaded.config.provider.vision.unwrap_or(false);
+        let (task, images) =
+            prompt_content(&req.prompt, vision.then_some(&self.loaded.config.limits))?;
+        let cancel = CancellationToken::new();
+        {
+            let mut a = session.active.lock().unwrap();
+            if a.is_some() {
+                return Err(rpc(
+                    acp::Error::invalid_request(),
+                    "a prompt turn is already in flight for this session",
+                    json!({}),
+                ));
+            }
+            *a = Some(ActiveTurn {
+                cancel: cancel.clone(),
+                run_id: None,
+            });
+        }
+        Ok((session, sid, task, images, cancel))
+    }
+
+    async fn run_prompt(
+        &self,
+        session: &Arc<Session>,
+        sid: String,
+        task: String,
+        images: Vec<crate::image::ImageRef>,
+        cancel: CancellationToken,
+        cx: Conn,
+    ) -> Result<s::PromptResponse, acp::Error> {
+        let sink = Arc::new(AcpSink {
+            cx: cx.clone(),
+            session_id: sid.clone(),
+            streamed: Default::default(),
+            steering: self.loaded.config.acp.steering.then(|| session.clone()),
+        });
+        // MCP servers (operator-configured and client-supplied) are started for
+        // this turn and ALWAYS shut down when it ends (completed, failed,
+        // cancelled, deadline, or client disconnect, which cancels the turn).
+        let host = if self.loaded.config.mcp_servers.is_empty() && session.client_mcp.is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                connect_mcp(
+                    &self.loaded,
+                    &session.client_mcp,
+                    Some(&session.workspace),
+                    &cancel,
+                )
+                .await
+                .map_err(|e| map_harness(&e))?,
+            ))
+        };
+        let result = async {
+            let engine = self.engine_for(
+                &session.workspace,
+                &session.client_mcp,
+                sink,
+                Some(Arc::new(AcpApprover { cx })),
+                host.clone(),
+            )?;
+            let out = engine
+                .run_with_images(
+                    RunRequest {
+                        task,
+                        session_id: Some(sid),
+                        ack_interrupted: vec![],
+                        allow_instruction_change: false,
+                        allow_grants_change: false,
+                    },
+                    images,
+                    cancel,
+                )
+                .await
+                .map_err(|e| map_harness(&e))?;
+            map_outcome(&out)
+        }
+        .await;
+        if let Some(h) = &host {
+            h.shutdown().await;
+        }
+        result
+    }
+
+    fn cancel(&self, sid: &str) {
+        if let Some(s) = self.sessions.lock().unwrap().get(sid) {
+            if let Some(t) = s.active.lock().unwrap().as_ref() {
+                t.cancel.cancel();
+            }
+        }
+    }
+
+    fn cancel_all(&self) {
+        for s in self.sessions.lock().unwrap().values() {
+            if let Some(t) = s.active.lock().unwrap().as_ref() {
+                t.cancel.cancel();
+            }
+        }
+    }
+}
+
+/// Spawn a prompt task, first reaping every task that has already finished so
+/// the tracked set is bounded by the tasks actually running (at most one per
+/// session, and sessions are capped) rather than growing per prompt. Returns
+/// the number of tasks tracked after the spawn.
+fn spawn_reaping<F>(runs: &Mutex<tokio::task::JoinSet<()>>, fut: F) -> usize
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut runs = runs.lock().unwrap();
+    while runs.try_join_next().is_some() {}
+    runs.spawn(fut);
+    runs.len()
+}
+
+fn initialize_response(
+    req: &s::InitializeRequest,
+    vision: bool,
+    steering: bool,
+) -> s::InitializeResponse {
+    // Version negotiation: the SDK pins this connection to protocol v1 and
+    // answers with the version this agent supports (v1); a client that cannot
+    // speak it must disconnect, per the spec.
+    let _ = req.protocol_version;
+    let capabilities = s::AgentCapabilities::new()
+        .load_session(true)
+        .session_capabilities(
+            s::SessionCapabilities::new()
+                .list(s::SessionListCapabilities::new())
+                .resume(s::SessionResumeCapabilities::new()),
+        )
+        .prompt_capabilities(s::PromptCapabilities::new().image(vision))
+        .mcp_capabilities(s::McpCapabilities::new());
+    let capabilities = if steering {
+        capabilities.meta(steering::capability())
+    } else {
+        capabilities
+    };
+    s::InitializeResponse::new(ProtocolVersion::V1)
+        .agent_capabilities(capabilities)
+        // No authentication is required for a local stdio agent: no methods
+        // are advertised and `authenticate` is rejected.
+        .auth_methods(vec![])
+        .agent_info(s::Implementation::new(
+            "soulsteads-harness",
+            env!("CARGO_PKG_VERSION"),
+        ))
+}
+
+/// Bounded newline-delimited reader: a line over `max` bytes is an error
+/// instead of unbounded buffering.
+fn bounded_lines<R>(reader: R, max: usize) -> impl Stream<Item = std::io::Result<String>> + Send
+where
+    R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+{
+    futures::stream::unfold((reader, false), move |(mut r, done)| async move {
+        if done {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let avail = match r.fill_buf().await {
+                Ok(a) => a,
+                Err(e) => return Some((Err(e), (r, true))),
+            };
+            if avail.is_empty() {
+                if buf.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            match avail.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    if buf.len() + i > max {
+                        return Some((Err(oversize(max)), (r, true)));
+                    }
+                    buf.extend_from_slice(&avail[..i]);
+                    r.consume(i + 1);
+                    break;
+                }
+                None => {
+                    let n = avail.len();
+                    if buf.len() + n > max {
+                        return Some((Err(oversize(max)), (r, true)));
+                    }
+                    buf.extend_from_slice(avail);
+                    r.consume(n);
+                }
+            }
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        Some((Ok(String::from_utf8_lossy(&buf).into_owned()), (r, false)))
+    })
+}
+
+fn oversize(max: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("protocol frame exceeds {max} bytes; closing the connection"),
+    )
+}
+
+fn line_sink<W>(w: W) -> Pin<Box<dyn Sink<String, Error = std::io::Error> + Send>>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    Box::pin(futures::sink::unfold(w, |mut w, line: String| async move {
+        w.write_all(line.as_bytes()).await?;
+        w.write_all(b"\n").await?;
+        w.flush().await?;
+        Ok::<_, std::io::Error>(w)
+    }))
+}
+
+/// Serve ACP v1 on stdin/stdout until the client disconnects. Fails fast (before
+/// reading any frame) if the engine cannot be built from the config.
+pub async fn serve_stdio(loaded: Loaded, home: PathBuf) -> Result<(), HarnessError> {
+    build_engine_with(&loaded, &home, Arc::new(NullSink), EngineOptions::default())?;
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let incoming = bounded_lines(stdin, MAX_FRAME_BYTES);
+    let outgoing = line_sink(tokio::io::stdout());
+    serve(loaded, home, acp::Lines::new(outgoing, Box::pin(incoming))).await
+}
+
+/// Serve on any line transport (stdio in production; tests may pass others).
+pub async fn serve(
+    loaded: Loaded,
+    home: PathBuf,
+    transport: impl acp::ConnectTo<Agent>,
+) -> Result<(), HarnessError> {
+    let shared = Arc::new(Shared {
+        loaded: Arc::new(loaded),
+        home,
+        initialized: AtomicBool::new(false),
+        sessions: Mutex::new(HashMap::new()),
+        runs: Mutex::new(tokio::task::JoinSet::new()),
+        corrections: Mutex::new(Default::default()),
+    });
+    let (steer, steer_status) = (shared.clone(), shared.clone());
+    let (s1, s2, s3, s4, s5, s6, s7, s8) = (
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+        shared.clone(),
+    );
+    let result = Agent
+        .v1()
+        .name("soulsteads-harness")
+        .on_receive_request(
+            async move |req: s::InitializeRequest, responder, _cx| {
+                s1.initialized.store(true, Ordering::SeqCst);
+                responder.respond(initialize_response(
+                    &req,
+                    s1.loaded.config.provider.vision.unwrap_or(false),
+                    s1.loaded.config.acp.steering,
+                ))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::AuthenticateRequest, responder, _cx| {
+                let _ = s2.require_init();
+                responder.respond_with_error(rpc(
+                    acp::Error::invalid_params(),
+                    "no authentication is required or offered by this local agent",
+                    json!({"methodId": req.method_id.0.to_string()}),
+                ))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::NewSessionRequest, responder, _cx| {
+                responder.respond_with_result(s3.new_session(&req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::ListSessionsRequest, responder, _cx| {
+                responder.respond_with_result(s7.list_sessions(&req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::LoadSessionRequest, responder, cx| {
+                responder.respond_with_result(
+                    s4.restore_session(
+                        &req.session_id,
+                        &req.cwd,
+                        &req.additional_directories,
+                        &req.mcp_servers,
+                        req.system_prompt.is_some(),
+                        Some(&cx),
+                    )
+                    .map(|()| s::LoadSessionResponse::new()),
+                )
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::ResumeSessionRequest, responder, _cx| {
+                responder.respond_with_result(
+                    s8.restore_session(
+                        &req.session_id,
+                        &req.cwd,
+                        &req.additional_directories,
+                        &req.mcp_servers,
+                        req.system_prompt.is_some(),
+                        None,
+                    )
+                    .map(|()| s::ResumeSessionResponse::new()),
+                )
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::PromptRequest, responder, cx| match s5.begin_prompt(&req) {
+                Err(e) => responder.respond_with_error(e),
+                Ok((session, sid, task, images, cancel)) => {
+                    let sh = s5.clone();
+                    // Runs on our own task (not inside the dispatch loop) so
+                    // cancel/permission traffic keeps flowing.
+                    spawn_reaping(&s5.runs, async move {
+                        let r = sh.run_prompt(&session, sid, task, images, cancel, cx).await;
+                        // Free the session BEFORE answering so the client's
+                        // next prompt is not refused as "in flight".
+                        *session.active.lock().unwrap() = None;
+                        let _ = responder.respond_with_result(r);
+                    });
+                    Ok(())
+                }
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: steering::SteerRequest, responder, _cx| {
+                responder.respond_with_result(steer.steer_request(req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: steering::StatusRequest, responder, _cx| {
+                responder.respond_with_result(steer_status.status_request(req))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |n: s::CancelNotification, _cx| {
+                s6.cancel(&n.session_id.0);
+                Ok(())
+            },
+            acp::on_receive_notification!(),
+        )
+        .connect_to(transport)
+        .await;
+
+    // Client gone (or transport error): stop every in-flight run and let each
+    // write its terminal journal record, so state stays honest.
+    shared.cancel_all();
+    let mut runs = std::mem::take(&mut *shared.runs.lock().unwrap());
+    let drain = async { while runs.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
+        eprintln!("acp: in-flight runs did not stop within {SHUTDOWN_GRACE:?}; exiting");
+    }
+    result.map_err(|e| HarnessError::Io(format!("acp transport: {} {:?}", e.message, e.data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn finished_prompt_tasks_are_reaped_not_accumulated() {
+        let runs = Mutex::new(tokio::task::JoinSet::new());
+        let mut max_tracked = 0;
+        for _ in 0..200 {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            max_tracked = max_tracked.max(spawn_reaping(&runs, async move {
+                let _ = tx.send(());
+            }));
+            rx.await.unwrap();
+            // let the finished task be marked complete before the next admission
+            tokio::task::yield_now().await;
+        }
+        assert!(max_tracked <= 2, "tracked set grew to {max_tracked}");
+        assert!(runs.lock().unwrap().len() <= 1);
+    }
+}

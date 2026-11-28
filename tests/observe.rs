@@ -1,0 +1,346 @@
+//! Black-box tests for local observation of recorded lifecycle events.
+mod common;
+
+use common::*;
+use serde_json::{json, Value};
+use soulsteads_harness::{RunRequest, RunStatus};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::process::{Command, Output};
+use tokio_util::sync::CancellationToken;
+
+fn cli(s: &Setup, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(s.config_path())
+        .arg("--home")
+        .arg(s.home())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn page(s: &Setup, args: &[&str]) -> Value {
+    let out = cli(s, args);
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn recorded_lifecycle_can_be_paged_without_exposing_model_or_tool_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(calls_body(&[(
+            "RAW_MODEL_CALL_ID",
+            "read_file",
+            r#"{"path":"PRIVATE_FILENAME"}"#,
+        )])),
+        ok(text_body("PRIVATE_FINAL_ANSWER")),
+    ])
+    .await;
+    let mut s = Setup::new(temp.path(), &server.url);
+    std::fs::write(
+        s.workspace().join("PRIVATE_FILENAME"),
+        "PRIVATE_TOOL_CONTENT",
+    )
+    .unwrap();
+    let (engine, _) = s.engine();
+    let outcome = engine
+        .run(
+            RunRequest {
+                task: "PRIVATE_PROMPT".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, RunStatus::Completed);
+    let sid = &outcome.session_id;
+    let journal = s.session_path(sid);
+    let prior = std::fs::read(&journal).unwrap();
+    s.provider_extra = "api_key_env = 'SOULSTEADS_OBSERVE_TEST_ABSENT_8501'";
+
+    let first = page(&s, &["observe", sid, "--limit", "1"]);
+    assert_eq!(first["version"], 1);
+    assert_eq!(first["session_id"], sid.as_str());
+    assert_eq!(first["stop"], "limit");
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["events"][0]["kind"], "tool_result");
+    assert_eq!(first["events"][0]["recorded_status"], "ok");
+    assert_eq!(first["events"][0]["run_id"], outcome.run_id);
+    assert!(first["events"][0]["attempt_id"].is_string());
+    assert_eq!(first["events"][0]["checker"], false);
+    let cursor = first["next_offset"].as_u64().unwrap().to_string();
+    let second = page(&s, &["observe", sid, "--from-offset", &cursor]);
+    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+    assert_eq!(second["events"][0]["kind"], "run_finished");
+    assert_eq!(second["events"][0]["recorded_status"], "completed");
+    assert_eq!(second["stop"], "end");
+    let runs = page(&s, &["observe", sid, "--event", "run-finished"]);
+    assert_eq!(runs["events"], second["events"]);
+    for snapshot in [first, second, runs] {
+        let view = snapshot.to_string();
+        for prohibited in [
+            "RAW_MODEL_CALL_ID",
+            "PRIVATE_FILENAME",
+            "PRIVATE_TOOL_CONTENT",
+            "PRIVATE_PROMPT",
+            "PRIVATE_FINAL_ANSWER",
+        ] {
+            assert!(!view.contains(prohibited));
+        }
+    }
+    let end = prior.len().to_string();
+    assert_eq!(
+        page(&s, &["observe", sid, "--from-offset", &end])["events"],
+        json!([])
+    );
+    assert_eq!(std::fs::read(journal).unwrap(), prior);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+const SID: &str = "observe-session";
+const UNUSED_PROVIDER: &str = "http://127.0.0.1:1/v1";
+
+#[test]
+fn observe_can_follow_one_run_in_a_multi_run_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let a = "01234567-89ab-4cde-8123-456789abcdef";
+    let b = "01234567-89ab-4cde-8123-456789abcdee";
+    let tool = |run_id, attempt_id| {
+        rec(
+            "tool_result",
+            json!({"run_id": run_id,
+        "attempt_id": attempt_id, "call_id": "private",
+        "status": "ok", "content": "private", "truncated": false}),
+        )
+    };
+    let end = |run_id| {
+        rec(
+            "run_finished",
+            json!({"run_id": run_id, "status": "completed"}),
+        )
+    };
+    let journal = s.seed(
+        SID,
+        &[
+            tool(a, "01234567-89ab-4cde-8123-456789abcdea"),
+            end(a),
+            tool(b, "01234567-89ab-4cde-8123-456789abcdeb"),
+            end(b),
+        ],
+    );
+    let prior = fs::read(&journal).unwrap();
+    let first = page(&s, &["observe", SID, "--run", b, "--limit", "1"]);
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["events"][0]["run_id"], b);
+    assert_eq!(first["events"][0]["kind"], "tool_result");
+    assert_eq!(first["stop"], "limit");
+    let cursor = first["next_offset"].as_u64().unwrap().to_string();
+    let rest = page(&s, &["observe", SID, "--run", b, "--from-offset", &cursor]);
+    assert_eq!(rest["events"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["events"][0]["run_id"], b);
+    assert_eq!(rest["events"][0]["kind"], "run_finished");
+    let ending = page(&s, &["observe", SID, "--run", b, "--event", "run-finished"]);
+    assert_eq!(ending, rest);
+    assert_eq!(rest["next_offset"], prior.len());
+    assert_eq!(rest["stop"], "end");
+    assert_eq!(
+        page(&s, &["observe", SID])["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let absent = page(
+        &s,
+        &[
+            "observe",
+            SID,
+            "--run",
+            "01234567-89ab-4cde-8123-456789abcdff",
+        ],
+    );
+    assert_eq!(absent["events"], json!([]));
+    assert_eq!(absent["next_offset"], prior.len());
+    assert_eq!(absent["stop"], "end");
+    for malformed in [
+        &b[..8],
+        "01234567-89ab-4cde-0123-456789abcdee",
+        "01234567-89AB-4CDE-8123-456789ABCDEE",
+    ] {
+        let e = assert_rejected(cli(&s, &["observe", "missing-session", "--run", malformed]));
+        assert!(e.to_string().contains("canonical UUIDv4"));
+    }
+    assert_eq!(fs::read(journal).unwrap(), prior);
+}
+
+#[test]
+fn malformed_run_filter_is_not_echoed_as_a_cli_option() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let sentinel = "--private-non-uuid";
+    let out = cli(&s, &["observe", SID, "--run", sentinel]);
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(
+            !String::from_utf8_lossy(stream).contains(sentinel),
+            "{out:?}"
+        );
+    }
+    assert!(assert_rejected(out)
+        .to_string()
+        .contains("canonical UUIDv4"));
+    assert!(!s.home().exists());
+}
+
+fn append(path: &std::path::Path, bytes: &[u8]) {
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+fn assert_rejected(out: Output) -> Value {
+    assert!(!out.status.success(), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(error["events"].is_null(), "{error}");
+    error
+}
+
+#[test]
+fn incomplete_tail_is_not_consumed_and_complete_corrupt_rows_are_redacted() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let journal = s.seed(SID, &[]);
+    let before_tail = fs::metadata(&journal).unwrap().len();
+    let row = rec(
+        "run_finished",
+        json!({
+            "run_id": "PRIVATE_NONCANONICAL_ID", "status": "PRIVATE_UNKNOWN_STATUS",
+            "reason": "PRIVATE_RUN_REASON"
+        }),
+    )
+    .to_string();
+    append(&journal, row.as_bytes());
+    let pending = page(&s, &["observe", SID]);
+    assert_eq!(pending["next_offset"], before_tail);
+    assert_eq!(pending["stop"], "pending_tail");
+    assert_eq!(pending["events"], json!([]));
+    append(&journal, b"\n");
+    let from = before_tail.to_string();
+    let finished = page(&s, &["observe", SID, "--from-offset", &from]);
+    assert_eq!(finished["events"].as_array().unwrap().len(), 1);
+    assert_eq!(finished["events"][0]["run_id"], Value::Null);
+    assert_eq!(finished["events"][0]["recorded_status"], "other");
+    assert!(!finished.to_string().contains("PRIVATE_"));
+    assert_eq!(finished["stop"], "end");
+    assert_rejected(cli(
+        &s,
+        &[
+            "observe",
+            SID,
+            "--from-offset",
+            &(before_tail + 1).to_string(),
+        ],
+    ));
+    for n in ["0", "101"] {
+        assert_rejected(cli(&s, &["observe", SID, "--limit", n]));
+    }
+    append(&journal, b"{\"kind\":\"PRIVATE_BAD_RECORD\",\"ts_ms\":1}\n");
+    let original = fs::read(&journal).unwrap();
+    let error = assert_rejected(cli(&s, &["observe", SID, "--from-offset", &from]));
+    assert!(error
+        .to_string()
+        .contains("invalid complete observation record"));
+    assert!(!error.to_string().contains("PRIVATE_"));
+    assert_eq!(fs::read(&journal).unwrap(), original);
+    assert_eq!(fs::read_dir(journal.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn non_rfc_uuid_variant_is_not_exported_as_a_harness_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let invalid = "01234567-89ab-4cde-0123-456789abcdef";
+    s.seed(
+        SID,
+        &[rec(
+            "tool_result",
+            json!({
+                "run_id": invalid, "attempt_id": invalid, "call_id": "PRIVATE_CALL",
+                "status": "denied", "content": "PRIVATE_OUTPUT", "truncated": false
+            }),
+        )],
+    );
+    let seen = page(&s, &["observe", SID, "--event", "tool-result"]);
+    let event = &seen["events"][0];
+    assert_eq!(event["kind"], "tool_result");
+    assert_eq!(event["recorded_status"], "denied");
+    assert_eq!(event["run_id"], Value::Null);
+    assert!(!event.as_object().unwrap().contains_key("attempt_id"));
+}
+
+#[test]
+fn observation_refuses_links_and_foreign_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let journal = s.seed(SID, &[]);
+    let external = temp.path().join("external-journal");
+    fs::rename(&journal, &external).unwrap();
+    let original = fs::read(&external).unwrap();
+    symlink(&external, &journal).unwrap();
+    assert_rejected(cli(&s, &["observe", SID]));
+    fs::remove_file(&journal).unwrap();
+    fs::hard_link(&external, &journal).unwrap();
+    assert_rejected(cli(&s, &["observe", SID]));
+    fs::remove_file(&journal).unwrap();
+    assert_eq!(fs::read(&external).unwrap(), original);
+    for mismatch in [
+        json!({"session_id":"different-session"}),
+        json!({"agent_id":"another-agent"}),
+    ] {
+        s.seed_with(SID, mismatch, &[]);
+        assert_rejected(cli(&s, &["observe", SID]));
+    }
+    assert_rejected(cli(&s, &["observe", "../observe-session"]));
+}
+
+#[test]
+fn scan_budget_advances_to_next_complete_record_boundary() {
+    const MIB: usize = 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let journal = s.seed(SID, &[]);
+    let large = rec(
+        "run_finished",
+        json!({"run_id": "legacy", "status": "failed", "reason": "x".repeat(5*MIB)}),
+    );
+    append(&journal, format!("{large}\n").as_bytes());
+    let second_at = fs::metadata(&journal).unwrap().len();
+    append(&journal, format!("{large}\n").as_bytes());
+    let first = page(&s, &["observe", SID, "--event", "tool-result"]);
+    assert_eq!(first["stop"], "scan_budget");
+    assert_eq!(first["next_offset"], second_at);
+    assert_eq!(first["events"], json!([]));
+    let second = page(
+        &s,
+        &["observe", SID, "--from-offset", &second_at.to_string()],
+    );
+    assert_eq!(second["stop"], "end");
+    assert_eq!(second["events"][0]["record_offset"], second_at);
+    let over = fs::metadata(&journal).unwrap().len();
+    append(&journal, &vec![b'x'; 8 * MIB + 1]);
+    let out = assert_rejected(cli(
+        &s,
+        &["observe", SID, "--from-offset", &over.to_string()],
+    ));
+    assert!(out.to_string().contains("exceeds the 8 MiB window"));
+}

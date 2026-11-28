@@ -1,0 +1,169 @@
+# Protocols and integrations
+
+## Model providers
+
+Chat Completions is the default. Set the provider base URL and model explicitly.
+Streaming is opt-in and uses the Chat Completions SSE format. For inline PNG,
+JPEG, GIF or WebP attachments, declare `provider.vision = true` and use
+`run --image` or ACP inline image blocks. The harness validates the bytes and
+attachment limits before dispatch. It does not fetch image URLs.
+
+Opt in to the Responses adapter with `provider.kind = "openai-responses"` and
+an `api_key_env` reference. Configure an HTTPS base URL or literal HTTP
+loopback for a local test peer. The adapter sends local history and
+`store:false` on each request. Provider retention and billing are separate.
+It supports a completed plain message, one ordinary function call, or the
+message immediately followed by that call. Tools still need normal grants
+and approvals. Reasoning items, hosted tools, other mixed outputs,
+`temperature`, `extra_body` and Codex OAuth are outside this path.
+
+A validated standalone JSON refusal produces `response_refusal` without
+returning refusal text. With `provider.stream = true`, working turns use
+bounded SSE assembly. The adapter releases results only after a validated
+`response.completed` and clean EOF. Incomplete or failed streams and
+unsupported outputs are refused. SSE does not expose incremental text or
+calls and reports refusal content as unsupported. Checker and compaction
+requests use JSON. The Responses adapter uses the declared credential and
+does not follow redirects or retry with another provider.
+
+## ACP editor agent
+
+Configure your client to launch
+`soulsteads-harness --config agent.toml --home STATE_DIR acp`.
+The ACP v1 transport uses stdio. Standard output carries protocol frames.
+[A Neovim example](EDITORS.md) shows the adapter configuration.
+
+- `session/new` and `session/prompt` use the configured workspace and grants.
+  Each connection has a session slot limit and each session admits one
+  active prompt. Tool progress and approvals use ACP updates and requests.
+- `session/list` gives read-only inventory in session ID order, 50 entries
+  per page. Continue with `nextCursor` in the same agent, canonical home and
+  canonical cwd filter. Unreadable, corrupt, torn or live-writer journals are
+  omitted. Inventory neither repairs state nor claims that a session will load.
+- `session/load` attaches and replays historical updates. `session/resume`
+  attaches with the same admission and slots without historical updates.
+  The next prompt uses the same journal context and normal identity and
+  unknown-effect checks. Resolve interrupted effects through the CLI.
+- `session/cancel` cancels the local wait and owned turn cleanup. This does
+  not promise remote cancellation or rollback of an already started effect.
+- Client-supplied `mcpServers` are denied by default. With
+  `[acp] client_mcp_servers = "allow"`, only absolute stdio commands are
+  admitted, up to eight. Every supplied server can run with your OS
+  privileges, and each of its tools requires approval. Its configuration
+  is pinned when the session is loaded or resumed. Only enable this for
+  trusted clients and servers.
+
+### Same-connection corrections
+
+Set `[acp] steering = true` to let a local stdio client steer its own active
+prompt turns. This is a Soulsteads extension to ACP v1. When enabled,
+`initialize` advertises `agentCapabilities._meta["soulsteads/steer"]` with
+`version: 1`, `maxBytes: 8192`, `maxQueued: 8` and `statusEntries: 64`.
+Both extension methods return `-32601` with the default configuration.
+
+| Request | Parameters | Result |
+|---|---|---|
+| `_soulsteads/steer-status` | `{sessionId}` | `active` and the exact `runId` once the run opens the inbox. `idle` means there is no eligible turn, including during startup or cleanup. |
+| `_soulsteads/steer` | `{sessionId, runId, followupId, text}` | `queued` with the same `followupId` and sequence number. Supply a new lowercase UUID v4 for each correction. Text must be nonblank and at most 8192 UTF-8 bytes. |
+| `_soulsteads/steer-status` | `{sessionId, runId, followupId}` | The exact correction's inbox or journal state, with the state source and reason when available. |
+
+`queued` confirms inbox admission. `injected` means the engine added the
+correction to context at its existing checkpoint. `rejected` and `cancelled`
+mean delivery did not happen. A busy inbox or an inactive/stale turn refuses
+submission. Reusing a correction ID is refused with `duplicate_followup_id`
+while queued or after disposition. Keep the original ID to check status if an
+acknowledgement is lost. A second `session/prompt` still fails while one is
+active. Neither extension method changes approvals, tools, workspace grants,
+or run limits.
+The engine settles undelivered corrections on cancellation and normal exit.
+
+ACP status is scoped to the 64 most recent acknowledgements on that
+connection. A different connection, even after `session/resume`, cannot
+inspect their ACP status. Keep the returned ID for local CLI `steer-status`
+readback after disconnect. Resuming a session does not deliver corrections
+still bound to a previous run.
+
+```bash
+python3 tests/fixtures/acp_corrections.py "$(command -v soulsteads-harness)" /tmp/acp-corrections
+```
+
+## MCP client
+
+Use `[[mcp_servers]]` to attach an operator-configured stdio server or a
+Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
+2025-11-25. It exposes bounded `tools/list` and `tools/call` results, with tool
+names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
+and schemas are fixed for a connection. The harness has no MCP server,
+OAuth, sampling, elicitation, or resource and prompt browsing surface.
+
+- A stdio server is a subprocess with your OS privileges. Its environment
+  consists of configured entries and named pass-through variables.
+- HTTP permits HTTPS or plaintext loopback. Set `header_value_env` to name
+  the variable holding a static header value. A configured `ca_file` replaces
+  the system trust roots for that server. Redirects and environment proxies
+  are disabled, and legacy HTTP+SSE is unsupported.
+- MCP effects are unknown while in flight. A dropped connection or timeout
+  can leave an interrupted attempt. Inspect the effect before acknowledging
+  it. The client will not retry a lost call. A stopped harness may leave a
+  configured subprocess or its descendants alive.
+
+The [pinned public docs helper](PINNED_WEB.md) is an opt-in stdio MCP server for
+a catalog of operator-selected HTTPS source IDs.
+
+## Independent A2A peers
+
+Use standing peer agents for recurring roles such as a reviewer. Each peer
+runs under its own instructions, grants, workspace and session home. The
+[coordinator and reviewer example](../examples/a2a-review/) illustrates a brief
+about a synthetic PR. Review the example paths and replace its endpoint
+and model placeholders before use.
+
+Grant `a2a_send` and configure a named peer under `[a2a_peers.NAME]` with a
+literal loopback address and a bearer `token_env` reference. A send needs
+operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
+It does not inherit the coordinator's conversation or tools. A successful
+response contains a task ID, a peer-reported state and optional bounded
+untrusted text. With `return_immediately = true` the coordinator can return
+while the peer is still working. A lost or unusable receipt means uncertainty.
+The harness never resends automatically.
+
+```sh
+soulsteads-harness --config coordinator.toml --home STATE_DIR a2a receipts SESSION_ID
+soulsteads-harness --config coordinator.toml --home STATE_DIR a2a get-task reviewer TASK_ID
+```
+
+`receipts` is offline. It returns a bounded set of correlated send receipts
+and unknown attempts with journal provenance. It excludes briefs, peer text
+and credentials. `get-task` makes one read through the configured alias and
+checks the exact returned task ID. An explicit `--wait SECONDS` (1–60) reads
+serially until a terminal state, the first error, or expiry. Expiry reports
+the last observed state if available. Use evidence to verify completion.
+Task readback is operator-invoked. Automatic coordinator readback remains
+unavailable pending an isolated receipt-authority design.
+
+### A2A server
+
+The A2A v1 JSON-RPC server is off by default. It needs
+`[a2a] enabled = true`, a loopback bind and an explicit `token_env`
+holding a bearer of at least 32 visible ASCII characters. Run `a2a serve`
+with that config. The Agent Card is public on the loopback listener.
+Task requests require the bearer. This is a text-only subset with bounded
+send, task read/list, subscription and cancellation. A task is one run in
+a server-owned context. Lost working runs can be reported as failed after
+restart. They do not resume automatically. TLS, public listening, push
+notifications, extended cards and other protocol bindings are unsupported.
+
+## Agent Skills
+
+Set `[skills] roots` to explicit local directories. Each valid package
+contains a `SKILL.md` with supported frontmatter and a matching ASCII name.
+The harness offers a bounded catalog and read-only activation and resource
+tools. In chat, `/skill NAME TASK` activates an eligible skill for one turn.
+Use `[skills] approval = "deny"` to disable skills or `"ask"` to require
+approval. Invalid or changed packages cannot be used silently. Roots must be
+outside the writable workspace. Skill content is untrusted context.
+`allowed-tools` carries metadata and neither grants tools nor bypasses
+approval. Bundled scripts are never executed by skill activation.
+
+These supported paths are narrower than full protocol conformance. Check the
+source tests for specific compatibility and limits.

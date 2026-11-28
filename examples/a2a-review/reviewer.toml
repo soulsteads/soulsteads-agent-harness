@@ -1,0 +1,17 @@
+[agent]
+id = "reviewer"
+instructions_files = ["reviewer.md"]
+
+[provider]
+base_url_env = "REVIEWER_MODEL_URL"
+# Set this to the model ID served by your reviewer endpoint.
+model = "reviewer-scripted"
+
+[grants]
+workspace = "reviewer-work"
+tools = ["read_file"]
+
+[a2a]
+enabled = true
+bind = "127.0.0.1:8470"
+token_env = "REVIEWER_A2A_TOKEN"
