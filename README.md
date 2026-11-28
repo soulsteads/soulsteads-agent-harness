@@ -105,6 +105,7 @@ mutating task or responding to a journal error.
 
 ## Operator guides
 
+- [Architecture](docs/ARCHITECTURE.md)
 - [Tools, recovery, approvals, context and usage](docs/OPERATIONS.md)
 - [ACP, MCP, A2A and Agent Skills](docs/PROTOCOLS.md) and [Neovim setup](docs/EDITORS.md)
 - [Owned child tasks](docs/DELEGATION.md), [session evidence](docs/SESSION_EVIDENCE.md), and
