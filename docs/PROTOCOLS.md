@@ -202,6 +202,12 @@ custom CA files, use an operator-managed `[[mcp_servers]]` entry instead.
 
 Set `[skills] roots` to explicit local directories. Each valid package
 contains a `SKILL.md` with supported frontmatter and a matching ASCII name.
+Hermes-style files use the same discovery and explicit skill-loading workflow.
+The harness accepts `metadata.hermes` and the top-level Hermes annotations
+`version`, `author`, `platforms`, `tags`, `related_skills`, and `requires_toolsets`.
+These annotations are inert: they neither grant tools nor enforce Hermes-specific
+availability or platform rules. For libraries organized into categories, configure
+the category directories as skill roots.
 The harness offers a bounded catalog and read-only activation and resource
 tools. In chat, `/skill NAME TASK` activates an eligible skill for one turn.
 Use `[skills] approval = "deny"` to disable skills or `"ask"` to require

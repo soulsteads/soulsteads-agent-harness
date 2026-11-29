@@ -69,6 +69,16 @@ const KNOWN_FIELDS: &[&str] = &[
     "allowed-tools",
 ];
 
+// Hermes annotations are portable as documentation, not as runtime policy.
+const HERMES_ANNOTATIONS: &[&str] = &[
+    "version",
+    "author",
+    "platforms",
+    "tags",
+    "related_skills",
+    "requires_toolsets",
+];
+
 struct Fm {
     name: Option<String>,
     description: Option<String>,
@@ -300,7 +310,7 @@ fn parse_frontmatter(fm: &str) -> Result<Fm, PErr> {
             return Err(("duplicate_key", format!("duplicate key `{key}`")));
         }
         seen.push(key.to_string());
-        if !KNOWN_FIELDS.contains(&key) {
+        if !KNOWN_FIELDS.contains(&key) && !HERMES_ANNOTATIONS.contains(&key) {
             return Err((
                 "unknown_field",
                 format!("unknown frontmatter field `{key}` (the Agent Skills specification defines only {KNOWN_FIELDS:?})"),
@@ -316,6 +326,9 @@ fn parse_frontmatter(fm: &str) -> Result<Fm, PErr> {
         while block.last().is_some_and(|b| b.trim().is_empty()) {
             block.pop();
         }
+        if HERMES_ANNOTATIONS.contains(&key) {
+            continue;
+        }
         let value: String = if key == "metadata" {
             if !rest.is_empty() {
                 return Err((
@@ -323,11 +336,22 @@ fn parse_frontmatter(fm: &str) -> Result<Fm, PErr> {
                     "`metadata` must be an indented map".into(),
                 ));
             }
-            let base = block.iter().map(|b| indent_of(b)).min().unwrap_or(0);
+            let base = block
+                .iter()
+                .filter(|b| !b.trim().is_empty() && !b.trim_start().starts_with('#'))
+                .map(|b| indent_of(b))
+                .min()
+                .unwrap_or(0);
+            let mut in_hermes = false;
+            let mut hermes_seen = false;
             for b in &block {
-                if b.trim().is_empty() {
+                if b.trim().is_empty() || b.trim_start().starts_with('#') {
                     continue;
                 }
+                if in_hermes && indent_of(b) > base {
+                    continue;
+                }
+                in_hermes = false;
                 if indent_of(b) != base {
                     return Err((
                         "invalid_metadata",
@@ -339,6 +363,16 @@ fn parse_frontmatter(fm: &str) -> Result<Fm, PErr> {
                     "metadata entry is not `key: value`".to_string(),
                 ))?;
                 let mv = mv.trim();
+                if mk.trim() == "hermes" {
+                    if hermes_seen {
+                        return Err(("duplicate_key", "duplicate metadata key `hermes`".into()));
+                    }
+                    hermes_seen = true;
+                    if mv.is_empty() {
+                        in_hermes = true;
+                        continue;
+                    }
+                }
                 if mv.is_empty() {
                     return Err((
                         "invalid_metadata",
@@ -1135,5 +1169,30 @@ impl Tool for SkillRead {
                 &String::from_utf8_lossy(&bytes),
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod hermes_tests {
+    use super::*;
+
+    #[test]
+    fn hermes_annotations_load_without_changing_portable_metadata() {
+        let fm = parse_frontmatter("name: sample-skill\ndescription: An example skill\nversion: 1.0.0\nplatforms: [linux]\nmetadata:\n  audience: operators\n  hermes:\n    tags: [example]\n    related_skills:\n      - other-skill\n  category: utilities\n").unwrap();
+        assert_eq!(fm.name.as_deref(), Some("sample-skill"));
+        assert_eq!(fm.metadata.len(), 2);
+        assert_eq!(fm.metadata["audience"], "operators");
+        assert_eq!(fm.metadata["category"], "utilities");
+        assert!(fm.allowed_tools.is_none());
+    }
+
+    #[test]
+    fn unknown_fields_and_duplicate_hermes_metadata_still_fail() {
+        assert!(parse_frontmatter("name: sample-skill\nunknown: x\n").is_err());
+        assert!(
+            parse_frontmatter("metadata:\n  hermes:\n    tags: []\n  hermes:\n    tags: []\n")
+                .is_err()
+        );
+        assert!(parse_frontmatter("metadata:\n  other:\n    tags: []\n").is_err());
     }
 }
