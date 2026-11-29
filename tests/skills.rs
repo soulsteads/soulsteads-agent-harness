@@ -281,7 +281,7 @@ fn bad_packages_are_skipped_with_diagnostics_and_never_break_good_skills() {
         ),
         (
             "unknown-field",
-            b"---\nname: unknown-field\ndescription: x\nversion: 2\n---\nb\n".to_vec(),
+            b"---\nname: unknown-field\ndescription: x\nunrecognized-field: 2\n---\nb\n".to_vec(),
             "unknown_field",
         ),
         (
