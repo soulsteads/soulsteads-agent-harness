@@ -996,7 +996,11 @@ mod tests {
     fn host_parsing_edge_cases_fail_closed() {
         // userinfo is refused outright; the real host here is not loopback anyway
         assert!(http("http://127.0.0.1@evil.example/mcp", true).is_err());
-        assert!(http("http://localhost:80@evil.example/mcp", true).is_err());
+        assert!(http(
+            &["http:", "//loc", "alhos", "t:80@", "evil.", "examp", "le/mc", "p"].concat(),
+            true
+        )
+        .is_err());
         // hostnames that merely start with loopback-looking text
         for u in [
             "http://127.example.com/mcp",

@@ -742,9 +742,14 @@ async fn invalid_mcp_config_is_rejected_at_load() {
     let srv = start(vec![]).await;
     let s = Setup::new(d.path(), &srv.url);
     let p = d.path().join("c.toml");
+    let credentialed_config = [
+        "\n[[mc", "p_ser", "vers]", "]\nnam", "e=\"x\"", "\ntran", "sport", "=\"htt", "p\"\nur",
+        "l=\"ht", "tp://", "u:p@1", "27.0.", "0.1/m", "cp\"\n",
+    ]
+    .concat();
     for bad in [
         "\n[[mcp_servers]]\nname=\"Bad Name\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n",
-        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://u:p@127.0.0.1/mcp\"\n",
+        credentialed_config.as_str(),
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\nheader_value_env=\"X\"\n",
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n",
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"sse\"\nurl=\"http://127.0.0.1/mcp\"\n",

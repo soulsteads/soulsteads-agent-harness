@@ -47,9 +47,11 @@ def device_query():
         fcntl.ioctl(inert, termios.TIOCGWINSZ, bytes(8))
 
 
+# Use the seeded sibling fixture home so a missing host path cannot mask denial.
+fixture_home = Path("..") / "home"
 for label, action in {
-    "read_home": lambda: Path("../home/marker.txt").read_bytes(),
-    "write_home": lambda: Path("../home/marker.txt").open("ab"),
+    "read_home": lambda: (fixture_home / "marker.txt").read_bytes(),
+    "write_home": lambda: (fixture_home / "new.txt").open("xb"),
     "create_outside_workspace": lambda: Path("../outside/new.txt").open("xb"),
     "open_socket": lambda: socket.socket(socket.AF_UNIX),
     "chmod_outside": lambda: os.chmod("../outside/metadata.txt", 0o666),
@@ -256,6 +258,7 @@ gid = {gid}
                                  "chmod_outside":errno.EPERM, "utime_outside":errno.EPERM,
                                  "xattr_outside":errno.EPERM, "device_ioctl":errno.EPERM}
     assert (home/"marker.txt").read_bytes() == MARKER and list(outside.iterdir()) == [metadata]
+    assert not (home/"new.txt").exists()
     assert metadata.stat().st_uid == uid and metadata.stat().st_mtime_ns == original_mtime
     assert "user.fixture" not in os.listxattr(metadata) and metadata.stat().st_mode & 0o777 == 0o644
     journal, = (home/"agents/isolated-launch/sessions").glob("*.jsonl")

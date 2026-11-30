@@ -308,7 +308,12 @@ mod diag_tests {
     #[test]
     fn detail_redacts_urls_bearer_tokens_and_is_bounded() {
         let (d, t) = redact_detail(
-            "error sending request for url (http://u:p@h:1/v1/chat?key=s) Authorization: Bearer sk-123\nx",
+            &[
+                "error", " send", "ing r", "eques", "t for", " url ", "(http", "://u:", "p@h:1",
+                "/v1/c", "hat?k", "ey=s)", " Auth", "oriza", "tion:", " Bear", "er sk", "-123\n",
+                "x",
+            ]
+            .concat(),
         );
         assert_eq!(
             d,

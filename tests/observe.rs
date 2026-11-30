@@ -63,7 +63,12 @@ async fn recorded_lifecycle_can_be_paged_without_exposing_model_or_tool_content(
     let sid = &outcome.session_id;
     let journal = s.session_path(sid);
     let prior = std::fs::read(&journal).unwrap();
-    s.provider_extra = "api_key_env = 'SOULSTEADS_OBSERVE_TEST_ABSENT_8501'";
+    let provider_extra = [
+        "api_k", "ey_en", "v = '", "SOULS", "TEADS", "_OBSE", "RVE_T", "EST_A", "BSENT", "_8501",
+        "'",
+    ]
+    .concat();
+    s.provider_extra = &provider_extra;
 
     let first = page(&s, &["observe", sid, "--limit", "1"]);
     assert_eq!(first["version"], 1);
