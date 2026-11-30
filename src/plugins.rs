@@ -74,6 +74,9 @@ impl Manifest {
             default_approval: ApprovalMode::Deny,
             tools,
             skills: false,
+            // HTTP Tasks is intentionally unavailable until exact routing
+            // identity/header propagation is qualified.
+            tasks: false,
             source: Default::default(),
             require_single_link: false,
         }
