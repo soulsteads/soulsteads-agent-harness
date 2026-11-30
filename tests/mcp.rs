@@ -21,7 +21,10 @@ use soulsteads_harness::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const BIN: &str = env!("CARGO_BIN_EXE_soulsteads-harness");
@@ -62,6 +65,20 @@ fn stdio_entry(name: &str, default: &str, env: &[(&str, &str)], tools: &[(&str, 
     }
     s.push_str("[mcp_servers.tools]\n");
     for (k, v) in tools {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s
+}
+
+/// An explicitly opted-in Skills-over-MCP server. This remains separate from
+/// `stdio_entry` so ordinary MCP tests retain the legacy-default configuration.
+fn stdio_skills_entry(name: &str, env: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\nskills = true\n",
+        example_bin().display()
+    );
+    s.push_str("[mcp_servers.env]\n");
+    for (k, v) in env {
         s.push_str(&format!("{k} = \"{v}\"\n"));
     }
     s
@@ -262,6 +279,553 @@ async fn discovery_paginates_namespaces_and_negotiates_2026_07_28() {
     let (e, _) = engine(&l, &s.home(), &h, None);
     assert!(e.registry.get("mcp__srv__echo").is_some());
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn opted_in_skills_are_paged_and_verified_only_when_read() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_skills_entry(
+            "skill-peer",
+            &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_PAGE", "1")],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let skills = h.remote_skills();
+    assert_eq!(skills.len(), 2, "{skills:#?}");
+    assert!(skills.iter().all(|skill| skill.origin == "skill-peer"));
+    assert!(skills.iter().all(|skill| skill.resources_verified));
+    let read = h
+        .read_remote_skill(
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("listed SKILL.md must be digest and frontmatter verified");
+    assert!(read.text.contains("REMOTE-SKILL-BODY"), "{read:#?}");
+    assert_eq!(read.sha256.len(), 64);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_skill_unlisted_uri_reads_verified_bytes_without_adding_to_catalog() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    let l = load(
+        &s,
+        &stdio_skills_entry(
+            "skill-peer",
+            &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_UNLISTED", "1")],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    assert!(h.remote_skills().is_empty());
+    let cancel = CancellationToken::new();
+    let preview = h
+        .lookup_remote_skill("skill-peer", "skill://remote-skill/SKILL.md", &cancel)
+        .await
+        .expect("exact URI inspection must work without enumeration");
+    assert_eq!(preview.name, "remote-skill");
+    let unknown = h
+        .lookup_remote_skill("skill-peer", "skill://not-published/SKILL.md", &cancel)
+        .await
+        .expect_err("a missing manifest stays missing");
+    assert_eq!(unknown.code(), "mcp_skill_not_found");
+    let result = h
+        .read_remote_skill("skill-peer", "skill://remote-skill/SKILL.md", &cancel)
+        .await;
+    assert!(h.remote_skills().is_empty());
+    h.shutdown().await;
+    let read = result.expect("unlisted skills can be resolved by exact origin and URI");
+    assert_eq!(read.origin, "skill-peer");
+    assert!(read.text.contains("REMOTE-SKILL-BODY"));
+}
+
+#[tokio::test]
+async fn direct_unlisted_skill_manifests_are_verified_before_any_resource_read() {
+    let fixtures = [
+        ("positive", None, None),
+        (
+            "mismatched-uri",
+            Some(mcp_server::SkillsGetManifest::MismatchedUri),
+            Some("mcp_skill_verification_failed"),
+        ),
+        (
+            "duplicate-resource",
+            Some(mcp_server::SkillsGetManifest::DuplicateResource),
+            Some("mcp_skill_verification_failed"),
+        ),
+        (
+            "dynamic",
+            Some(mcp_server::SkillsGetManifest::Dynamic),
+            Some("mcp_skill_verification_failed"),
+        ),
+        (
+            "over-budget-static",
+            Some(mcp_server::SkillsGetManifest::OverBudgetStatic),
+            Some("mcp_skill_verification_failed"),
+        ),
+    ];
+    for (fixture, manifest, expected_code) in fixtures {
+        let d = tempfile::tempdir().unwrap();
+        let resource_reads = Arc::new(AtomicUsize::new(0));
+        let (url, _state, server_cancel) = http::serve(
+            mcp_server::TestServer {
+                skills: true,
+                skills_unlisted: true,
+                skills_get_manifest: manifest,
+                skills_read_requests: Some(resource_reads.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await;
+        let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+        let entry = http::entry(&url, None).replace(
+            "default_approval=\"allow\"",
+            "default_approval=\"allow\"\nskills=true",
+        );
+        let l = load(&s, &entry);
+        let h = host(&l).await.unwrap();
+        assert!(
+            h.remote_skills().is_empty(),
+            "{fixture}: list must stay empty"
+        );
+        let cancel = CancellationToken::new();
+        let lookup = h.lookup_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel);
+        let read = h.read_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel);
+        match expected_code {
+            None => {
+                let preview = lookup.await.expect("positive direct skills/get control");
+                assert_eq!(preview.name, "remote-skill");
+                let resource = read.await.expect("positive direct read control");
+                assert!(resource.text.contains("REMOTE-SKILL-BODY"));
+                assert_eq!(resource_reads.load(Ordering::SeqCst), 1);
+            }
+            Some(code) => {
+                let lookup = lookup
+                    .await
+                    .expect_err("invalid direct manifest must reject lookup");
+                assert_eq!(lookup.code(), code, "{fixture}: {lookup}");
+                let read = read
+                    .await
+                    .expect_err("invalid direct manifest must reject read before bytes");
+                assert_eq!(read.code(), code, "{fixture}: {read}");
+                assert_eq!(resource_reads.load(Ordering::SeqCst), 0, "{fixture}");
+            }
+        }
+        assert!(
+            h.remote_skills().is_empty(),
+            "{fixture}: direct lookup must not mutate the catalog"
+        );
+        h.shutdown().await;
+        server_cancel.cancel();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_unlisted_skill_get_obeys_the_call_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_unlisted: true,
+            skills_get_delay_ms: 60_000,
+            skills_get_started: Some(started.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    s.limits = "mcp_call_timeout_secs = 1";
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    assert!(h.remote_skills().is_empty());
+    let cancel = CancellationToken::new();
+    let lookup = h.lookup_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel);
+    tokio::pin!(lookup);
+    tokio::select! {
+        _ = started.notified() => {}
+        result = &mut lookup => panic!("skills/get ended before its deadline: {result:?}"),
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let e = lookup
+        .await
+        .expect_err("the application deadline must bound direct skills/get");
+    assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
+    assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
+    assert!(h.remote_skills().is_empty());
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
+    let d = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let peer_cancelled = Arc::new(AtomicBool::new(false));
+    let resource_reads = Arc::new(AtomicUsize::new(0));
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_unlisted: true,
+            skills_get_delay_ms: 60_000,
+            skills_get_started: Some(started.clone()),
+            skills_get_cancelled: Some(peer_cancelled.clone()),
+            skills_read_requests: Some(resource_reads.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    assert!(h.remote_skills().is_empty());
+    let cancel = CancellationToken::new();
+    let read = h.read_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = started.notified() => cancel.cancel(),
+        result = &mut read => panic!("skills/get ended before cancellation: {result:?}"),
+    }
+    let e = read
+        .await
+        .expect_err("cancellation must interrupt pending direct skills/get");
+    assert_eq!(e.code(), "mcp_skill_read_cancelled", "{e}");
+    assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while !peer_cancelled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rmcp cancellation notification must reach delayed skills/get");
+    assert_eq!(resource_reads.load(Ordering::SeqCst), 0);
+    assert!(h.remote_skills().is_empty());
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_skills_are_default_off_even_when_the_peer_advertises_them() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_entry("skill-peer", "deny", &[("MCPT_SKILLS", "1")], &[]),
+    );
+    let h = host(&l).await.unwrap();
+    assert!(h.remote_skills().is_empty());
+    let rejected = h
+        .lookup_remote_skill(
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("opt-out forbids direct URI lookup as well as listing");
+    assert_eq!(rejected.code(), "mcp_skill_not_found");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_skill_mismatched_bytes_are_never_exposed() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_skills_entry(
+            "skill-peer",
+            &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_BAD_BYTES", "1")],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let e = h
+        .read_remote_skill(
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("mismatched resource bytes must be rejected");
+    assert_eq!(e.code(), "mcp_skill_verification_failed", "{e}");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_skill_large_reply_does_not_reach_stdio_or_http_resource_validation() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    s.limits = "mcp_call_timeout_secs = 4";
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_large_reply: true,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let web = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let stdio = stdio_skills_entry(
+        "skill-peer",
+        &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_LARGE_REPLY", "1")],
+    );
+    let l = load(&s, &format!("{web}{stdio}"));
+    let h = host(&l).await.unwrap();
+    assert_eq!(h.remote_skills().len(), 4, "both small catalogs must load");
+    let cancel = CancellationToken::new();
+    let (stdio, http) = tokio::join!(
+        h.read_remote_skill("skill-peer", "skill://remote-skill/SKILL.md", &cancel),
+        h.read_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel),
+    );
+    h.shutdown().await;
+    server_cancel.cancel();
+    for result in [stdio, http] {
+        // If the well-formed text reached manifest verification, it would fail
+        // on size there rather than returning a transport or deadline error.
+        let err = result.expect_err("a reply larger than the wire limit must fail");
+        assert!(
+            matches!(
+                err.code(),
+                "mcp_skill_read_failed" | "mcp_skill_read_timeout"
+            ),
+            "{}",
+            err.code()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_skill_read_uses_the_mcp_call_budget_without_exposing_delayed_text() {
+    let d = tempfile::tempdir().unwrap();
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_delay_ms: 2_000,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    s.limits = "mcp_call_timeout_secs = 1";
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let e = h
+        .read_remote_skill(
+            "web",
+            "skill://remote-skill/SKILL.md",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("the application deadline must bound resources/read");
+    assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
+    assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_skill_read_cancellation_is_distinct_and_reaches_the_peer() {
+    let d = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let peer_cancelled = Arc::new(AtomicBool::new(false));
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_delay_ms: 60_000,
+            skills_read_started: Some(started.clone()),
+            skills_read_cancelled: Some(peer_cancelled.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let cancel = CancellationToken::new();
+    let read = h.read_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = started.notified() => cancel.cancel(),
+        result = &mut read => panic!("delayed read ended before cancellation: {result:?}"),
+    }
+    let e = read
+        .await
+        .expect_err("cancellation must interrupt the pending remote read");
+    assert_eq!(e.code(), "mcp_skill_read_cancelled", "{e}");
+    assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while !peer_cancelled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rmcp cancellation notification must reach the delayed peer");
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_skills_read_sigint_cancels_the_inflight_read_without_printing_resource_text() {
+    assert_mcp_skills_cli_delayed_read(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_skills_read_sigint_cancels_the_inflight_direct_skills_get_without_printing_resource_text(
+) {
+    assert_mcp_skills_cli_delayed_read(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_skills_read_timeout_reaps_the_stdio_peer_without_printing_resource_text() {
+    assert_mcp_skills_cli_delayed_read(false, false).await;
+}
+
+async fn assert_mcp_skills_cli_delayed_read(interrupt: bool, delay_direct_get: bool) {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_call_timeout_secs = 3";
+    let started = d.path().join("remote-read-started");
+    let config = d.path().join("cli-skills-signal.toml");
+    let skill_env = if delay_direct_get {
+        vec![
+            ("MCPT_SKILLS", "1"),
+            ("MCPT_SKILLS_UNLISTED", "1"),
+            ("MCPT_SKILLS_GET_DELAY_MS", "60000"),
+            ("MCPT_SKILLS_GET_STARTED_FILE", started.to_str().unwrap()),
+        ]
+    } else {
+        vec![
+            ("MCPT_SKILLS", "1"),
+            ("MCPT_SKILLS_READ_DELAY_MS", "60000"),
+            ("MCPT_SKILLS_READ_STARTED_FILE", started.to_str().unwrap()),
+        ]
+    };
+    std::fs::write(
+        &config,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_skills_entry("skill-peer", &skill_env)
+        ),
+    )
+    .unwrap();
+    let child = tokio::process::Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-skills",
+            "read",
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start mcp-skills read");
+    let peer_pid: i32 = wait_file(&started).await.trim().parse().unwrap();
+    if interrupt {
+        assert!(Command::new("kill")
+            .args(["-INT", &child.id().unwrap().to_string()])
+            .status()
+            .expect("signal mcp-skills read")
+            .success());
+    }
+    let out = tokio::time::timeout(Duration::from_secs(8), child.wait_with_output())
+        .await
+        .expect("CLI must exit within the read and cleanup budget")
+        .unwrap();
+    assert_dead(&[peer_pid]).await;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    let expected = if interrupt {
+        "mcp_skill_read_cancelled"
+    } else {
+        "mcp_skill_read_timeout"
+    };
+    assert_eq!(value["code"], expected, "{stdout}");
+    assert!(
+        !stdout.contains("REMOTE-SKILL-BODY"),
+        "failed reads must not print resource text: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_skills_list_cli_is_read_only_and_labels_the_host_origin() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let config = s.dir.join("cli-skills.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_skills_entry("skill-peer", &[("MCPT_SKILLS", "1")])
+        ),
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-skills",
+            "list",
+        ])
+        .output()
+        .expect("run mcp-skills list");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["skills"][0]["origin"], "skill-peer");
+    assert_eq!(value["skills"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1090,8 +1654,9 @@ async fn changed_server_set_or_config_is_refused_on_resume_unless_allowed() {
 
 mod http {
     use super::*;
+    use axum::body::{to_bytes, Body};
     use axum::extract::{Request, State};
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::{header::CONTENT_LENGTH, HeaderMap, StatusCode};
     use axum::middleware::Next;
     use axum::response::{IntoResponse, Response};
     use rmcp::transport::streamable_http_server::{
@@ -1101,6 +1666,7 @@ mod http {
     pub struct St {
         pub seen: Mutex<Vec<(String, HeaderMap)>>,
         pub auth: Option<String>,
+        pub skills_get_manifest: Option<mcp_server::SkillsGetManifest>,
     }
 
     async fn mw(State(st): State<Arc<St>>, req: Request, next: Next) -> Response {
@@ -1123,7 +1689,34 @@ mod http {
                     .into_response();
             }
         }
-        next.run(req).await
+        let Some(kind) = st.skills_get_manifest else {
+            return next.run(req).await;
+        };
+        let (parts, body) = req.into_parts();
+        let bytes = to_bytes(body, 64 * 1024)
+            .await
+            .expect("small test MCP request body");
+        let get_uri = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(|value| value["method"] == "skills/get")
+            .and_then(|value| value["params"]["uri"].as_str().map(str::to_owned));
+        let response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
+        let Some(uri) = get_uri else {
+            return response;
+        };
+        let (mut parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 16 * 1024 * 1024)
+            .await
+            .expect("test skills/get response body");
+        let mut response: Value = serde_json::from_slice(&bytes)
+            .expect("JSON skills/get response from official rmcp peer");
+        response["result"]["skill"] =
+            serde_json::to_value(mcp_server::TestServer::direct_manifest(kind, &uri))
+                .expect("serialize typed synthetic direct manifest");
+        parts.headers.remove(CONTENT_LENGTH);
+        Response::from_parts(parts, Body::from(response.to_string()))
     }
 
     /// Returns (url, state, shutdown token).
@@ -1133,9 +1726,15 @@ mod http {
         legacy: bool,
     ) -> (String, Arc<St>, CancellationToken) {
         let ct = CancellationToken::new();
+        let skills_get_manifest = server.skills_get_manifest;
+        let server = mcp_server::TestServer {
+            skills_get_manifest: None,
+            ..server
+        };
         let st = Arc::new(St {
             seen: Mutex::new(vec![]),
             auth: auth.map(str::to_string),
+            skills_get_manifest,
         });
         let svc: StreamableHttpService<mcp_server::TestServer, LocalSessionManager> =
             StreamableHttpService::new(
@@ -1621,10 +2220,31 @@ async fn capabilities_reports_mcp_client_only() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["protocols"]["mcp"]["client"], true);
     assert_eq!(v["protocols"]["mcp"]["server"], false);
+    let features = &v["protocols"]["mcp"]["matrix"]["features"];
     assert_eq!(
-        v["protocols"]["mcp"]["matrix"]["features"]["resources"],
-        false
+        features["resources"],
+        json!({
+            "read": "skills_only_opt_in",
+            "list": false,
+            "subscribe": false,
+        }),
+        "the read-only mcp-skills CLI sends outbound resources/read only for opted-in Skills peers"
     );
+    for (feature, expected) in [
+        ("tools", json!(true)),
+        ("tools_pagination", json!(true)),
+        ("tools_list_changed", json!("observed, not acted on")),
+        ("prompts", json!(false)),
+        ("sampling", json!(false)),
+        ("elicitation", json!(false)),
+        ("roots", json!(false)),
+        ("completions", json!(false)),
+        ("logging", json!(false)),
+        ("oauth", json!(false)),
+        ("tasks", json!(false)),
+    ] {
+        assert_eq!(features[feature], expected, "{feature}");
+    }
     let _ = json!(null);
 }
 

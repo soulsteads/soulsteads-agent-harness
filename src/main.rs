@@ -56,6 +56,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PluginCmd,
     },
+    /// Read-only inspection of explicitly opted-in Skills-over-MCP catalogs.
+    #[command(name = "mcp-skills")]
+    McpSkills {
+        #[command(subcommand)]
+        cmd: McpSkillsCmd,
+    },
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
@@ -316,6 +322,22 @@ enum PluginCmd {
     Show { sha256: String },
 }
 
+#[derive(Subcommand)]
+enum McpSkillsCmd {
+    /// List held manifests from servers with `skills = true`; never reads files.
+    List,
+    /// Show one held manifest. The URI must identify its `SKILL.md`.
+    Inspect { origin: String, skill_uri: String },
+    /// Lazily verify and print one declared textual resource. `resource_uri`
+    /// defaults to the entry-point `skill_uri`.
+    Read {
+        origin: String,
+        skill_uri: String,
+        #[arg(long)]
+        resource_uri: Option<String>,
+    },
+}
+
 fn default_home() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_DATA_HOME") {
         if !x.is_empty() {
@@ -403,6 +425,61 @@ async fn main() -> ExitCode {
     }
     match cli.cmd {
         Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::McpSkills { cmd } => {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
+                }
+                signal_cancel.cancel();
+            });
+            let host = match connect_mcp(&loaded, &[], None, &cancel).await {
+                Ok(host) => host,
+                Err(e) => return fail(&e, true),
+            };
+            let result = match cmd {
+                McpSkillsCmd::List => Ok(json!({
+                    "skills": host.remote_skills(),
+                    "model_exposure": "none: this read-only milestone does not activate or offer remote skills to model runs",
+                })),
+                McpSkillsCmd::Inspect { origin, skill_uri } => host
+                    .lookup_remote_skill(&origin, &skill_uri, &cancel)
+                    .await
+                    .map(|skill| {
+                        json!({
+                            "skill": skill,
+                            "model_exposure": "none: inspect does not activate the skill",
+                        })
+                    }),
+                McpSkillsCmd::Read {
+                    origin,
+                    skill_uri,
+                    resource_uri,
+                } => {
+                    let resource_uri = resource_uri.as_deref().unwrap_or(&skill_uri);
+                    host.read_remote_resource(&origin, &skill_uri, resource_uri, &cancel)
+                        .await
+                        .map(|resource| {
+                            json!({
+                                "resource": resource,
+                                "model_exposure": "none: read does not activate the skill",
+                            })
+                        })
+                }
+            };
+            host.shutdown().await;
+            match result {
+                Ok(value) => {
+                    println!("{value}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
         Cmd::Run {
             task,
             session,

@@ -73,6 +73,7 @@ impl Manifest {
             ca_file: None,
             default_approval: ApprovalMode::Deny,
             tools,
+            skills: false,
             source: Default::default(),
             require_single_link: false,
         }

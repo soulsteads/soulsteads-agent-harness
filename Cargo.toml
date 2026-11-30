@@ -50,7 +50,9 @@ tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-tokio = { version = "1", features = ["process"] }
+# `test-util` is a Tokio feature, not a new crate: MCP deadline tests use its
+# deterministic paused scheduler instead of wall-clock sleeps.
+tokio = { version = "1", features = ["process", "test-util"] }
 agent-client-protocol = { version = "=5.3.0", features = ["stdio", "process"] }
 
 [profile.release]
