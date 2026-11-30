@@ -38,8 +38,12 @@ The runner pins provider kind, endpoint fingerprint, model, instructions,
 workspace, and tool grants in each session. Resume compares those identities:
 provider, endpoint, and model changes are refused, while instruction or grant
 changes need explicit operator approval and are recorded. Limits bound turns,
-calls, time, outputs, and optional context or usage admission. The final
-provider response—not a UI rendering—is what the engine journals and acts on.
+calls, time, outputs, and optional context or usage admission. A tool-less
+provider completion whose finish reason is `length` and whose visible text is
+empty stops as `limit_exceeded` with reason `max_tokens`; a truncated tool-less
+completion that still contains visible text may complete with a truncation
+warning. The final provider response—not a UI rendering—is what the engine
+journals and acts on.
 
 ## Tools are capabilities, not suggestions
 
