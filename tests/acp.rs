@@ -2075,6 +2075,10 @@ fn updates_and_outcomes_map_truthfully() {
         stop(mk(RunStatus::LimitExceeded, Some("max_turns"))).unwrap(),
         s::StopReason::MaxTurnRequests
     );
+    assert_eq!(
+        stop(mk(RunStatus::LimitExceeded, Some("max_tokens"))).unwrap(),
+        s::StopReason::MaxTokens
+    );
     // A permanent refusal before the next request is a protocol error, not a
     // retryable per-turn request limit.
     for why in [

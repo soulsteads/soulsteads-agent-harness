@@ -827,6 +827,51 @@ fn render_flags_report_what_actually_happened() {
     );
 }
 
+fn truncated_empty() -> Step {
+    Box::new(move |_| ModelResponse {
+        finish_reason: Some("length".into()),
+        content: Some("   ".into()),
+        tool_calls: vec![],
+        usage: Usage::default(),
+        served_model: Some("scripted".into()),
+    })
+}
+
+#[tokio::test]
+async fn an_empty_length_completion_is_reported_as_a_max_token_limit() {
+    let f = fx(
+        "",
+        TOOLS,
+        vec![truncated_empty(), say("must not be requested")],
+    );
+    let o = f.run("report the result", None).await;
+    assert_eq!(o.status, RunStatus::LimitExceeded, "{o:?}");
+    assert_eq!(o.reason.as_deref(), Some("max_tokens"), "{o:?}");
+    assert_eq!(o.final_text.as_deref(), None, "{o:?}");
+    assert_eq!(o.error.as_ref().unwrap()["finish_reason"], json!("length"));
+    assert_eq!(
+        f.prov.seen_tool.lock().unwrap().len(),
+        1,
+        "an empty length completion must not receive a follow-up request"
+    );
+    let finished = f
+        .records(&o.session_id)
+        .into_iter()
+        .find_map(|r| match r {
+            Record::RunFinished {
+                status,
+                reason,
+                provider_failure,
+                ..
+            } => Some((status, reason, provider_failure)),
+            _ => None,
+        })
+        .expect("terminal run record");
+    assert_eq!(finished.0, "limit_exceeded");
+    assert_eq!(finished.1.as_deref(), Some("max_tokens"));
+    assert!(finished.2.is_none(), "provider transport did not fail");
+}
+
 #[tokio::test]
 async fn evidence_hints_split_on_punctuation_count_each_word_once_and_empty_is_not_a_match() {
     let ask = |title: &'static str| tool("task_list", json!({"op":"evidence","title":title}));

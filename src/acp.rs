@@ -496,6 +496,9 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
                        "run_id": o.run_id}),
             ))
         }
+        RunStatus::LimitExceeded if o.reason.as_deref() == Some("max_tokens") => {
+            s::StopReason::MaxTokens
+        }
         RunStatus::LimitExceeded => s::StopReason::MaxTurnRequests,
         RunStatus::TimedOut | RunStatus::Failed | RunStatus::Uncertain | RunStatus::Blocked => {
             return Err(rpc(

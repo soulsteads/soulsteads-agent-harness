@@ -1905,6 +1905,27 @@ impl Engine {
                 }
 
                 if resp.tool_calls.is_empty() {
+                    let empty_output = resp
+                        .content
+                        .as_ref()
+                        .map(|text| text.trim().is_empty())
+                        .unwrap_or(true);
+                    if resp.finish_reason.as_deref() == Some("length") && empty_output {
+                        break 'run self.finish(
+                            &mut ctx,
+                            &run_id,
+                            RunStatus::LimitExceeded,
+                            Some("max_tokens".to_string()),
+                            None,
+                            turns,
+                            used,
+                            Some(serde_json::json!({
+                                "kind": "provider_finish_reason",
+                                "finish_reason": "length"
+                            })),
+                        )
+                        .await?;
+                    }
                     let reason = match resp.finish_reason.as_deref() {
                         Some("length") => {
                             Some("finish_reason=length: output may be truncated".to_string())
