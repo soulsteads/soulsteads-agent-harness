@@ -126,6 +126,46 @@ fn split_frontmatter(text: &str) -> Result<(String, String), PErr> {
     Ok((fm.join("\n"), body.join("\n").trim().to_string()))
 }
 
+/// Parse the portable Agent Skills frontmatter subset into its literal JSON
+/// object form for an MCP held-entry comparison. Remote frontmatter outside
+/// the existing strict subset is refused rather than guessed or normalized.
+pub(crate) fn frontmatter_json(bytes: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "SKILL.md is not valid UTF-8".to_string())?;
+    let (raw, _) = split_frontmatter(text).map_err(|(_, message)| message)?;
+    let parsed = parse_frontmatter(&raw).map_err(|(_, message)| message)?;
+    let name = parsed
+        .name
+        .ok_or_else(|| "SKILL.md frontmatter lacks name".to_string())?;
+    let description = parsed
+        .description
+        .ok_or_else(|| "SKILL.md frontmatter lacks description".to_string())?;
+    let mut map = serde_json::Map::new();
+    map.insert("name".into(), Value::String(name));
+    map.insert("description".into(), Value::String(description));
+    if let Some(license) = parsed.license {
+        map.insert("license".into(), Value::String(license));
+    }
+    if let Some(compatibility) = parsed.compatibility {
+        map.insert("compatibility".into(), Value::String(compatibility));
+    }
+    if !parsed.metadata.is_empty() {
+        map.insert(
+            "metadata".into(),
+            Value::Object(
+                parsed
+                    .metadata
+                    .into_iter()
+                    .map(|(key, value)| (key, Value::String(value)))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(allowed_tools) = parsed.allowed_tools {
+        map.insert("allowed-tools".into(), Value::String(allowed_tools));
+    }
+    Ok(Value::Object(map))
+}
+
 fn unquote(v: &str) -> Result<String, PErr> {
     let b = v.as_bytes();
     let q = b[0];

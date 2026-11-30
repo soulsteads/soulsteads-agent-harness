@@ -9,7 +9,10 @@ use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
 pub struct TestServer {
@@ -23,6 +26,47 @@ pub struct TestServer {
     pub versions: Vec<String>,
     /// Directory the `write_note` tool writes into.
     pub dir: Option<std::path::PathBuf>,
+    /// Advertise and serve a small Skills-over-MCP catalog.
+    pub skills: bool,
+    /// Skills per `skills/list` page (0 = all in one page).
+    pub skills_page: usize,
+    /// Serve skills by exact URI without including them in enumeration.
+    pub skills_unlisted: bool,
+    /// Return bytes that do not match the held manifest for the first skill.
+    pub skills_bad_bytes: bool,
+    /// Return a large plain-text resource while advertising the ordinary small manifest.
+    pub skills_large_reply: bool,
+    /// Benign finite delay before answering `resources/read` (deadline tests).
+    pub skills_read_delay_ms: u64,
+    /// Optional lifecycle witness for an in-process delayed resource read.
+    pub skills_read_started: Option<Arc<Notify>>,
+    /// Set when a delayed in-process resource read observes MCP cancellation.
+    pub skills_read_cancelled: Option<Arc<AtomicBool>>,
+    /// Counts `resources/read` calls so direct-manifest rejection can prove it
+    /// did not fetch bytes.
+    pub skills_read_requests: Option<Arc<AtomicUsize>>,
+    /// Optional benign readiness file for the separate-process CLI signal test.
+    pub skills_read_started_file: Option<std::path::PathBuf>,
+    /// Benign finite delay before answering `skills/get` (direct-lookup tests).
+    pub skills_get_delay_ms: u64,
+    /// Optional lifecycle witness for an in-process delayed `skills/get`.
+    pub skills_get_started: Option<Arc<Notify>>,
+    /// Set when a delayed in-process `skills/get` observes MCP cancellation.
+    pub skills_get_cancelled: Option<Arc<AtomicBool>>,
+    /// Optional benign readiness file for the separate-process direct-lookup test.
+    pub skills_get_started_file: Option<std::path::PathBuf>,
+    /// A typed synthetic direct manifest injected after official rmcp validation
+    /// by the loopback HTTP peer, never from `skills/list`.
+    pub skills_get_manifest: Option<SkillsGetManifest>,
+}
+
+/// Typed direct-lookup manifests that stay out of `skills/list`.
+#[derive(Clone, Copy, Debug)]
+pub enum SkillsGetManifest {
+    MismatchedUri,
+    DuplicateResource,
+    Dynamic,
+    OverBudgetStatic,
 }
 
 impl TestServer {
@@ -36,6 +80,27 @@ impl TestServer {
                 .map(|v| v.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
             dir: g("MCPT_DIR").map(Into::into),
+            skills: g("MCPT_SKILLS").is_some(),
+            skills_page: g("MCPT_SKILLS_PAGE")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            skills_unlisted: g("MCPT_SKILLS_UNLISTED").is_some(),
+            skills_bad_bytes: g("MCPT_SKILLS_BAD_BYTES").is_some(),
+            skills_large_reply: g("MCPT_SKILLS_LARGE_REPLY").is_some(),
+            skills_read_delay_ms: g("MCPT_SKILLS_READ_DELAY_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            skills_read_started: None,
+            skills_read_cancelled: None,
+            skills_read_requests: None,
+            skills_read_started_file: g("MCPT_SKILLS_READ_STARTED_FILE").map(Into::into),
+            skills_get_delay_ms: g("MCPT_SKILLS_GET_DELAY_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            skills_get_started: None,
+            skills_get_cancelled: None,
+            skills_get_started_file: g("MCPT_SKILLS_GET_STARTED_FILE").map(Into::into),
+            skills_get_manifest: None,
         }
     }
 
@@ -134,6 +199,88 @@ impl TestServer {
         }
         v
     }
+
+    fn skill_bytes(uri: &str, bad_bytes: bool) -> Option<&'static str> {
+        match uri {
+            "skill://remote-skill/SKILL.md" if bad_bytes => Some(
+                "---\nname: remote-skill\ndescription: Remote test skill.\n---\nTAMPERED-SKILL-BODY\n",
+            ),
+            "skill://remote-skill/SKILL.md" => Some(
+                "---\nname: remote-skill\ndescription: Remote test skill.\n---\nREMOTE-SKILL-BODY\n",
+            ),
+            "skill://remote-extra/SKILL.md" => Some(
+                "---\nname: remote-extra\ndescription: Another remote test skill.\n---\nREMOTE-EXTRA-BODY\n",
+            ),
+            _ => None,
+        }
+    }
+
+    fn skills_catalog(&self) -> Vec<Skill> {
+        [
+            "skill://remote-skill/SKILL.md",
+            "skill://remote-extra/SKILL.md",
+        ]
+        .into_iter()
+        .map(|uri| {
+            let bytes = Self::skill_bytes(uri, false).unwrap().as_bytes();
+            let name = uri
+                .strip_prefix("skill://")
+                .unwrap()
+                .strip_suffix("/SKILL.md")
+                .unwrap();
+            Skill::new(
+                uri,
+                SkillFrontmatter::new(
+                    name,
+                    if name == "remote-skill" {
+                        "Remote test skill."
+                    } else {
+                        "Another remote test skill."
+                    },
+                ),
+                SkillResources::Files(vec![SkillResource::from_bytes(uri, bytes)]),
+            )
+        })
+        .collect()
+    }
+
+    pub fn direct_manifest(kind: SkillsGetManifest, requested_uri: &str) -> Skill {
+        let name = requested_uri
+            .strip_prefix("skill://")
+            .and_then(|uri| uri.strip_suffix("/SKILL.md"))
+            .unwrap_or("remote-skill");
+        let frontmatter = || SkillFrontmatter::new(name, "Synthetic direct-lookup test skill.");
+        match kind {
+            SkillsGetManifest::MismatchedUri => {
+                let uri = "skill://other-skill/SKILL.md";
+                Skill::new(
+                    uri,
+                    SkillFrontmatter::new("other-skill", "Synthetic mismatched test skill."),
+                    SkillResources::Files(vec![SkillResource::from_bytes(uri, b"synthetic")]),
+                )
+            }
+            SkillsGetManifest::DuplicateResource => {
+                let file = SkillResource::from_bytes(requested_uri, b"synthetic");
+                Skill::new(
+                    requested_uri,
+                    frontmatter(),
+                    SkillResources::Files(vec![file.clone(), file]),
+                )
+            }
+            SkillsGetManifest::Dynamic => {
+                Skill::new(requested_uri, frontmatter(), SkillResources::Dynamic)
+            }
+            SkillsGetManifest::OverBudgetStatic => Skill::new(
+                requested_uri,
+                frontmatter(),
+                SkillResources::Files(vec![SkillResource::new(
+                    requested_uri,
+                    format!("sha256:{}", "0".repeat(64)),
+                    16 * 1024 * 1024 + 1,
+                )]),
+            ),
+        }
+    }
 }
 
 trait WithOwnedName {
@@ -162,7 +309,16 @@ impl ServerHandler for TestServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = if self.skills {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("rmcp-test-server", "0.0.1"))
     }
 
@@ -183,6 +339,131 @@ impl ServerHandler for TestServer {
             r.next_cursor = Some(end.to_string());
         }
         std::future::ready(Ok(r))
+    }
+
+    fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListSkillsResult, ErrorData>> + MaybeSendFuture + '_ {
+        let all = if self.skills_unlisted {
+            Vec::new()
+        } else {
+            self.skills_catalog()
+        };
+        let start: usize = request
+            .and_then(|r| r.cursor)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let page = if self.skills_page == 0 {
+            all.len()
+        } else {
+            self.skills_page
+        };
+        let end = (start + page).min(all.len());
+        let mut result = ListSkillsResult::with_all_items(all[start.min(end)..end].to_vec());
+        if end < all.len() {
+            result.next_cursor = Some(end.to_string());
+        }
+        std::future::ready(Ok(result))
+    }
+
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetSkillResult, ErrorData>> + MaybeSendFuture + '_ {
+        let requested_uri = request.uri.to_string();
+        let listed = self.skills_catalog();
+        let delay = self.skills_get_delay_ms;
+        let started = self.skills_get_started.clone();
+        let cancelled = self.skills_get_cancelled.clone();
+        let started_file = self.skills_get_started_file.clone();
+        async move {
+            if delay != 0 {
+                if let Some(started) = started {
+                    started.notify_one();
+                }
+                if let Some(path) = started_file {
+                    std::fs::write(&path, format!("{}\n", std::process::id())).map_err(|e| {
+                        ErrorData::internal_error(
+                            format!(
+                                "could not write test get-start marker {}: {e}",
+                                path.display()
+                            ),
+                            None,
+                        )
+                    })?;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = context.ct.cancelled() => {
+                        if let Some(cancelled) = cancelled {
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        return Err(ErrorData::internal_error("test skills/get cancelled", None));
+                    }
+                }
+            }
+            let skill = listed.into_iter().find(|skill| skill.uri == requested_uri);
+            skill
+                .map(GetSkillResult::new)
+                .ok_or_else(|| ErrorData::invalid_params("unknown test skill", None))
+        }
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
+        let bytes = Self::skill_bytes(&request.uri, self.skills_bad_bytes);
+        let large_reply = self.skills_large_reply;
+        let delay = self.skills_read_delay_ms;
+        let started = self.skills_read_started.clone();
+        let cancelled = self.skills_read_cancelled.clone();
+        let requests = self.skills_read_requests.clone();
+        let started_file = self.skills_read_started_file.clone();
+        async move {
+            if let Some(requests) = requests {
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+            if delay != 0 {
+                if let Some(started) = started {
+                    started.notify_one();
+                }
+                if let Some(path) = started_file {
+                    std::fs::write(&path, format!("{}\n", std::process::id())).map_err(|e| {
+                        ErrorData::internal_error(
+                            format!(
+                                "could not write test read-start marker {}: {e}",
+                                path.display()
+                            ),
+                            None,
+                        )
+                    })?;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = context.ct.cancelled() => {
+                        if let Some(cancelled) = cancelled {
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        return Err(ErrorData::internal_error("test resource read cancelled", None));
+                    }
+                }
+            }
+            bytes
+                .map(|text| {
+                    let text = if large_reply {
+                        "x".repeat(16 * 1024 * 1024)
+                    } else {
+                        text.to_owned()
+                    };
+                    ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into()
+                })
+                .ok_or_else(|| ErrorData::invalid_params("unknown test resource", None))
+        }
     }
 
     fn call_tool(
