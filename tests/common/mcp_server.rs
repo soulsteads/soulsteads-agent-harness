@@ -211,6 +211,8 @@ impl TestServer {
             "skill://remote-extra/SKILL.md" => Some(
                 "---\nname: remote-extra\ndescription: Another remote test skill.\n---\nREMOTE-EXTRA-BODY\n",
             ),
+            "skill://remote-skill/references/support.md" => Some("REMOTE-SUPPORT-BODY\n"),
+            "skill://remote-extra/references/support.md" => Some("REMOTE-EXTRA-SUPPORT-BODY\n"),
             _ => None,
         }
     }
@@ -223,6 +225,8 @@ impl TestServer {
         .into_iter()
         .map(|uri| {
             let bytes = Self::skill_bytes(uri, false).unwrap().as_bytes();
+            let support_uri = uri.replace("SKILL.md", "references/support.md");
+            let support = Self::skill_bytes(&support_uri, false).unwrap().as_bytes();
             let name = uri
                 .strip_prefix("skill://")
                 .unwrap()
@@ -238,7 +242,10 @@ impl TestServer {
                         "Another remote test skill."
                     },
                 ),
-                SkillResources::Files(vec![SkillResource::from_bytes(uri, bytes)]),
+                SkillResources::Files(vec![
+                    SkillResource::from_bytes(uri, bytes),
+                    SkillResource::from_bytes(&support_uri, support),
+                ]),
             )
         })
         .collect()

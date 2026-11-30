@@ -116,8 +116,11 @@ pub struct RunOutcome {
 #[derive(Default)]
 struct RunInputs {
     images: Vec<crate::image::ImageRef>,
-    /// Framed skill text for working requests in this run only.
-    skill: Option<String>,
+    /// Framed local skill text for working requests in this run only.
+    local_skill: Option<String>,
+    /// Framed remote entry text overlaid only on final provider requests.
+    /// It must never become a history or journal input.
+    remote_skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
 }
@@ -520,22 +523,15 @@ pub(crate) fn prepare_request(
     max: usize,
     turn: u32,
     semantic: bool,
-    skill: Option<&str>,
+    local_skill: Option<&str>,
+    remote_skill: Option<&str>,
 ) -> PreparedRequest {
     let mut messages = vec![Message::System {
         content: system_prompt.to_string(),
     }];
     messages.extend(history.iter().cloned());
-    if let Some(skill) = skill {
-        // Put explicitly requested guidance in the user role, separately
-        // framed from the user's task. Only edit the request copy, so neither
-        // replay nor a compaction summary automatically carries the preload.
-        if let Some(Message::User { content } | Message::UserImages { content, .. }) =
-            messages.iter_mut().rfind(|message| is_user(message))
-        {
-            *content = format!("{skill}\n\n{content}");
-        }
-    }
+    overlay_skill(&mut messages, local_skill);
+    overlay_skill(&mut messages, remote_skill);
     let before_bytes = messages.iter().map(msg_bytes).sum();
     let elided = bound_context(&mut messages, if semantic { 0 } else { max });
     let limit = over_context(&messages, max, turn, elided);
@@ -544,6 +540,19 @@ pub(crate) fn prepare_request(
         before_bytes,
         elided,
         limit,
+    }
+}
+
+/// Overlay a run-scoped attachment onto the request copy's newest user input.
+/// Callers select which attachments may participate in canonical history.
+fn overlay_skill(messages: &mut [Message], skill: Option<&str>) {
+    let Some(skill) = skill else {
+        return;
+    };
+    if let Some(Message::User { content } | Message::UserImages { content, .. }) =
+        messages.iter_mut().rfind(|message| is_user(message))
+    {
+        *content = format!("{skill}\n\n{content}");
     }
 }
 
@@ -821,6 +830,7 @@ impl Engine {
             1,
             semantic_compaction.is_some(),
             None,
+            None,
         );
         let after = measure(&p.messages);
         let (elided_messages, elided_bytes) = p.elided.map_or((0, 0), |(n, b, _)| (n, b));
@@ -989,7 +999,77 @@ impl Engine {
             None,
             RunInputs {
                 images: vec![],
-                skill: Some(skill),
+                local_skill: Some(skill),
+                remote_skill: None,
+                deadline: Some(deadline),
+            },
+        )
+        .await
+    }
+
+    /// Run one NEW CLI session with a selected remote Skills-over-MCP entry.
+    /// The entry bytes are digest/frontmatter verified by the opted-in origin,
+    /// framed only into this run's model requests, and never put in history or
+    /// the journal. Resume is intentionally unavailable: this is not a durable
+    /// authorization or activation grant.
+    pub async fn run_with_remote_skill(
+        &self,
+        req: RunRequest,
+        origin: &str,
+        uri: &str,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        if req.session_id.is_some()
+            || !req.ack_interrupted.is_empty()
+            || req.allow_instruction_change
+            || req.allow_grants_change
+        {
+            return Err(HarnessError::Config(
+                "remote skill activation requires a fresh session without resume or change acknowledgements"
+                    .into(),
+            ));
+        }
+        let host = self.mcp.as_ref().ok_or_else(|| {
+            HarnessError::Config(
+                "remote skill activation requires a connected, explicitly opted-in MCP origin"
+                    .into(),
+            )
+        })?;
+        let limits = &self.policy.limits;
+        let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);
+        // The outer guard shares the run deadline. Dropping the MCP read future
+        // on deadline/cancellation asks rmcp to cancel its pending peer request.
+        let entry = guarded(
+            host.read_remote_skill(origin, uri, &cancel),
+            &cancel,
+            deadline,
+        )
+        .await
+        .map_err(|s| {
+            HarnessError::Config(format!("remote skill read stopped: {}", stop_reason(s)))
+        })??;
+        let skill = crate::skills::frame_remote_entry(
+            &entry.origin,
+            &entry.uri,
+            &entry.sha256,
+            entry.bytes,
+            entry.text.as_bytes(),
+        )
+        .map_err(|e| HarnessError::Config(format!("remote skill framing failed: {e}")))?;
+        if skill.len() > limits.tool_output_max_bytes {
+            return Err(HarnessError::Config(format!(
+                "framed remote skill exceeds limits.tool_output_max_bytes={}",
+                limits.tool_output_max_bytes
+            )));
+        }
+        self.run_owned(
+            req,
+            cancel,
+            None,
+            RunInputs {
+                images: vec![],
+                local_skill: None,
+                remote_skill: Some(skill),
                 deadline: Some(deadline),
             },
         )
@@ -1201,7 +1281,8 @@ impl Engine {
         child_of: Option<Record>,
         RunInputs {
             images,
-            skill,
+            local_skill,
+            remote_skill,
             deadline,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
@@ -1633,7 +1714,8 @@ impl Engine {
                     limits.max_context_bytes,
                     turns,
                     semantic_compaction.is_some(),
-                    skill.as_deref(),
+                    local_skill.as_deref(),
+                    remote_skill.as_deref(),
                 );
                 // Admission: after every permitted elision the request must fit.
                 // What still exceeds it is protected material (system prompt,
@@ -1684,7 +1766,21 @@ impl Engine {
                     ).await?;
                 }
                 if let Some(selection) = &semantic_compaction {
-                    let history = messages[1..].to_vec();
+                    // Remote entries are transient provider overlays. Keep the
+                    // canonical selected history (including any local
+                    // attachment's established behavior) separate from the
+                    // final remote-overlaid wire request.
+                    let history = prepare_request(
+                        &self.system_prompt,
+                        &state.messages,
+                        limits.max_context_bytes,
+                        turns,
+                        true,
+                        local_skill.as_deref(),
+                        None,
+                    )
+                    .messages[1..]
+                        .to_vec();
                     ctx.journal.append(&Record::CompactionUsed {
                         run_id: run_id.clone(),
                         turn: turns,
@@ -2023,7 +2119,8 @@ impl Engine {
                     limits.max_context_bytes,
                     turns.saturating_add(1),
                     semantic_compaction.is_some(),
-                    skill.as_deref(),
+                    local_skill.as_deref(),
+                    remote_skill.as_deref(),
                 )
                 .before_bytes;
                 if threshold > 0

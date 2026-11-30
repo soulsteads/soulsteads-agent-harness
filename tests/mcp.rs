@@ -13,6 +13,7 @@ use common::*;
 use serde_json::{json, Value};
 use soulsteads_harness::config::{Config, Loaded};
 use soulsteads_harness::events::{Event, VecSink};
+use soulsteads_harness::instructions::sha256_hex;
 use soulsteads_harness::mcp::McpHost;
 use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
 use soulsteads_harness::{
@@ -309,6 +310,354 @@ async fn opted_in_skills_are_paged_and_verified_only_when_read() {
     assert!(read.text.contains("REMOTE-SKILL-BODY"), "{read:#?}");
     assert_eq!(read.sha256.len(), 64);
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_entry_activation_is_explicit_framed_and_never_journaled() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("used remote entry"))]).await;
+    let resource_reads = Arc::new(AtomicUsize::new(0));
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_requests: Some(resource_reads.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let s = Setup::new(d.path(), &provider.url);
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+
+    let outcome = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "use the selected entry".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "web",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the explicit, verified remote entry should run");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("REMOTE-SKILL-BODY"), "{}", requests[0]);
+    assert!(
+        requests[0].contains("trust=\\\"untrusted\\\""),
+        "{}",
+        requests[0]
+    );
+    assert_eq!(
+        resource_reads.load(Ordering::SeqCst),
+        1,
+        "only the selected entry point may be read; supporting files stay lazy"
+    );
+    let raw_journal = std::fs::read_to_string(s.session_path(&outcome.session_id)).unwrap();
+    assert!(
+        !raw_journal.contains("REMOTE-SKILL-BODY"),
+        "remote entry text must never be journaled: {raw_journal}"
+    );
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_entry_stays_on_normal_wire_turns_but_out_of_active_compaction_history() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![
+        ok(calls_body(&[(
+            "a",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "b",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "c",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "d",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(text_body("Summary: original history retained.")),
+        ok(text_body("Completed after active compaction.")),
+    ])
+    .await;
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &provider.url);
+    s.limits = "auto_compact_bytes = 4096";
+    std::fs::write(
+        s.workspace().join("history.txt"),
+        "history line\n".repeat(1200),
+    )
+    .unwrap();
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+
+    let outcome = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "Use the selected remote entry while checking history.".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "web",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("verified remote entry should survive an accepted active compaction");
+    assert_eq!(outcome.status, RunStatus::Completed);
+
+    let wire = provider.requests.lock().unwrap().clone();
+    assert_eq!(
+        wire.len(),
+        6,
+        "four tool rounds, one compactor, one final turn"
+    );
+    assert!(wire[0].contains("REMOTE-SKILL-BODY"), "{}", wire[0]);
+    assert!(wire[5].contains("REMOTE-SKILL-BODY"), "{}", wire[5]);
+    assert!(
+        !wire[4].contains("REMOTE-SKILL-BODY"),
+        "the compactor must receive selected underlying history, not the transient entry: {}",
+        wire[4]
+    );
+
+    let raw_journal = std::fs::read_to_string(s.session_path(&outcome.session_id)).unwrap();
+    let compaction_used: Value = raw_journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|record: &Value| record["kind"] == "compaction_used")
+        .expect("accepted compaction must record the selected history");
+    let journal_messages = serde_json::to_vec(&compaction_used["messages"]).unwrap();
+    assert_eq!(
+        compaction_used["messages_sha256"],
+        sha256_hex(&journal_messages),
+        "the digest must describe the exact journaled history"
+    );
+    assert!(
+        raw_journal.contains("\"kind\":\"compaction_used\""),
+        "{raw_journal}"
+    );
+    assert!(
+        !raw_journal.contains("REMOTE-SKILL-BODY"),
+        "including CompactionUsed, the journal must retain selected underlying history only: {raw_journal}"
+    );
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn invalid_or_mismatched_remote_entry_refuses_before_provider_or_journal() {
+    for (name, uri) in [
+        ("skill-peer", "skill://remote-skill/SKILL.md"),
+        ("other-origin", "skill://remote-skill/SKILL.md"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let provider = start(vec![]).await;
+        let s = Setup::new(d.path(), &provider.url);
+        let l = load(
+            &s,
+            &stdio_skills_entry(
+                "skill-peer",
+                &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_BAD_BYTES", "1")],
+            ),
+        );
+        let h = host(&l).await.unwrap();
+        let (e, _) = engine(&l, &s.home(), &h, None);
+        let result = e
+            .run_with_remote_skill(
+                RunRequest {
+                    task: "must not reach the provider".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                name,
+                uri,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.is_err(), "{name} must be rejected");
+        assert!(provider.requests.lock().unwrap().is_empty(), "{name}");
+        assert!(
+            !s.home().join("agents").exists(),
+            "{name} must not open or write a session journal"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn unopted_remote_origin_refuses_before_provider_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let s = Setup::new(d.path(), &provider.url);
+    let l = load(
+        &s,
+        &stdio_entry("skill-peer", "deny", &[("MCPT_SKILLS", "1")], &[]),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let result = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "must not reach the provider".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!s.home().join("agents").exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_run_frames_only_the_explicit_remote_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("used remote entry"))]).await;
+    let s = Setup::new(d.path(), &provider.url);
+    let cfg = d.path().join("remote-run.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_skills_entry("skill-peer", &[("MCPT_SKILLS", "1")])
+        ),
+    )
+    .unwrap();
+    let (cfg, home) = (
+        cfg.to_string_lossy().into_owned(),
+        s.home().to_string_lossy().into_owned(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args([
+                "--config",
+                &cfg,
+                "--home",
+                &home,
+                "run",
+                "--remote-skill-origin",
+                "skill-peer",
+                "--remote-skill-uri",
+                "skill://remote-skill/SKILL.md",
+                "use it",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("REMOTE-SKILL-BODY"), "{}", requests[0]);
+    assert!(
+        !requests[0].contains("REMOTE-SUPPORT-BODY"),
+        "{}",
+        requests[0]
+    );
+    let sessions = s.home().join("agents/tester/sessions");
+    let entry = std::fs::read_dir(sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = std::fs::read_to_string(entry).unwrap();
+    assert!(!journal.contains("REMOTE-SKILL-BODY"), "{journal}");
+}
+
+#[test]
+fn remote_skill_cli_requires_an_unambiguous_fresh_selector_before_provider_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(start(vec![]));
+    let s = Setup::new(d.path(), &provider.url);
+    let cfg = s.config_path();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--home",
+                s.home().to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let resumed = run(&[
+        "run",
+        "--remote-skill-origin",
+        "skill-peer",
+        "--remote-skill-uri",
+        "skill://remote-skill/SKILL.md",
+        "--session",
+        "existing-session",
+        "task",
+    ]);
+    assert_eq!(resumed.status.code(), Some(2), "{resumed:?}");
+    assert!(
+        String::from_utf8_lossy(&resumed.stderr).contains("cannot be used with"),
+        "{resumed:?}"
+    );
+    let missing_pair = run(&["run", "--remote-skill-origin", "skill-peer", "task"]);
+    assert_eq!(missing_pair.status.code(), Some(2), "{missing_pair:?}");
+    assert!(
+        String::from_utf8_lossy(&missing_pair.stderr).contains("required arguments"),
+        "{missing_pair:?}"
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(
+        !s.home().join("agents").exists(),
+        "selector rejection must happen before any session journal"
+    );
 }
 
 #[tokio::test]

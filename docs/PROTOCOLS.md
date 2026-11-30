@@ -96,33 +96,39 @@ names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
 OAuth, sampling, elicitation, or prompt browsing surface.
 
-### Skills-over-MCP (read-only preview)
+### Skills-over-MCP (read-only inspection + explicit entry activation)
 
 A server's Skills extension is ignored unless its own `[[mcp_servers]]` entry
 sets `skills = true`; omission is the legacy tool-only behavior. After the
 negotiated server capabilities declare `io.modelcontextprotocol/skills`, the
 client pages `skills/list`, holds each complete static manifest under the
 configured server name, and keeps remote origins separate from local skills
-and from every other server. Dynamic manifests are rejected. The catalog is
-available only through the read-only `mcp-skills` CLI subcommands (`list`,
-`inspect`, and `read`). For `inspect` or `read`, supply the configured server
-name and the exact `SKILL.md` URI. If the opted-in server did not enumerate it,
-the client requests its manifest with `skills/get` on that same connection.
-This does not add it to the enumerated catalog. `read` can also name a
-supporting resource URI from that manifest. Both `skills/get` and
-`resources/read` have a per-request deadline.
+and from every other server. Dynamic manifests are rejected. The catalog is available through the read-only `mcp-skills` CLI subcommands
+(`list`, `inspect`, and `read`). For `inspect` or `read`, supply the configured
+server name and the exact `SKILL.md` URI. If the opted-in server did not
+enumerate it, the client requests its manifest with `skills/get` on that same
+connection. `mcp-skills read` remains an operator-only inspection and may name
+one declared supporting resource URI. No remote bytes are fetched during
+catalog discovery. Each lazy read requires the exact held URI, size, SHA-256
+digest and (for SKILL.md) strict frontmatter equality before it is printed;
+reads use `limits.mcp_call_timeout_secs` and can be cancelled. The MCP
+transport bounds inbound data before JSON decoding; files are never executed.
 
-No remote bytes are fetched during catalog discovery. A lazy textual read
-requires the exact held URI, size, SHA-256 digest, and (for SKILL.md) strict
-frontmatter equality before it is printed. A read uses
-`limits.mcp_call_timeout_secs` and can be cancelled with SIGINT or SIGTERM.
-The pinned MCP transport bounds inbound data before JSON decoding: 16 MiB
-per stdio line, HTTP JSON response body, or HTTP SSE event. This wire limit
-is separate from `limits.skills_max_resource_bytes` (64 KiB by default), which
-limits the decoded file. Files are not materialized or executed. This
-milestone does **not** offer remote skills to model runs, activate them,
-persist approval, grant local code execution, spawn child agents, or enable
-hooks. `allowed-tools` and all remote content stay untrusted.
+For one **fresh CLI run** only, an operator can explicitly select a verified
+entry point with both `run --remote-skill-origin SERVER --remote-skill-uri URI
+TASK`. The pair cannot be combined with `--session`, acknowledgement/change
+flags, or images; it does not enable chat, ACP, local skill discovery, or any
+future/resumed turn. The Harness lazily reads only that entry point through the
+same opted-in origin, verifies its digest and recognized strict frontmatter,
+and frames its body as untrusted model context. The provider receives that
+framed remote content and may retain or repeat it. The remote body is never
+written to the local session journal, file system, or durable grants; its
+origin/URI selection is not a general authorization grant. Supporting resource
+files remain unavailable to run activation and are not read, materialized, or
+executed. If an in-run semantic compaction is accepted, its `CompactionUsed`
+record contains selected underlying session history, not the ephemeral remote
+entry. A provider response can still indirectly echo remote content and remains
+ordinary response history; the Harness cannot suppress that provider behavior.
 
 - A stdio server is a subprocess with your OS privileges. Its environment
   consists of configured entries and named pass-through variables.
