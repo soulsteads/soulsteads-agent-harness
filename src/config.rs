@@ -788,6 +788,10 @@ pub struct McpServerConfig {
     /// Per server-tool-name mode (`allow` | `ask` | `deny`).
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, crate::policy::ApprovalMode>,
+    /// Explicitly enable read-only Skills-over-MCP catalog discovery for this
+    /// server. Default false preserves the legacy MCP tool-only surface.
+    #[serde(default)]
+    pub skills: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -899,6 +903,11 @@ impl McpServerConfig {
             "default_approval": self.default_approval.as_str(),
             "tools": self.tools.iter().map(|(k, v)| (k.clone(), v.as_str())).collect::<std::collections::BTreeMap<_, _>>(),
         });
+        // Omitted when false so existing tool-only configurations retain their
+        // recorded grants identity; explicit remote-skill discovery is pinned.
+        if self.skills {
+            canon["skills"] = serde_json::json!(true);
+        }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
         if let Some(ca) = &self.ca_file {
@@ -990,6 +999,29 @@ mod tests {
         // the literal is not present in the recorded string
         assert!(!a.contains("alpha"), "{a}");
         assert!(a.starts_with("mcp_server:x:operator@"), "{a}");
+    }
+
+    #[test]
+    fn remote_skills_default_does_not_change_legacy_server_identity() {
+        use sha2::{Digest, Sha256};
+        let config: McpServerConfig =
+            toml::from_str("name=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n").unwrap();
+        assert!(!config.skills);
+        let legacy = serde_json::json!({
+            "transport": "stdio", "command": "/bin/true", "args": [],
+            "env_pass": [], "env": {}, "cwd": null, "url": null,
+            "header_name": null, "header_value_env": null,
+            "default_approval": "deny", "tools": {},
+        });
+        let digest = Sha256::digest(legacy.to_string().as_bytes());
+        let expected = format!(
+            "mcp_server:x:operator@{}",
+            &digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()[..16]
+        );
+        assert_eq!(config.identity(), expected);
     }
 
     #[test]

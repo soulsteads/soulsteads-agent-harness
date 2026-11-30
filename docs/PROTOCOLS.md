@@ -94,7 +94,35 @@ Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
 2025-11-25. It exposes bounded `tools/list` and `tools/call` results, with tool
 names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
-OAuth, sampling, elicitation, or resource and prompt browsing surface.
+OAuth, sampling, elicitation, or prompt browsing surface.
+
+### Skills-over-MCP (read-only preview)
+
+A server's Skills extension is ignored unless its own `[[mcp_servers]]` entry
+sets `skills = true`; omission is the legacy tool-only behavior. After the
+negotiated server capabilities declare `io.modelcontextprotocol/skills`, the
+client pages `skills/list`, holds each complete static manifest under the
+configured server name, and keeps remote origins separate from local skills
+and from every other server. Dynamic manifests are rejected. The catalog is
+available only through the read-only `mcp-skills` CLI subcommands (`list`,
+`inspect`, and `read`). For `inspect` or `read`, supply the configured server
+name and the exact `SKILL.md` URI. If the opted-in server did not enumerate it,
+the client requests its manifest with `skills/get` on that same connection.
+This does not add it to the enumerated catalog. `read` can also name a
+supporting resource URI from that manifest. Both `skills/get` and
+`resources/read` have a per-request deadline.
+
+No remote bytes are fetched during catalog discovery. A lazy textual read
+requires the exact held URI, size, SHA-256 digest, and (for SKILL.md) strict
+frontmatter equality before it is printed. A read uses
+`limits.mcp_call_timeout_secs` and can be cancelled with SIGINT or SIGTERM.
+The pinned MCP transport bounds inbound data before JSON decoding: 16 MiB
+per stdio line, HTTP JSON response body, or HTTP SSE event. This wire limit
+is separate from `limits.skills_max_resource_bytes` (64 KiB by default), which
+limits the decoded file. Files are not materialized or executed. This
+milestone does **not** offer remote skills to model runs, activate them,
+persist approval, grant local code execution, spawn child agents, or enable
+hooks. `allowed-tools` and all remote content stay untrusted.
 
 - A stdio server is a subprocess with your OS privileges. Its environment
   consists of configured entries and named pass-through variables.

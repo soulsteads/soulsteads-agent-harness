@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use rmcp::model::ListRootsResult;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ErrorCode,
-    ErrorData, Implementation, PaginatedRequestParams, ProtocolVersion,
+    ErrorData, GetSkillRequestParams, Implementation, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ResourceContents, Skill, SkillResources,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleClient, RunningService};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -30,6 +31,7 @@ use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, ServiceError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +55,38 @@ pub fn accepted_versions() -> Vec<ProtocolVersion> {
 pub struct Rejected {
     pub name: String,
     pub reason: String,
+}
+
+/// A remote Skills-over-MCP listing entry. `origin` is the harness-assigned
+/// configured server label, never a server-provided identity. `resources_verified`
+/// means the complete static manifest was validated; file bytes remain lazy and
+/// are verified only by [`McpHost::read_remote_skill`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteSkill {
+    pub origin: String,
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub resources_verified: bool,
+    pub resource_count: usize,
+    pub total_bytes: u64,
+}
+
+/// One lazily retrieved remote skill resource. This first read-only slice never
+/// materializes a remote file or executes it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteSkillRead {
+    pub origin: String,
+    pub uri: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub text: String,
+}
+
+#[derive(Clone)]
+struct RemoteSkillEntry {
+    visible: RemoteSkill,
+    entry: Skill,
 }
 
 /// What connecting to one server yielded. Emitted as an event on every run.
@@ -157,6 +191,8 @@ struct Server {
     service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
     group: Option<ProcGroup>,
     tools: Vec<ToolEntry>,
+    skills_enabled: bool,
+    remote_skills: Vec<RemoteSkillEntry>,
     denied: DeniedNames,
     report: McpReport,
     identity: String,
@@ -303,6 +339,261 @@ impl McpHost {
 
     pub fn reports(&self) -> Vec<McpReport> {
         self.servers.iter().map(|s| s.report.clone()).collect()
+    }
+
+    /// The read-only remote-skill catalog. Remote entries are never merged with
+    /// local skills and retain the configured server label as their origin.
+    pub fn remote_skills(&self) -> Vec<RemoteSkill> {
+        self.servers
+            .iter()
+            .flat_map(|server| {
+                server
+                    .remote_skills
+                    .iter()
+                    .map(|skill| skill.visible.clone())
+            })
+            .collect()
+    }
+
+    /// Return one held remote manifest without fetching file bytes.
+    pub fn inspect_remote_skill(
+        &self,
+        origin: &str,
+        uri: &str,
+    ) -> Result<RemoteSkill, HarnessError> {
+        self.servers
+            .iter()
+            .find(|server| server.name == origin)
+            .and_then(|server| {
+                server
+                    .remote_skills
+                    .iter()
+                    .find(|skill| skill.entry.uri == uri)
+            })
+            .map(|skill| skill.visible.clone())
+            .ok_or_else(|| {
+                HarnessError::mcp(
+                    origin,
+                    "mcp_skill_not_found",
+                    "no held, opt-in remote skill matches that origin and URI",
+                )
+            })
+    }
+
+    /// Inspect an exact skill URI, including skills not offered by enumeration.
+    /// This reads only a manifest; it neither activates nor caches the skill.
+    pub async fn lookup_remote_skill(
+        &self,
+        origin: &str,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<RemoteSkill, HarnessError> {
+        let server = self.remote_skill_origin(origin)?;
+        Ok(self
+            .resolve_remote_skill(server, uri, cancel)
+            .await?
+            .into_owned()
+            .visible)
+    }
+
+    fn remote_skill_origin(&self, origin: &str) -> Result<&Server, HarnessError> {
+        self.servers
+            .iter()
+            .find(|server| server.name == origin && server.skills_enabled)
+            .ok_or_else(|| {
+                HarnessError::mcp(
+                    origin,
+                    "mcp_skill_not_found",
+                    "no opted-in Skills server matches that origin",
+                )
+            })
+    }
+
+    async fn resolve_remote_skill<'a>(
+        &self,
+        server: &'a Server,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Cow<'a, RemoteSkillEntry>, HarnessError> {
+        let origin = server.name.as_str();
+        if let Some(held) = server
+            .remote_skills
+            .iter()
+            .find(|skill| skill.entry.uri == uri)
+        {
+            return Ok(Cow::Borrowed(held));
+        }
+        if uri.len() > 4096
+            || uri.chars().any(char::is_whitespace)
+            || rmcp::model::skill_name_from_uri(uri).is_none()
+            || reqwest::Url::parse(uri).is_err()
+        {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_skill_not_found",
+                "expected an absolute SKILL.md URI",
+            ));
+        }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HarnessError::mcp(origin, "mcp_skill_read_cancelled", "skills/get cancelled")),
+            result = tokio::time::timeout(
+                Duration::from_secs(self.limits.mcp_call_timeout_secs),
+                server.peer.get_skill(GetSkillRequestParams::new(uri)),
+            ) => result,
+        };
+        let entry = match result {
+            Err(_) => {
+                return Err(HarnessError::mcp(
+                    origin,
+                    "mcp_skill_read_timeout",
+                    "skills/get exceeded limits.mcp_call_timeout_secs",
+                ))
+            }
+            Ok(Err(ServiceError::McpError(e))) if e.code == ErrorCode::INVALID_PARAMS => {
+                return Err(HarnessError::mcp(
+                    origin,
+                    "mcp_skill_not_found",
+                    "server does not serve the requested skill URI",
+                ));
+            }
+            Ok(Err(_)) => {
+                return Err(HarnessError::mcp(
+                    origin,
+                    "mcp_skill_read_failed",
+                    "skills/get did not return a manifest",
+                ))
+            }
+            Ok(Ok(result)) => result.skill,
+        };
+        if entry.uri != uri || entry.validate().is_err() {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_skill_verification_failed",
+                "skills/get returned an invalid or non-matching manifest",
+            ));
+        }
+        admit_remote_skill(entry, &self.limits, origin)
+            .map(Cow::Owned)
+            .map_err(|_| {
+                HarnessError::mcp(
+                    origin,
+                    "mcp_skill_verification_failed",
+                    "skills/get manifest is not static and within limits",
+                )
+            })
+    }
+
+    /// Lazily read an entry-point `SKILL.md` from a verified manifest. It is useful
+    /// for the operator-facing inspect/read CLI only; it does not activate the
+    /// skill, grant tools, alter policy, write a cache, or materialize a file.
+    pub async fn read_remote_skill(
+        &self,
+        origin: &str,
+        skill_uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<RemoteSkillRead, HarnessError> {
+        self.read_remote_resource(origin, skill_uri, skill_uri, cancel)
+            .await
+    }
+
+    /// Lazily read one resource from the exact held manifest entry. The caller
+    /// must name both the skill entry and the resource so nested resources never
+    /// cross an approval/origin boundary by URI coincidence.
+    pub async fn read_remote_resource(
+        &self,
+        origin: &str,
+        skill_uri: &str,
+        resource_uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<RemoteSkillRead, HarnessError> {
+        let server = self.remote_skill_origin(origin)?;
+        let held = self.resolve_remote_skill(server, skill_uri, cancel).await?;
+        let SkillResources::Files(files) = &held.entry.resources else {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_skill_verification_failed",
+                "dynamic remote skills are not accepted",
+            ));
+        };
+        let expected = files
+            .iter()
+            .find(|file| file.uri == resource_uri)
+            .ok_or_else(|| {
+                HarnessError::mcp(
+                    origin,
+                    "mcp_skill_verification_failed",
+                    "resource is not listed by the held skill manifest",
+                )
+            })?;
+        if expected.size > self.limits.skills_max_resource_bytes as u64 {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_skill_limit_exceeded",
+                format!(
+                    "resource manifest size {} exceeds limits.skills_max_resource_bytes={}",
+                    expected.size, self.limits.skills_max_resource_bytes
+                ),
+            ));
+        }
+        let response = peer_read_resource(
+            &server.peer,
+            resource_uri,
+            Duration::from_secs(self.limits.mcp_call_timeout_secs),
+            cancel,
+        )
+        .await
+        .map_err(|e| match e {
+            RemoteReadError::TimedOut => HarnessError::mcp(
+                origin,
+                "mcp_skill_read_timeout",
+                format!(
+                    "resources/read exceeded {}s (limits.mcp_call_timeout_secs)",
+                    self.limits.mcp_call_timeout_secs
+                ),
+            ),
+            RemoteReadError::Cancelled => HarnessError::mcp(
+                origin,
+                "mcp_skill_read_cancelled",
+                "resources/read cancelled before a response was received",
+            ),
+            RemoteReadError::Failed(message) => {
+                HarnessError::mcp(origin, "mcp_skill_read_failed", message)
+            }
+        })?;
+        let bytes = read_exact_text_resource(response, resource_uri)
+            .map_err(|e| HarnessError::mcp(origin, "mcp_skill_verification_failed", e))?;
+        expected.verify(&bytes).map_err(|e| {
+            HarnessError::mcp(origin, "mcp_skill_verification_failed", e.to_string())
+        })?;
+        if resource_uri == held.entry.uri {
+            let actual = crate::skills::frontmatter_json(&bytes)
+                .map_err(|e| HarnessError::mcp(origin, "mcp_skill_verification_failed", e))?;
+            let advertised = serde_json::to_value(&held.entry.frontmatter)
+                .expect("serializing SDK frontmatter cannot fail");
+            if actual != advertised {
+                return Err(HarnessError::mcp(
+                    origin,
+                    "mcp_skill_verification_failed",
+                    "SKILL.md frontmatter differs from the verified skill manifest",
+                ));
+            }
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            HarnessError::mcp(
+                origin,
+                "mcp_skill_verification_failed",
+                "remote text resource was not valid UTF-8",
+            )
+        })?;
+        let sha256 = crate::instructions::sha256_hex(text.as_bytes());
+        Ok(RemoteSkillRead {
+            origin: origin.to_string(),
+            uri: resource_uri.to_string(),
+            sha256,
+            bytes: text.len(),
+            text,
+        })
     }
 
     /// True if any server announced `tools/list_changed` (not acted on).
@@ -569,6 +860,24 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         }
     };
     let (tools, rejected, listed_count, denied) = build_entries(cfg, limits, listed);
+    // Skills discovery is a separate explicit opt-in. Even then it is issued
+    // only after the negotiated server capabilities declared the extension.
+    let skills_enabled = cfg.skills && info.capabilities.supports_skills();
+    let remote_skills = if skills_enabled {
+        match list_all_skills(&peer, limits, name).await {
+            Ok(skills) => skills,
+            Err(e) => {
+                return Err(fail(
+                    service,
+                    group,
+                    HarnessError::mcp(name, "mcp_skills_list_failed", e),
+                )
+                .await)
+            }
+        }
+    } else {
+        vec![]
+    };
     let configured_unknown: Vec<String> = {
         let offered: BTreeSet<&str> = tools
             .iter()
@@ -612,6 +921,8 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         service: tokio::sync::Mutex::new(Some(service)),
         group,
         tools,
+        skills_enabled,
+        remote_skills,
         denied,
         report,
         identity: cfg.identity(),
@@ -672,6 +983,151 @@ fn map_init_error(
             false,
         ),
     }
+}
+
+enum RemoteReadError {
+    TimedOut,
+    Cancelled,
+    Failed(String),
+}
+
+async fn peer_read_resource(
+    peer: &Peer<RoleClient>,
+    uri: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<rmcp::model::ReadResourceResult, RemoteReadError> {
+    // rmcp's `read_resource_once` owns an abandoned-request guard: dropping
+    // this future after our timeout/cancellation sends its best-effort
+    // `notifications/cancelled` to the peer. The application still records a
+    // distinct terminal reason because peer cancellation is cooperative.
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(RemoteReadError::Cancelled),
+        response = tokio::time::timeout(timeout, peer.read_resource_once(ReadResourceRequestParams::new(uri))) => {
+            response.map_err(|_| RemoteReadError::TimedOut)?
+        }
+    }
+    .map_err(|e| RemoteReadError::Failed(format!("resources/read failed: {e}")))?;
+    match response {
+        ReadResourceResponse::Complete(result) => Ok(result),
+        ReadResourceResponse::InputRequired(_) => Err(RemoteReadError::Failed(
+            "resources/read requested client input; unsupported".into(),
+        )),
+        _ => Err(RemoteReadError::Failed(
+            "resources/read returned an unsupported response".into(),
+        )),
+    }
+}
+
+/// This first slice accepts one textual result for the exact requested URI.
+/// Binary/blob results remain unavailable rather than adding a decoder or
+/// writing an unverified file to disk.
+fn read_exact_text_resource(
+    response: rmcp::model::ReadResourceResult,
+    expected_uri: &str,
+) -> Result<Vec<u8>, String> {
+    let [content] = response.contents.as_slice() else {
+        return Err("resources/read must return exactly one content item".into());
+    };
+    match content {
+        ResourceContents::TextResourceContents { uri, text, .. } if uri == expected_uri => {
+            Ok(text.as_bytes().to_vec())
+        }
+        ResourceContents::TextResourceContents { .. } => {
+            Err("resources/read returned text for a different URI".into())
+        }
+        ResourceContents::BlobResourceContents { .. } => Err(
+            "binary resource content is not exposed by the initial read-only skills slice".into(),
+        ),
+        _ => Err("resources/read returned an unsupported resource content type".into()),
+    }
+}
+
+async fn list_all_skills(
+    peer: &Peer<RoleClient>,
+    limits: &Limits,
+    origin: &str,
+) -> Result<Vec<RemoteSkillEntry>, String> {
+    let mut listed = vec![];
+    let mut cursor: Option<String> = None;
+    for _ in 0..limits.mcp_max_list_pages {
+        let page = peer
+            .list_skills(Some(
+                PaginatedRequestParams::default().with_cursor(cursor.take()),
+            ))
+            .await
+            .map_err(|e| format!("skills/list failed: {e}"))?;
+        listed.extend(page.skills);
+        if listed.len() > limits.skills_max_skills {
+            return Err(format!(
+                "skills/list exceeds limits.skills_max_skills={}",
+                limits.skills_max_skills
+            ));
+        }
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    if cursor.is_some() {
+        return Err(format!(
+            "skills/list still paginating after {} pages (limits.mcp_max_list_pages)",
+            limits.mcp_max_list_pages
+        ));
+    }
+    rmcp::model::validate_skills(&listed)
+        .map_err(|e| format!("skills/list returned an invalid skill entry: {e}"))?;
+    let mut out = Vec::with_capacity(listed.len());
+    for entry in listed {
+        out.push(admit_remote_skill(entry, limits, origin)?);
+    }
+    Ok(out)
+}
+
+fn admit_remote_skill(
+    entry: Skill,
+    limits: &Limits,
+    origin: &str,
+) -> Result<RemoteSkillEntry, String> {
+    let SkillResources::Files(files) = &entry.resources else {
+        return Err(format!(
+                "skills/list entry {} is dynamic; this read-only client requires a complete digest manifest",
+                entry.uri
+            ));
+    };
+    if files.len() > 512 {
+        return Err(format!(
+            "skills/list entry {} exceeds the 512-resource limit",
+            entry.uri
+        ));
+    }
+    let total = files.iter().try_fold(0u64, |sum, file| {
+        sum.checked_add(file.size)
+            .ok_or_else(|| format!("skills/list entry {} overflows its byte total", entry.uri))
+    })?;
+    if total > 16 * 1024 * 1024 {
+        return Err(format!(
+            "skills/list entry {} exceeds the 16777216-byte total limit",
+            entry.uri
+        ));
+    }
+    let (description, _) = truncate_utf8(
+        &entry.frontmatter.description,
+        limits.mcp_max_description_bytes,
+    );
+    Ok(RemoteSkillEntry {
+        visible: RemoteSkill {
+            origin: origin.to_string(),
+            uri: entry.uri.clone(),
+            name: entry.frontmatter.name.clone(),
+            description,
+            resources_verified: true,
+            resource_count: files.len(),
+            total_bytes: total,
+        },
+        entry,
+    })
 }
 
 async fn list_all(
@@ -931,7 +1387,8 @@ pub fn client_matrix() -> Value {
         "transports": {"stdio": true, "streamable_http": true, "legacy_http_sse": false},
         "protocol_versions_accepted": accepted_versions().iter().map(|v| v.as_str().to_string()).collect::<Vec<_>>(),
         "features": {"tools": true, "tools_pagination": true, "tools_list_changed": "observed, not acted on",
-                     "resources": false, "prompts": false, "sampling": false, "elicitation": false,
+                     "resources": {"read": "skills_only_opt_in", "list": false, "subscribe": false},
+                     "prompts": false, "sampling": false, "elicitation": false,
                      "roots": false, "completions": false, "logging": false, "oauth": false, "tasks": false}
     })
 }
