@@ -94,6 +94,22 @@ enum Cmd {
         /// (nothing written, nothing sent) if unsupported; never dropped.
         #[arg(long = "image")]
         image: Vec<PathBuf>,
+        /// Configured MCP server label for the one remote SKILL.md entry point to
+        /// frame into this fresh run. Requires --remote-skill-uri.
+        #[arg(
+            long,
+            requires = "remote_skill_uri",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_origin: Option<String>,
+        /// Exact SKILL.md URI served by --remote-skill-origin. Remote skill
+        /// content is framed only for this run and is not journaled or resumable.
+        #[arg(
+            long,
+            requires = "remote_skill_origin",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_uri: Option<String>,
         #[command(flatten)]
         sel: Selection,
         #[arg(long, value_enum, default_value = "jsonl")]
@@ -444,7 +460,7 @@ async fn main() -> ExitCode {
             let result = match cmd {
                 McpSkillsCmd::List => Ok(json!({
                     "skills": host.remote_skills(),
-                    "model_exposure": "none: this read-only milestone does not activate or offer remote skills to model runs",
+                    "model_exposure": "none: this inspection command does not activate or offer remote skills to a model run",
                 })),
                 McpSkillsCmd::Inspect { origin, skill_uri } => host
                     .lookup_remote_skill(&origin, &skill_uri, &cancel)
@@ -489,6 +505,8 @@ async fn main() -> ExitCode {
             approve_ask,
             ask_tty,
             image,
+            remote_skill_origin,
+            remote_skill_uri,
             sel,
             format,
         } => {
@@ -567,19 +585,25 @@ async fn main() -> ExitCode {
                     Ok(x) => x,
                     Err(e) => return fail(&e, jsonl),
                 };
-            let result = engine
-                .run_with_images(
-                    RunRequest {
-                        task,
-                        session_id: session,
-                        ack_interrupted: ack,
-                        allow_instruction_change,
-                        allow_grants_change,
-                    },
-                    images,
-                    cancel,
-                )
-                .await;
+            let request = RunRequest {
+                task,
+                session_id: session,
+                ack_interrupted: ack,
+                allow_instruction_change,
+                allow_grants_change,
+            };
+            let result = match (remote_skill_origin, remote_skill_uri) {
+                (Some(origin), Some(uri)) => {
+                    // Clap rejects resume/change/image combinations before this
+                    // point; the engine repeats fresh-session admission before
+                    // any journal access or provider request.
+                    engine
+                        .run_with_remote_skill(request, &origin, &uri, cancel)
+                        .await
+                }
+                (None, None) => engine.run_with_images(request, images, cancel).await,
+                _ => unreachable!("clap requires the remote skill selector pair"),
+            };
             // Every exit path (completed, failed, cancelled, deadline, error)
             // closes MCP connections and kills their process groups.
             if let Some(h) = &host {
