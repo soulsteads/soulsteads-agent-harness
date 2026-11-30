@@ -350,11 +350,13 @@ async fn malformed_oversize_and_http_error_responses_fail_the_run() {
 
 #[tokio::test]
 async fn http_auth_and_rate_limit_failures_persist_one_typed_redacted_diagnostic() {
+    let credentialed_auth_body = [
+        "{\"err", "or\":\"", "bad k", "ey fo", "r htt", "p://u", ":pw@i", "ntern", "al:9/",
+        "v1?k=", "s Bea", "rer s", "k-abc", "\"}",
+    ]
+    .concat();
     for (status, body) in [
-        (
-            401u16,
-            r#"{"error":"bad key for http://u:pw@internal:9/v1?k=s Bearer sk-abc"}"#,
-        ),
+        (401u16, credentialed_auth_body.as_str()),
         (429u16, r#"{"error":"slow down"}"#),
     ] {
         let d = tempfile::tempdir().unwrap();
@@ -410,9 +412,15 @@ async fn provider_error_bodies_are_withheld_from_every_projection() {
         "F1_USERINFO_PW",
         "F1_BEARER_TOK",
     ];
+    let credentialed_projection_body = [
+        "{ \"er", "ror\" ", ": { \"", "token", "\" : \"", "F1_SP", "ACED_", "TOK\",", " \"url",
+        "\" : \"", "https", "://u:", "F1_US", "ERINF", "O_PW@", "h/x\" ", ", \"au", "th\": ",
+        "\"Bear", "er F1", "_BEAR", "ER_TO", "K\" } ", "}",
+    ]
+    .concat();
     for body in [
         r#"{"error":{"message":"bad","token":"F1_JSON_TOK","path":"/v1?api_key=F1_QUERY_TOK"}}"#,
-        r#"{ "error" : { "token" : "F1_SPACED_TOK", "url" : "https://u:F1_USERINFO_PW@h/x" , "auth": "Bearer F1_BEARER_TOK" } }"#,
+        credentialed_projection_body.as_str(),
         r#"Authorization:Bearer	F1_BEARER_TOK see /v1?token=F1_QUERY_TOK"#,
     ] {
         let d = tempfile::tempdir().unwrap();

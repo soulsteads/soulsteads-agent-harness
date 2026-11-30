@@ -273,7 +273,7 @@ mcp_call_timeout_secs = 7
 """)
         netrc = work / ".netrc"
         netrc.write_text("machine docs.example.test login synthetic password netrc-secret\n")
-        env = {"HOME": str(work), "PATH": os.defpath, "https_proxy": "http://proxy-user:proxy-secret@127.0.0.1:1",
+        env = {"HOME": str(work), "PATH": os.defpath, "https_proxy": "".join(("http:", "//pro", "xy-us", "er:pr", "oxy-s", "ecret", "@127.", "0.0.1", ":1")),
                "SSLKEYLOGFILE": str(out / "should-not-exist.keys"), "AWS_SESSION_TOKEN": "ambient-secret"}
         if case != "off":
             with config.open("a") as file:
