@@ -13,9 +13,9 @@
 //! sizes are bounded. A stdio server is an arbitrary subprocess with the
 //! operator's OS privileges; it is NOT sandboxed.
 
-use crate::config::{Limits, McpServerConfig, McpSource, McpTransport};
+use crate::config::{InlineFilesConfig, Limits, McpServerConfig, McpSource, McpTransport};
 use crate::error::HarnessError;
-use crate::policy::{ApprovalMode, Policy};
+use crate::policy::{ApprovalDecision, ApprovalMode, Approver, Policy};
 use crate::tools::{Effect, Tool, ToolError, ToolOutput, ToolRegistry};
 use async_trait::async_trait;
 #[allow(deprecated)]
@@ -41,6 +41,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const NAME_PREFIX: &str = "mcp__";
+/// Draft identifier pinned by the 8a859b8 file-uploads specification.
+const FILES_EXTENSION_ID: &str = "io.modelcontextprotocol/files";
+const FILES_INITIAL_REVISION: Option<&str> = None;
+const MAX_MIME_BYTES: usize = 127;
 /// Longest model-visible tool name (the common provider limit).
 pub const MAX_FULL_NAME: usize = 64;
 const STDERR_TAIL: usize = 2048;
@@ -121,6 +125,33 @@ struct ToolEntry {
     mode: ApprovalMode,
 }
 
+/// One CLI-originated inline file. Bytes are supplied directly by the operator
+/// through bounded stdin; no path, name, URL, or persisted handle exists.
+#[derive(Debug, Clone)]
+pub struct InlineUploadRequest {
+    pub origin: String,
+    pub tool: String,
+    pub argument: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Stable success signal. It deliberately excludes peer content, file name,
+/// digest, request ID, server response and all target data.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InlineUploadReceipt {
+    pub status: &'static str,
+    pub origin: String,
+    pub tool: String,
+    pub argument: String,
+    pub bytes: usize,
+}
+
+struct InlineTool {
+    schema: Value,
+    mode: ApprovalMode,
+}
+
 struct ProcGroup {
     pgid: i32,
     armed: AtomicBool,
@@ -191,6 +222,10 @@ struct Server {
     service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
     group: Option<ProcGroup>,
     tools: Vec<ToolEntry>,
+    /// Operator-only draft inline-file configuration and schemas. These are
+    /// never registered as model-visible tools.
+    inline_files: Option<InlineFilesConfig>,
+    inline_tools: BTreeMap<String, InlineTool>,
     skills_enabled: bool,
     remote_skills: Vec<RemoteSkillEntry>,
     denied: DeniedNames,
@@ -265,17 +300,36 @@ fn tail_text(tail: &Arc<Mutex<VecDeque<u8>>>) -> String {
     }
 }
 
-fn client_info() -> ClientConfig {
+fn client_info(inline_files: bool) -> ClientConfig {
+    let capabilities = if inline_files {
+        let mut extensions = rmcp::model::ExtensionCapabilities::new();
+        // Inline-only client: advertise an empty setting, never `upload` or
+        // `download`, so the peer cannot request an out-of-band transfer.
+        extensions.insert(FILES_EXTENSION_ID.into(), serde_json::Map::new());
+        ClientCapabilities::builder()
+            .enable_extensions_with(extensions)
+            .build()
+    } else {
+        ClientCapabilities::default()
+    };
     ClientConfig::new(
-        ClientCapabilities::default(),
+        capabilities,
         Implementation::new("soulsteads-harness", env!("CARGO_PKG_VERSION")),
     )
 }
 
-fn lifecycle() -> ClientLifecycleMode {
-    ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+fn lifecycle(inline_files: bool) -> ClientLifecycleMode {
+    if inline_files {
+        // File uploads are defined only for 2026-07-28+; do not attempt legacy
+        // initialization or a retry when this explicit experimental route is on.
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        }
+    } else {
+        ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        }
     }
 }
 
@@ -624,6 +678,136 @@ impl McpHost {
         }
     }
 
+    /// Operator-only, one-shot inline upload. This path never enters the model,
+    /// engine, ACP, journal, filesystem, or out-of-band transfer machinery.
+    pub async fn upload_inline(
+        &self,
+        request: InlineUploadRequest,
+        approver: Arc<dyn Approver>,
+        cancel: &CancellationToken,
+    ) -> Result<InlineUploadReceipt, HarnessError> {
+        let server = self
+            .servers
+            .iter()
+            .find(|s| s.name == request.origin)
+            .ok_or_else(|| {
+                HarnessError::mcp(
+                    &request.origin,
+                    "mcp_inline_upload_refused",
+                    "no configured origin matches this upload request",
+                )
+            })?;
+        let files = server.inline_files.as_ref().ok_or_else(|| {
+            HarnessError::mcp(
+                &request.origin,
+                "mcp_inline_upload_refused",
+                "inline upload is not explicitly enabled for this origin",
+            )
+        })?;
+        let inline = server.inline_tools.get(&request.tool).ok_or_else(|| {
+            HarnessError::mcp(
+                &request.origin,
+                "mcp_inline_upload_refused",
+                "the selected tool is not explicitly allowed for inline upload",
+            )
+        })?;
+        let peer_max = peer_inline_cap(&server.peer, &request.origin)?;
+        let plan =
+            validate_inline_upload(&inline.schema, &request, files.max_inline_bytes, peer_max)
+                .map_err(|message| {
+                    HarnessError::mcp(&request.origin, "mcp_inline_upload_refused", message)
+                })?;
+        if inline.mode == ApprovalMode::Ask {
+            let decision = approver
+                .approve(
+                    &crate::policy::ApprovalRequest {
+                        session_id: "inline-upload".into(),
+                        run_id: "inline-upload".into(),
+                        attempt_id: uuid::Uuid::new_v4().to_string(),
+                        call_id: uuid::Uuid::new_v4().to_string(),
+                        tool: format!("mcp__{}__{}", request.origin, request.tool),
+                        // Never present bytes, digest, a filename, or server data to an approver.
+                        arguments: json!({request.argument.clone(): {"mimeType": request.mime_type, "size": request.bytes.len()}}),
+                        effect: "unknown",
+                    },
+                    cancel,
+                )
+                .await;
+            if !matches!(decision, ApprovalDecision::Allow { .. }) {
+                return Err(HarnessError::mcp(
+                    &request.origin,
+                    "mcp_inline_upload_refused",
+                    "operator approval was not granted",
+                ));
+            }
+        }
+        let mut file = serde_json::Map::new();
+        file.insert(
+            "id".into(),
+            Value::String(format!("inline-{}", uuid::Uuid::new_v4())),
+        );
+        file.insert("mimeType".into(), Value::String(request.mime_type.clone()));
+        file.insert("size".into(), json!(request.bytes.len()));
+        if plan.digest_required {
+            file.insert(
+                "digest".into(),
+                json!({"algorithm": "sha-256", "value": sha256_base64url(&request.bytes)}),
+            );
+        }
+        // Draft §File Arguments: an empty file has no `data` member.
+        if !request.bytes.is_empty() {
+            file.insert(
+                "data".into(),
+                Value::String(crate::image::base64_encode(&request.bytes)),
+            );
+        }
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(request.argument.clone(), Value::Object(file));
+        validate_generated_inline_arguments(
+            &inline.schema,
+            &request,
+            &Value::Object(arguments.clone()),
+        )
+        .map_err(|message| {
+            HarnessError::mcp(&request.origin, "mcp_inline_upload_refused", message)
+        })?;
+        let mut params = CallToolRequestParams::new(request.tool.clone());
+        params.arguments = Some(arguments);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(HarnessError::mcp(
+                &request.origin, "mcp_inline_upload_unknown", "cancelled while the inline call was in flight"
+            )),
+            r = tokio::time::timeout(
+                Duration::from_secs(self.limits.mcp_call_timeout_secs),
+                server.peer.call_tool_once(params),
+            ) => r,
+        };
+        match response {
+            Ok(Ok(CallToolResponse::Complete(result)))
+                if complete_inline_ack(&result) && !peer_requested_out_of_band(&result) =>
+            {
+                // This acknowledges one complete MCP call only. It never proves
+                // storage durability or any tool-side effect beyond the peer's receipt.
+                Ok(InlineUploadReceipt {
+                    status: "inline_upload_completed",
+                    origin: request.origin,
+                    tool: request.tool,
+                    argument: request.argument,
+                    bytes: request.bytes.len(),
+                })
+            }
+            // After `tools/call` was issued, every failure, protocol deviation,
+            // intermediate response, cancellation, or absent/invalid reply is
+            // uncertain. Do not expose peer details, retry, poll, or follow targets.
+            _ => Err(HarnessError::mcp(
+                &request.origin,
+                "mcp_inline_upload_unknown",
+                "the inline call did not return an explicit complete acknowledgement; its effect is unknown and will not be retried",
+            )),
+        }
+    }
+
     /// Close every connection and make sure no child process or descendant in
     /// its process group survives. Idempotent.
     pub async fn shutdown(&self) {
@@ -656,14 +840,15 @@ async fn start_transport(
     changed: &Arc<AtomicBool>,
 ) -> Result<Started, (HarnessError, bool)> {
     let name = cfg.name.as_str();
-    let mut info = client_info();
+    let inline_files = cfg.inline_files.is_some();
+    let mut info = client_info(inline_files);
     if legacy {
         info.protocol_version = ProtocolVersion::V_2025_11_25;
     }
     let mode = if legacy {
         ClientLifecycleMode::Initialize
     } else {
-        lifecycle()
+        lifecycle(inline_files)
     };
     let handler = Handler {
         info,
@@ -787,10 +972,12 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
     let changed = Arc::new(AtomicBool::new(false));
     let (service, group) = match start_transport(cfg, false, &changed).await {
         Ok(s) => s,
-        Err((_, true)) => match start_transport(cfg, true, &changed).await {
-            Ok(s) => s,
-            Err((e, _)) => return Err(e),
-        },
+        Err((_, true)) if cfg.inline_files.is_none() => {
+            match start_transport(cfg, true, &changed).await {
+                Ok(s) => s,
+                Err((e, _)) => return Err(e),
+            }
+        }
         Err((e, _)) => return Err(e),
     };
 
@@ -859,6 +1046,7 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
             .await)
         }
     };
+    let inline_tools = build_inline_tools(cfg, &listed);
     let (tools, rejected, listed_count, denied) = build_entries(cfg, limits, listed);
     // Skills discovery is a separate explicit opt-in. Even then it is issued
     // only after the negotiated server capabilities declared the extension.
@@ -921,6 +1109,8 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         service: tokio::sync::Mutex::new(Some(service)),
         group,
         tools,
+        inline_files: cfg.inline_files.clone(),
+        inline_tools,
         skills_enabled,
         remote_skills,
         denied,
@@ -1159,6 +1349,40 @@ async fn list_all(
     Ok(out)
 }
 
+fn schema_contains_file(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.contains_key("x-mcp-file") || map.values().any(schema_contains_file)
+        }
+        Value::Array(values) => values.iter().any(schema_contains_file),
+        _ => false,
+    }
+}
+
+/// Keep draft file schemas out of the ordinary MCP registry: model-produced
+/// arguments cannot select or supply operator bytes. Only an explicit configured
+/// tool can later be reached by `mcp-upload`.
+fn build_inline_tools(
+    cfg: &McpServerConfig,
+    listed: &[rmcp::model::Tool],
+) -> BTreeMap<String, InlineTool> {
+    if cfg.inline_files.is_none() {
+        return BTreeMap::new();
+    }
+    listed
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.name.to_string();
+            let mode = cfg.tools.get(&name).copied()?;
+            if mode == ApprovalMode::Deny {
+                return None;
+            }
+            let schema = Value::Object((*tool.input_schema).clone());
+            schema_contains_file(&schema).then_some((name, InlineTool { schema, mode }))
+        })
+        .collect()
+}
+
 fn build_entries(
     cfg: &McpServerConfig,
     limits: &Limits,
@@ -1221,6 +1445,13 @@ fn build_entries(
             continue;
         }
         let schema = Value::Object((*t.input_schema).clone());
+        if schema_contains_file(&schema) {
+            reject(
+                "x-mcp-file inputs are reserved for the operator-only inline upload CLI",
+                &mut rejected,
+            );
+            continue;
+        }
         if schema.get("type").and_then(Value::as_str) != Some("object") {
             reject(
                 "inputSchema must be a JSON-Schema object with type=object",
@@ -1249,6 +1480,562 @@ fn build_entries(
         });
     }
     (entries, rejected, total, denied)
+}
+
+struct InlinePlan {
+    digest_required: bool,
+    field_cap: usize,
+}
+
+fn peer_inline_cap(peer: &Peer<RoleClient>, origin: &str) -> Result<usize, HarnessError> {
+    let info = peer.peer_info().ok_or_else(|| {
+        HarnessError::mcp(
+            origin,
+            "mcp_inline_upload_refused",
+            "the peer did not advertise the draft files extension for modern MCP",
+        )
+    })?;
+    let settings = if info.protocol_version == ProtocolVersion::V_2026_07_28 {
+        info.capabilities
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get(FILES_EXTENSION_ID))
+            .cloned()
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        HarnessError::mcp(
+            origin,
+            "mcp_inline_upload_refused",
+            "the peer did not advertise the draft files extension for modern MCP",
+        )
+    })?;
+    if settings.get("revision") != FILES_INITIAL_REVISION.map(Value::from).as_ref() {
+        return Err(HarnessError::mcp(
+            origin,
+            "mcp_inline_upload_refused",
+            "the peer advertised an unsupported files extension revision",
+        ));
+    }
+    settings
+        .get("maxInlineBytes")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            HarnessError::mcp(
+                origin,
+                "mcp_inline_upload_refused",
+                "the peer did not advertise a positive usable inline byte limit",
+            )
+        })
+}
+
+fn is_mime(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_MIME_BYTES || !value.is_ascii() || value.contains(' ')
+    {
+        return false;
+    }
+    let Some((kind, subtype)) = value.split_once('/') else {
+        return false;
+    };
+    !kind.is_empty()
+        && !subtype.is_empty()
+        && !subtype.contains('/')
+        && kind
+            .bytes()
+            .chain(subtype.bytes())
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+}
+
+/// Refuse CLI fields that are locally knowable before stdin is consumed or the
+/// selected peer starts. Peer-advertised schema and byte-cap checks remain in
+/// [`McpHost::upload_inline`] after the one selected connection is established.
+pub fn validate_inline_upload_cli_config(
+    config: &McpServerConfig,
+    tool: &str,
+    argument: &str,
+    mime_type: &str,
+) -> Result<(), HarnessError> {
+    if !config
+        .inline_files
+        .as_ref()
+        .is_some_and(|files| files.enabled)
+    {
+        return Err(HarnessError::mcp(
+            &config.name,
+            "mcp_inline_upload_refused",
+            "inline upload is not explicitly enabled for this origin",
+        ));
+    }
+    if !validate_name(tool) {
+        return Err(HarnessError::mcp(
+            &config.name,
+            "mcp_inline_upload_refused",
+            "the selected tool name is not valid for inline upload",
+        ));
+    }
+    if argument.is_empty() {
+        return Err(HarnessError::mcp(
+            &config.name,
+            "mcp_inline_upload_refused",
+            "the selected argument must not be empty",
+        ));
+    }
+    if !is_mime(mime_type) {
+        return Err(HarnessError::mcp(
+            &config.name,
+            "mcp_inline_upload_refused",
+            "the supplied MIME type is not supported for inline upload",
+        ));
+    }
+    if !matches!(
+        config.tools.get(tool),
+        Some(ApprovalMode::Allow | ApprovalMode::Ask)
+    ) {
+        return Err(HarnessError::mcp(
+            &config.name,
+            "mcp_inline_upload_refused",
+            "the selected tool is not explicitly authorized for inline upload",
+        ));
+    }
+    Ok(())
+}
+
+/// The inline route deliberately recognizes only a closed FileInput-shaped
+/// schema. It is not a JSON Schema implementation: annotations are inert, and
+/// every assertion outside `type`, `const`, and `enum` is refused before bytes
+/// reach the peer.
+const INLINE_SCHEMA_ANNOTATIONS: &[&str] = &[
+    "title",
+    "description",
+    "examples",
+    "default",
+    "$comment",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+];
+
+fn schema_object<'a>(
+    value: &'a Value,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("the selected {label} is not an object"))
+}
+
+fn allow_schema_keywords(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) && !INLINE_SCHEMA_ANNOTATIONS.contains(&key.as_str()) {
+            return Err(format!(
+                "the selected {label} uses an unsupported schema keyword"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn required_names(
+    object: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<BTreeSet<String>, String> {
+    let entries = object
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("the selected {label} has no valid required list"))?;
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let name = entry
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("the selected {label} has no valid required list"))?;
+        if !names.insert(name.to_owned()) {
+            return Err(format!("the selected {label} has no valid required list"));
+        }
+    }
+    Ok(names)
+}
+
+fn require_exact_members(
+    object: &serde_json::Map<String, Value>,
+    expected: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    let actual = required_names(object, label)?;
+    if actual.len() != expected.len() || !expected.iter().all(|name| actual.contains(*name)) {
+        return Err(format!(
+            "the selected {label} has unsupported required members"
+        ));
+    }
+    Ok(())
+}
+
+fn schema_properties<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    object
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("the selected {label} has no valid properties"))
+}
+
+fn valid_leaf_type(value: &Value, wanted: &str) -> bool {
+    match wanted {
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        _ => false,
+    }
+}
+
+fn validate_leaf_schema<'a>(
+    schema: &'a Value,
+    wanted: &str,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let object = schema_object(schema, label)?;
+    allow_schema_keywords(object, &["type", "const", "enum"], label)?;
+    if object.get("type").and_then(Value::as_str) != Some(wanted) {
+        return Err(format!("the selected {label} has an unsupported type"));
+    }
+    if let Some(value) = object.get("const") {
+        if !valid_leaf_type(value, wanted) {
+            return Err(format!("the selected {label} has an invalid const"));
+        }
+    }
+    if let Some(values) = object.get("enum").and_then(Value::as_array) {
+        if values.is_empty() || !values.iter().all(|value| valid_leaf_type(value, wanted)) {
+            return Err(format!("the selected {label} has an invalid enum"));
+        }
+    } else if object.contains_key("enum") {
+        return Err(format!("the selected {label} has an invalid enum"));
+    }
+    Ok(object)
+}
+
+fn validate_leaf_value(
+    schema: &Value,
+    value: &Value,
+    wanted: &str,
+    label: &str,
+) -> Result<(), String> {
+    let object = validate_leaf_schema(schema, wanted, label)?;
+    if !valid_leaf_type(value, wanted) {
+        return Err(format!("the generated {label} has the wrong type"));
+    }
+    if object
+        .get("const")
+        .is_some_and(|expected| expected != value)
+    {
+        return Err(format!(
+            "the generated {label} does not match the selected schema"
+        ));
+    }
+    if let Some(values) = object.get("enum").and_then(Value::as_array) {
+        if !values.iter().any(|candidate| candidate == value) {
+            return Err(format!(
+                "the generated {label} does not match the selected schema"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_digest_schema(schema: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    let digest = schema_object(schema, "digest schema")?;
+    allow_schema_keywords(
+        digest,
+        &["type", "properties", "required", "additionalProperties"],
+        "digest schema",
+    )?;
+    if digest.get("type").and_then(Value::as_str) != Some("object")
+        || digest.get("additionalProperties") != Some(&Value::Bool(false))
+    {
+        return Err("the selected digest schema is not a closed object".into());
+    }
+    let properties = schema_properties(digest, "digest schema")?;
+    if properties.len() != 2
+        || !properties.contains_key("algorithm")
+        || !properties.contains_key("value")
+    {
+        return Err("the selected digest schema has unsupported properties".into());
+    }
+    require_exact_members(digest, &["algorithm", "value"], "digest schema")?;
+    validate_leaf_schema(&properties["algorithm"], "string", "digest algorithm")?;
+    validate_leaf_schema(&properties["value"], "string", "digest value")?;
+    Ok(digest)
+}
+
+fn validate_inline_shape(
+    schema: &Value,
+    request: &InlineUploadRequest,
+) -> Result<InlinePlan, String> {
+    if !is_mime(&request.mime_type) {
+        return Err("the supplied MIME type is not supported for inline upload".into());
+    }
+    let root = schema_object(schema, "tool input schema")?;
+    allow_schema_keywords(
+        root,
+        &["type", "properties", "required", "additionalProperties"],
+        "tool input schema",
+    )?;
+    if root.get("type").and_then(Value::as_str) != Some("object")
+        || root.get("additionalProperties") != Some(&Value::Bool(false))
+    {
+        return Err("the selected tool has no closed direct object input schema".into());
+    }
+    let root_properties = schema_properties(root, "tool input schema")?;
+    if root_properties.len() != 1 || !root_properties.contains_key(&request.argument) {
+        return Err("the selected tool does not have one file argument".into());
+    }
+    require_exact_members(root, &[&request.argument], "tool input schema")?;
+
+    let file = schema_object(&root_properties[&request.argument], "file schema")?;
+    allow_schema_keywords(
+        file,
+        &[
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "x-mcp-file",
+        ],
+        "file schema",
+    )?;
+    if file.get("type").and_then(Value::as_str) != Some("object")
+        || file.get("additionalProperties") != Some(&Value::Bool(false))
+    {
+        return Err("the selected x-mcp-file schema is not a closed object".into());
+    }
+    let properties = schema_properties(file, "file schema")?;
+    if !properties.keys().all(|name| {
+        matches!(
+            name.as_str(),
+            "id" | "name" | "mimeType" | "size" | "digest" | "data"
+        )
+    }) || !["id", "mimeType", "size"]
+        .iter()
+        .all(|name| properties.contains_key(*name))
+    {
+        return Err("the selected x-mcp-file schema has unsupported properties".into());
+    }
+    let required = required_names(file, "file schema")?;
+    if !required.iter().all(|name| {
+        matches!(
+            name.as_str(),
+            "id" | "mimeType" | "size" | "digest" | "data"
+        )
+    }) || !["id", "mimeType", "size"]
+        .iter()
+        .all(|name| required.contains(*name))
+    {
+        return Err("the selected x-mcp-file schema has unsupported required members".into());
+    }
+    if request.bytes.is_empty() && required.contains("data") {
+        return Err("the selected schema requires data for an empty inline file".into());
+    }
+    if !request.bytes.is_empty() && !properties.contains_key("data") {
+        return Err("the selected schema cannot accept inline data".into());
+    }
+    validate_leaf_schema(&properties["id"], "string", "file id")?;
+    validate_leaf_schema(&properties["mimeType"], "string", "file MIME type")?;
+    validate_leaf_schema(&properties["size"], "integer", "file size")?;
+    if let Some(data) = properties.get("data") {
+        validate_leaf_schema(data, "string", "file data")?;
+    }
+    if let Some(name) = properties.get("name") {
+        validate_leaf_schema(name, "string", "file name")?;
+    }
+    if let Some(digest) = properties.get("digest") {
+        validate_digest_schema(digest)?;
+    }
+    let digest_required = required.contains("digest");
+    if digest_required && !properties.contains_key("digest") {
+        return Err("the selected schema requires an invalid digest".into());
+    }
+
+    let descriptor = file
+        .get("x-mcp-file")
+        .and_then(Value::as_object)
+        .ok_or("the selected argument is not marked with x-mcp-file")?;
+    if !descriptor
+        .keys()
+        .all(|key| matches!(key.as_str(), "maxSize" | "accept"))
+    {
+        return Err("x-mcp-file uses an unsupported descriptor member".into());
+    }
+    let field_cap = match descriptor.get("maxSize") {
+        None => usize::MAX,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("x-mcp-file maxSize is not a usable non-negative integer")?,
+        Some(_) => return Err("x-mcp-file maxSize is not a usable non-negative integer".into()),
+    };
+    if let Some(accept) = descriptor.get("accept") {
+        let accepts = accept
+            .as_array()
+            .ok_or("x-mcp-file accept is not an array")?;
+        if accepts.is_empty()
+            || !accepts
+                .iter()
+                .all(|entry| entry.as_str().is_some_and(is_mime))
+            || !accepts
+                .iter()
+                .any(|entry| entry.as_str() == Some(&request.mime_type))
+        {
+            return Err("the supplied MIME type is not accepted by x-mcp-file".into());
+        }
+    }
+    Ok(InlinePlan {
+        digest_required,
+        field_cap,
+    })
+}
+
+fn validate_inline_upload(
+    schema: &Value,
+    request: &InlineUploadRequest,
+    local_cap: usize,
+    peer_cap: usize,
+) -> Result<InlinePlan, String> {
+    let plan = validate_inline_shape(schema, request)?;
+    if request.bytes.len() > local_cap.min(peer_cap).min(plan.field_cap) {
+        return Err("the supplied bytes exceed an inline upload limit".into());
+    }
+    Ok(plan)
+}
+
+fn validate_generated_inline_arguments(
+    schema: &Value,
+    request: &InlineUploadRequest,
+    arguments: &Value,
+) -> Result<(), String> {
+    validate_inline_shape(schema, request)?;
+    let root = schema_object(schema, "tool input schema")?;
+    let root_properties = schema_properties(root, "tool input schema")?;
+    let file_schema = schema_object(&root_properties[&request.argument], "file schema")?;
+    let file_properties = schema_properties(file_schema, "file schema")?;
+    let required = required_names(file_schema, "file schema")?;
+
+    let argument_map = arguments
+        .as_object()
+        .filter(|map| map.len() == 1 && map.contains_key(&request.argument))
+        .ok_or("the generated request does not have the selected file argument")?;
+    let file = argument_map[&request.argument]
+        .as_object()
+        .ok_or("the generated file argument is not an object")?;
+    if !required.iter().all(|name| file.contains_key(name))
+        || file.keys().any(|name| !file_properties.contains_key(name))
+        || file.keys().any(|name| {
+            !matches!(
+                name.as_str(),
+                "id" | "mimeType" | "size" | "digest" | "data"
+            )
+        })
+    {
+        return Err("the generated file does not match the selected properties".into());
+    }
+    if request.bytes.is_empty() {
+        if file.contains_key("data") {
+            return Err("the generated empty file must omit data".into());
+        }
+    } else if !file.contains_key("data") {
+        return Err("the generated non-empty file has no data".into());
+    }
+    validate_leaf_value(&file_properties["id"], &file["id"], "string", "file id")?;
+    validate_leaf_value(
+        &file_properties["mimeType"],
+        &file["mimeType"],
+        "string",
+        "file MIME type",
+    )?;
+    validate_leaf_value(
+        &file_properties["size"],
+        &file["size"],
+        "integer",
+        "file size",
+    )?;
+    if let Some(data) = file.get("data") {
+        validate_leaf_value(&file_properties["data"], data, "string", "file data")?;
+    }
+    if let Some(digest) = file.get("digest") {
+        let digest_schema = validate_digest_schema(&file_properties["digest"])?;
+        let digest_properties = schema_properties(digest_schema, "digest schema")?;
+        let digest = digest
+            .as_object()
+            .filter(|map| {
+                map.len() == 2 && map.contains_key("algorithm") && map.contains_key("value")
+            })
+            .ok_or("the generated digest is not a complete object")?;
+        validate_leaf_value(
+            &digest_properties["algorithm"],
+            &digest["algorithm"],
+            "string",
+            "digest algorithm",
+        )?;
+        validate_leaf_value(
+            &digest_properties["value"],
+            &digest["value"],
+            "string",
+            "digest value",
+        )?;
+    }
+    Ok(())
+}
+
+fn complete_inline_ack(result: &rmcp::model::CallToolResult) -> bool {
+    // rmcp can deserialize a legacy missing resultType or default missing
+    // content. This modern inline-only route requires an explicit complete
+    // discriminator and explicit non-error acknowledgement, never a default.
+    result
+        .result_type
+        .as_ref()
+        .is_some_and(|kind| kind.is_complete())
+        && result.is_error == Some(false)
+}
+
+fn peer_requested_out_of_band(result: &rmcp::model::CallToolResult) -> bool {
+    // This closed inline-only route supports no Files result extensions. Reject
+    // the whole reserved namespace without inspecting its values so downloads,
+    // malformed shapes, and future extension forms cannot direct follow-up work.
+    if result
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.0.contains_key("io.modelcontextprotocol/files"))
+    {
+        return true;
+    }
+
+    // Do not deserialize any extension-specific response payload. A complete
+    // result containing a link or embedded resource is never an inline receipt;
+    // fail closed rather than following it or exposing it.
+    serde_json::to_value(result)
+        .ok()
+        .and_then(|value| value.get("content").and_then(Value::as_array).cloned())
+        .is_some_and(|content| {
+            content.iter().any(|item| {
+                matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("resource_link" | "resource")
+                )
+            })
+        })
+}
+
+fn sha256_base64url(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    crate::image::base64_encode(&digest)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
 }
 
 /// Map an MCP result to text for the model. Non-text content is represented by

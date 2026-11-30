@@ -9,6 +9,7 @@ use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +29,23 @@ pub struct TestServer {
     pub dir: Option<std::path::PathBuf>,
     /// Advertise and serve a small Skills-over-MCP catalog.
     pub skills: bool,
-    /// Skills per `skills/list` page (0 = all in one page).
+    /// Advertise a draft inline-only x-mcp-file tool and verify its exact payload.
+    pub inline_files: bool,
+    /// Optional process-start witness for separate-process CLI lifecycle tests.
+    pub started_file: Option<std::path::PathBuf>,
+    /// Optional witness appended for every inline upload dispatch.
+    pub inline_call_started_file: Option<std::path::PathBuf>,
+    /// Test-only strict-schema variant for `inline_guard`.
+    pub inline_schema: Option<String>,
+    /// Test-only post-dispatch response for either inline tool.
+    pub inline_response: Option<String>,
+    /// Benign finite delay for interrupting an in-flight inline call.
+    pub inline_call_delay_ms: u64,
+    /// Omit the draft peer byte cap despite advertising the extension.
+    pub inline_no_cap: bool,
+    /// Advertise a non-initial files extension revision.
+    pub inline_bad_revision: bool,
+    /// Tools per `skills/list` page (0 = all in one page).
     pub skills_page: usize,
     /// Serve skills by exact URI without including them in enumeration.
     pub skills_unlisted: bool,
@@ -72,7 +89,7 @@ pub enum SkillsGetManifest {
 impl TestServer {
     pub fn from_env() -> Self {
         let g = |k: &str| std::env::var(k).ok();
-        Self {
+        let server = Self {
             page: g("MCPT_PAGE").and_then(|v| v.parse().ok()).unwrap_or(0),
             extra: g("MCPT_EXTRA").and_then(|v| v.parse().ok()).unwrap_or(0),
             bad: g("MCPT_BAD").is_some(),
@@ -81,6 +98,16 @@ impl TestServer {
                 .unwrap_or_default(),
             dir: g("MCPT_DIR").map(Into::into),
             skills: g("MCPT_SKILLS").is_some(),
+            inline_files: g("MCPT_INLINE_FILES").is_some(),
+            started_file: g("MCPT_STARTED_FILE").map(Into::into),
+            inline_call_started_file: g("MCPT_INLINE_CALL_STARTED_FILE").map(Into::into),
+            inline_schema: g("MCPT_INLINE_SCHEMA"),
+            inline_response: g("MCPT_INLINE_RESPONSE"),
+            inline_call_delay_ms: g("MCPT_INLINE_CALL_DELAY_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            inline_no_cap: g("MCPT_INLINE_NO_CAP").is_some(),
+            inline_bad_revision: g("MCPT_INLINE_BAD_REVISION").is_some(),
             skills_page: g("MCPT_SKILLS_PAGE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -101,7 +128,12 @@ impl TestServer {
             skills_get_cancelled: None,
             skills_get_started_file: g("MCPT_SKILLS_GET_STARTED_FILE").map(Into::into),
             skills_get_manifest: None,
+        };
+        if let Some(path) = &server.started_file {
+            std::fs::write(path, format!("{}\n", std::process::id()))
+                .expect("write CLI test peer-start marker");
         }
+        server
     }
 
     fn schema(props: Value, required: &[&str]) -> Arc<Map<String, Value>> {
@@ -110,6 +142,80 @@ impl TestServer {
             unreachable!()
         };
         Arc::new(m)
+    }
+
+    fn inline_input_schema(variant: Option<&str>) -> Arc<Map<String, Value>> {
+        let mut file = json!({
+            "type":"object",
+            "properties": {
+                "id":{"type":"string"},
+                "mimeType":{"type":"string"},
+                "size":{"type":"integer"},
+                "data":{"type":"string"},
+                "digest": {
+                    "type":"object",
+                    "properties": {
+                        "algorithm":{"type":"string"},
+                        "value":{"type":"string"}
+                    },
+                    "required":["algorithm","value"],
+                    "additionalProperties":false
+                }
+            },
+            "required":["id","mimeType","size","digest"],
+            "additionalProperties":false,
+            "x-mcp-file":{"maxSize":64,"accept":["text/plain"]}
+        });
+        let properties = file["properties"].as_object_mut().unwrap();
+        match variant {
+            Some("size-maximum") => {
+                properties
+                    .get_mut("size")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("maximum".into(), json!(18));
+            }
+            Some("empty-data-required") => {
+                file["required"].as_array_mut().unwrap().push(json!("data"));
+            }
+            Some("extra-required") => {
+                file["required"].as_array_mut().unwrap().push(json!("name"));
+            }
+            Some("digest-algorithm-mismatch") => {
+                properties["digest"]["properties"]["algorithm"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("const".into(), json!("sha-512"));
+            }
+            Some("unsupported-nested-property") => {
+                properties["digest"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("unknown".into(), json!({"type":"string"}));
+            }
+            Some("unknown-extension") => {
+                file.as_object_mut()
+                    .unwrap()
+                    .insert("x-test-extension".into(), json!(true));
+            }
+            Some("exact-digest") => {
+                properties["digest"]["properties"]["algorithm"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("const".into(), json!("sha-256"));
+                properties["digest"]["properties"]["value"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(
+                        "const".into(),
+                        json!("Aw8eWEf5qCZXXxMKWy9jsV0Pw1OTRFjzhh07UgYKPnM"),
+                    );
+            }
+            None | Some("default") => {}
+            Some(other) => panic!("unknown inline schema fixture {other}"),
+        }
+        Self::schema(json!({"file": file}), &["file"])
     }
 
     pub fn tools(&self) -> Vec<Tool> {
@@ -169,6 +275,18 @@ impl TestServer {
         ];
         for i in 0..self.extra {
             v.push(t("dummy", "dummy", none()).with_name_owned(format!("dummy_{i}")));
+        }
+        if self.inline_files {
+            v.push(t(
+                "inline_note",
+                "operator-only exact inline upload fixture",
+                Self::inline_input_schema(None),
+            ));
+            v.push(t(
+                "inline_guard",
+                "operator-only inline schema guard fixture",
+                Self::inline_input_schema(self.inline_schema.as_deref()),
+            ));
         }
         if self.bad {
             v.push(t("bad name!", "invalid charset", none()));
@@ -309,14 +427,35 @@ impl ServerHandler for TestServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        let capabilities = if self.skills {
-            ServerCapabilities::builder()
+        let mut extensions = ExtensionCapabilities::new();
+        let settings = if self.inline_no_cap {
+            json!({})
+        } else if self.inline_bad_revision {
+            json!({"maxInlineBytes": 64, "revision": "unsupported"})
+        } else {
+            json!({"maxInlineBytes": 64})
+        };
+        extensions.insert(
+            "io.modelcontextprotocol/files".into(),
+            serde_json::from_value(settings).expect("fixture settings"),
+        );
+        let capabilities = match (self.skills, self.inline_files) {
+            (true, true) => ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .enable_skills()
-                .build()
-        } else {
-            ServerCapabilities::builder().enable_tools().build()
+                .enable_extensions_with(extensions)
+                .build(),
+            (false, true) => ServerCapabilities::builder()
+                .enable_tools()
+                .enable_extensions_with(extensions)
+                .build(),
+            (true, false) => ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills()
+                .build(),
+            (false, false) => ServerCapabilities::builder().enable_tools().build(),
         };
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("rmcp-test-server", "0.0.1"))
@@ -473,6 +612,9 @@ impl ServerHandler for TestServer {
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let args = req.arguments.clone().unwrap_or_default();
         let dir = self.dir.clone();
+        let inline_call_started_file = self.inline_call_started_file.clone();
+        let inline_response = self.inline_response.clone();
+        let inline_call_delay_ms = self.inline_call_delay_ms;
         async move {
             let s = |k: &str| {
                 args.get(k)
@@ -542,6 +684,122 @@ impl ServerHandler for TestServer {
                     std::fs::write(d.join(&name), s("content"))
                         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                     ok(format!("wrote {name}"))
+                }
+                "inline_note" | "inline_guard" => {
+                    if let Some(path) = inline_call_started_file {
+                        let mut marker = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                        writeln!(marker, "{}", std::process::id())
+                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                    }
+                    if inline_call_delay_ms != 0 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(inline_call_delay_ms)) => {}
+                            _ = ctx.ct.cancelled() => {
+                                return Err(ErrorData::internal_error("test inline upload cancelled", None));
+                            }
+                        }
+                    }
+                    let valid = args.len() == 1
+                        && args
+                            .get("file")
+                            .and_then(Value::as_object)
+                            .is_some_and(|file| {
+                                let size = file.get("size").and_then(Value::as_u64);
+                                let (expected_fields, expected_data, expected_digest) = match size {
+                                    Some(19) => (
+                                        5,
+                                        Some(json!("ZXhhY3QgZml4dHVyZSBieXRlcw==")),
+                                        json!({
+                                            "algorithm":"sha-256",
+                                            "value":"Aw8eWEf5qCZXXxMKWy9jsV0Pw1OTRFjzhh07UgYKPnM"
+                                        }),
+                                    ),
+                                    Some(0) => (
+                                        4,
+                                        None,
+                                        json!({
+                                            "algorithm":"sha-256",
+                                            "value":"47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+                                        }),
+                                    ),
+                                    _ => return false,
+                                };
+                                file.len() == expected_fields
+                                    && file
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| id.starts_with("inline-"))
+                                    && file.get("mimeType") == Some(&json!("text/plain"))
+                                    && file.get("data") == expected_data.as_ref()
+                                    && file.get("digest") == Some(&expected_digest)
+                                    && !file.contains_key("name")
+                            });
+                    if !valid {
+                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                            ContentBlock::text("invalid inline fixture"),
+                        ])));
+                    }
+                    match inline_response.as_deref() {
+                        Some("rpc-error") => Err(ErrorData::internal_error(
+                            "synthetic inline peer error",
+                            None,
+                        )),
+                        Some("is-error") => {
+                            Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                                ContentBlock::text("synthetic inline tool error"),
+                            ])))
+                        }
+                        Some("missing-is-error") => {
+                            let mut result = CallToolResult::success(vec![ContentBlock::text(
+                                "synthetic acknowledgement",
+                            )]);
+                            result.is_error = None;
+                            Ok(CallToolResponse::Complete(result))
+                        }
+                        Some("missing-result-type") => {
+                            let mut result = CallToolResult::success(vec![ContentBlock::text(
+                                "synthetic acknowledgement",
+                            )]);
+                            result.result_type = None;
+                            Ok(CallToolResponse::Complete(result))
+                        }
+                        Some("input-required") => Ok(CallToolResponse::InputRequired(
+                            InputRequiredResult::from_request_state("synthetic"),
+                        )),
+                        Some("out-of-band") => {
+                            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                                ContentBlock::resource_link(Resource::new(
+                                    "file:///synthetic",
+                                    "synthetic",
+                                )),
+                            ])))
+                        }
+                        Some("download-metadata") => {
+                            let mut result = CallToolResult::success(vec![ContentBlock::text(
+                                "synthetic acknowledgement",
+                            )]);
+                            result.meta = Some(MetaObject(
+                                json!({
+                                    "io.modelcontextprotocol/files": {
+                                        "downloads": [{"url": "https://synthetic.invalid/download"}]
+                                    }
+                                })
+                                .as_object()
+                                .expect("synthetic result metadata object")
+                                .clone(),
+                            ));
+                            Ok(CallToolResponse::Complete(result))
+                        }
+                        None => ok("fixture accepted".into()),
+                        Some(other) => Err(ErrorData::internal_error(
+                            format!("unknown inline response fixture {other}"),
+                            None,
+                        )),
+                    }
                 }
                 "err" => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text("tool-level failure"),

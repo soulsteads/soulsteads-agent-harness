@@ -13,12 +13,13 @@ use common::*;
 use serde_json::{json, Value};
 use soulsteads_harness::config::{Config, Loaded};
 use soulsteads_harness::events::{Event, VecSink};
-use soulsteads_harness::mcp::McpHost;
+use soulsteads_harness::mcp::{InlineUploadRequest, McpHost};
 use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
 use soulsteads_harness::{
     build_engine_with, connect_mcp, Engine, EngineOptions, HarnessError, RunOutcome, RunRequest,
     RunStatus,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -82,6 +83,38 @@ fn stdio_skills_entry(name: &str, env: &[(&str, &str)]) -> String {
         s.push_str(&format!("{k} = \"{v}\"\n"));
     }
     s
+}
+
+/// The experimental inline-files route is intentionally separate from ordinary
+/// MCP tools: it is an operator-only, stdin-byte path and not model-facing.
+fn stdio_inline_files_entry(name: &str, tool_mode: &str, env: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"allow\"\n\n[mcp_servers.inline_files]\nenabled = true\nmax_inline_bytes = 64\n\n[mcp_servers.env]\n",
+        example_bin().display()
+    );
+    for (k, v) in env {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s.push_str(&format!(
+        "\n[mcp_servers.tools]\ninline_note = \"{tool_mode}\"\ninline_guard = \"{tool_mode}\"\n"
+    ));
+    s
+}
+
+fn inline_request(tool: &str, bytes: &[u8]) -> InlineUploadRequest {
+    InlineUploadRequest {
+        origin: "inline-peer".into(),
+        tool: tool.into(),
+        argument: "file".into(),
+        mime_type: "text/plain".into(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+fn inline_call_count(marker: &Path) -> usize {
+    std::fs::read_to_string(marker)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
 }
 
 fn load(s: &Setup, extra: &str) -> Loaded {
@@ -250,6 +283,683 @@ fn call_body(id: &str, tool: &str, args: &str) -> String {
 }
 
 // ------------------------------------------------------------ discovery
+
+#[tokio::test]
+async fn inline_upload_sends_only_validated_bytes_and_returns_a_content_free_receipt() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_inline_files_entry("inline-peer", "allow", &[("MCPT_INLINE_FILES", "1")]),
+    );
+    let h = host(&l).await.expect("synthetic peer must negotiate files");
+    let (engine, _) = engine(&l, &s.home(), &h, None);
+    assert!(
+        engine
+            .registry
+            .get("mcp__inline-peer__inline_note")
+            .is_none(),
+        "file upload tools are never model-visible"
+    );
+    let receipt = h
+        .upload_inline(
+            InlineUploadRequest {
+                origin: "inline-peer".into(),
+                tool: "inline_note".into(),
+                argument: "file".into(),
+                mime_type: "text/plain".into(),
+                bytes: b"exact fixture bytes".to_vec(),
+            },
+            Arc::new(ApproveAll),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the one selected inline file must complete");
+    h.shutdown().await;
+    assert_eq!(receipt.origin, "inline-peer");
+    assert_eq!(receipt.tool, "inline_note");
+    assert_eq!(receipt.argument, "file");
+    assert_eq!(receipt.bytes, 19);
+}
+
+#[tokio::test]
+async fn inline_upload_refuses_missing_peer_cap_and_noninitial_revision_before_call() {
+    for (case, env) in [
+        ("missing-cap", "MCPT_INLINE_NO_CAP"),
+        ("bad-revision", "MCPT_INLINE_BAD_REVISION"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![]).await;
+        let s = Setup::new(d.path(), &srv.url);
+        let l = load(
+            &s,
+            &stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[("MCPT_INLINE_FILES", "1"), (env, "1")],
+            ),
+        );
+        let h = host(&l)
+            .await
+            .expect("the regular MCP connection must establish");
+        let error = h
+            .upload_inline(
+                InlineUploadRequest {
+                    origin: "inline-peer".into(),
+                    tool: "inline_note".into(),
+                    argument: "file".into(),
+                    mime_type: "text/plain".into(),
+                    bytes: b"exact fixture bytes".to_vec(),
+                },
+                Arc::new(ApproveAll),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err(case);
+        h.shutdown().await;
+        assert_eq!(error.code(), "mcp_inline_upload_refused", "{case}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn inline_upload_refuses_unsupported_or_unsatisfied_file_schema_before_dispatch() {
+    for (case, schema, bytes) in [
+        (
+            "size-maximum",
+            "size-maximum",
+            b"exact fixture bytes".as_slice(),
+        ),
+        ("empty-data-required", "empty-data-required", b"".as_slice()),
+        (
+            "extra-required",
+            "extra-required",
+            b"exact fixture bytes".as_slice(),
+        ),
+        (
+            "digest-algorithm-mismatch",
+            "digest-algorithm-mismatch",
+            b"exact fixture bytes".as_slice(),
+        ),
+        (
+            "unsupported-nested-property",
+            "unsupported-nested-property",
+            b"exact fixture bytes".as_slice(),
+        ),
+        (
+            "unknown-extension",
+            "unknown-extension",
+            b"exact fixture bytes".as_slice(),
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![]).await;
+        let s = Setup::new(d.path(), &srv.url);
+        let marker = d.path().join(format!("{case}-calls"));
+        let l = load(
+            &s,
+            &stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[
+                    ("MCPT_INLINE_FILES", "1"),
+                    ("MCPT_INLINE_SCHEMA", schema),
+                    ("MCPT_INLINE_CALL_STARTED_FILE", marker.to_str().unwrap()),
+                ],
+            ),
+        );
+        let h = host(&l).await.expect("the peer handshake must complete");
+        h.upload_inline(
+            inline_request("inline_note", b"exact fixture bytes"),
+            Arc::new(ApproveAll),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the ordinary inline control must reach the peer");
+        assert_eq!(inline_call_count(&marker), 1, "{case}: control call count");
+
+        let error = h
+            .upload_inline(
+                inline_request("inline_guard", bytes),
+                Arc::new(ApproveAll),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("the final generated argument must not satisfy this schema subset");
+        assert_eq!(error.code(), "mcp_inline_upload_refused", "{case}: {error}");
+        assert_eq!(
+            inline_call_count(&marker),
+            1,
+            "{case}: schema refusal must happen before tools/call"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn inline_upload_accepts_empty_and_exact_digest_schema_controls() {
+    for (case, schema, bytes) in [
+        ("empty", "default", b"".as_slice()),
+        (
+            "exact-digest",
+            "exact-digest",
+            b"exact fixture bytes".as_slice(),
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![]).await;
+        let s = Setup::new(d.path(), &srv.url);
+        let marker = d.path().join(format!("{case}-calls"));
+        let l = load(
+            &s,
+            &stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[
+                    ("MCPT_INLINE_FILES", "1"),
+                    ("MCPT_INLINE_SCHEMA", schema),
+                    ("MCPT_INLINE_CALL_STARTED_FILE", marker.to_str().unwrap()),
+                ],
+            ),
+        );
+        let h = host(&l).await.expect("the peer handshake must complete");
+        let receipt = h
+            .upload_inline(
+                inline_request("inline_guard", bytes),
+                Arc::new(ApproveAll),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("a generated argument matching the supported subset must dispatch once");
+        assert_eq!(receipt.status, "inline_upload_completed", "{case}");
+        assert_eq!(
+            inline_call_count(&marker),
+            1,
+            "{case}: exactly one dispatch"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn inline_upload_maps_post_dispatch_peer_outcomes_to_unknown_without_retry() {
+    for response in [
+        "rpc-error",
+        "is-error",
+        "missing-is-error",
+        "missing-result-type",
+        "input-required",
+        "out-of-band",
+        "download-metadata",
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![]).await;
+        let s = Setup::new(d.path(), &srv.url);
+        let marker = d.path().join(format!("{response}-calls"));
+        let l = load(
+            &s,
+            &stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[
+                    ("MCPT_INLINE_FILES", "1"),
+                    ("MCPT_INLINE_RESPONSE", response),
+                    ("MCPT_INLINE_CALL_STARTED_FILE", marker.to_str().unwrap()),
+                ],
+            ),
+        );
+        let h = host(&l).await.expect("the peer handshake must complete");
+        let error = h
+            .upload_inline(
+                inline_request("inline_note", b"exact fixture bytes"),
+                Arc::new(ApproveAll),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("a post-dispatch outcome is never a receipt");
+        assert_eq!(
+            error.code(),
+            "mcp_inline_upload_unknown",
+            "{response}: {error}"
+        );
+        assert_eq!(
+            inline_call_count(&marker),
+            1,
+            "{response}: exactly one dispatch and no retry"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[test]
+fn mcp_upload_cli_reads_only_stdin_and_emits_no_content() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let srv = runtime.block_on(srv);
+    let s = Setup::new(d.path(), &srv.url);
+    let config = s.dir.join(format!("{}.toml", s.agent));
+    std::fs::write(
+        &config,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_inline_files_entry("inline-peer", "allow", &[("MCPT_INLINE_FILES", "1")],)
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-upload",
+            "--origin",
+            "inline-peer",
+            "--tool",
+            "inline_note",
+            "--argument",
+            "file",
+            "--mime-type",
+            "text/plain",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start operator upload CLI");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"exact fixture bytes")
+        .unwrap();
+    let output = child
+        .wait_with_output()
+        .expect("wait for operator upload CLI");
+    drop(srv);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("stable receipt JSON");
+    assert_eq!(receipt["status"], "inline_upload_completed");
+    assert_eq!(receipt["origin"], "inline-peer");
+    assert_eq!(receipt["tool"], "inline_note");
+    assert_eq!(receipt["argument"], "file");
+    assert_eq!(receipt["bytes"], 19);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("exact fixture bytes"),
+        "receipt must not disclose source bytes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_upload_cli_starts_only_the_exact_selected_origin() {
+    use tokio::io::AsyncWriteExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let config = d.path().join("upload-scope.toml");
+    let selected = d.path().join("selected-peer-started");
+    let unrelated = d.path().join("unrelated-peer-started");
+    std::fs::write(
+        &config,
+        format!(
+            "{}{}{}",
+            s.toml(),
+            stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[
+                    ("MCPT_INLINE_FILES", "1"),
+                    ("MCPT_STARTED_FILE", selected.to_str().unwrap()),
+                ],
+            ),
+            stdio_entry(
+                "unrelated-peer",
+                "allow",
+                &[("MCPT_STARTED_FILE", unrelated.to_str().unwrap())],
+                &[],
+            ),
+        ),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-upload",
+            "--origin",
+            "inline-peer",
+            "--tool",
+            "inline_note",
+            "--argument",
+            "file",
+            "--mime-type",
+            "text/plain",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"exact fixture bytes").await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+        .await
+        .expect("selected upload must finish within the bounded fixture wait")
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!unrelated.exists(), "an unrelated configured peer started");
+    assert!(selected.exists(), "the selected peer never started");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("inline_upload_completed"), "{stdout}");
+    assert!(!stdout.contains("exact fixture bytes"), "{stdout}");
+}
+
+#[test]
+fn mcp_upload_cli_rejects_invalid_local_selection_before_stdin_or_peer_start() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let srv = runtime.block_on(srv);
+    let s = Setup::new(d.path(), &srv.url);
+    for (case, origin, tool, argument, mime, mode) in [
+        (
+            "unknown-origin",
+            "other",
+            "inline_note",
+            "file",
+            "text/plain",
+            "allow",
+        ),
+        (
+            "unknown-tool",
+            "inline-peer",
+            "other",
+            "file",
+            "text/plain",
+            "allow",
+        ),
+        (
+            "empty-argument",
+            "inline-peer",
+            "inline_note",
+            "",
+            "text/plain",
+            "allow",
+        ),
+        (
+            "bad-mime",
+            "inline-peer",
+            "inline_note",
+            "file",
+            "text/plain bad",
+            "allow",
+        ),
+        (
+            "denied-tool",
+            "inline-peer",
+            "inline_note",
+            "file",
+            "text/plain",
+            "deny",
+        ),
+    ] {
+        let marker = d.path().join(format!("{case}-peer-started"));
+        let config = d.path().join(format!("{case}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                "{}{}",
+                s.toml(),
+                stdio_inline_files_entry(
+                    "inline-peer",
+                    mode,
+                    &[
+                        ("MCPT_INLINE_FILES", "1"),
+                        ("MCPT_STARTED_FILE", marker.to_str().unwrap()),
+                    ],
+                ),
+            ),
+        )
+        .unwrap();
+        let output = Command::new(BIN)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--home",
+                s.home().to_str().unwrap(),
+                "mcp-upload",
+                "--origin",
+                origin,
+                "--tool",
+                tool,
+                "--argument",
+                argument,
+                "--mime-type",
+                mime,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{case}: {output:?}");
+        assert!(
+            !marker.exists(),
+            "{case}: peer started before local refusal"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_upload_cli_sigint_during_partial_stdin_exits_bounded_without_a_peer() {
+    use tokio::io::AsyncWriteExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let marker = d.path().join("peer-started");
+    let config = d.path().join("partial-stdin.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_inline_files_entry(
+                "inline-peer",
+                "allow",
+                &[
+                    ("MCPT_INLINE_FILES", "1"),
+                    ("MCPT_STARTED_FILE", marker.to_str().unwrap()),
+                ],
+            ),
+        ),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-upload",
+            "--origin",
+            "inline-peer",
+            "--tool",
+            "inline_note",
+            "--argument",
+            "file",
+            "--mime-type",
+            "text/plain",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"partial").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) },
+        0
+    );
+    let output = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+        .await
+        .expect("partial stdin cancellation must be bounded")
+        .unwrap();
+    drop(input);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        !marker.exists(),
+        "a peer started while stdin was incomplete"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("partial"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_upload_cli_sigterm_during_handshake_reaps_the_selected_peer() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let marker = d.path().join("handshake-peer-started");
+    let config = d.path().join("handshake.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}\n[[mcp_servers]]\nname = \"inline-peer\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"printf '%s\\\\n' \\\"$$\\\" > {}; exec /usr/bin/sleep 60\"]\ndefault_approval = \"allow\"\n\n[mcp_servers.inline_files]\nenabled = true\nmax_inline_bytes = 64\n\n[mcp_servers.tools]\ninline_note = \"allow\"\n",
+            s.toml(),
+            marker.display(),
+        ),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            s.home().to_str().unwrap(),
+            "mcp-upload",
+            "--origin",
+            "inline-peer",
+            "--tool",
+            "inline_note",
+            "--argument",
+            "file",
+            "--mime-type",
+            "text/plain",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"exact fixture bytes").await.unwrap();
+    }
+    let peer_pid: i32 = wait_file(&marker).await.trim().parse().unwrap();
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+        .await
+        .expect("handshake cancellation must be bounded")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_dead(&[peer_pid]).await;
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("exact fixture bytes"), "{stdout}");
+    assert!(!stdout.contains("inline_upload_completed"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_upload_cli_signal_during_upload_reaps_selected_peer_without_a_receipt() {
+    use tokio::io::AsyncWriteExt;
+
+    for (signal, label) in [(libc::SIGINT, "sigint"), (libc::SIGTERM, "sigterm")] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![]).await;
+        let s = Setup::new(d.path(), &srv.url);
+        let started = d.path().join(format!("{label}-peer-started"));
+        let inline_started = d.path().join(format!("{label}-inline-started"));
+        let config = d.path().join(format!("{label}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                "{}{}",
+                s.toml(),
+                stdio_inline_files_entry(
+                    "inline-peer",
+                    "allow",
+                    &[
+                        ("MCPT_INLINE_FILES", "1"),
+                        ("MCPT_STARTED_FILE", started.to_str().unwrap()),
+                        (
+                            "MCPT_INLINE_CALL_STARTED_FILE",
+                            inline_started.to_str().unwrap()
+                        ),
+                        ("MCPT_INLINE_CALL_DELAY_MS", "60000"),
+                    ],
+                ),
+            ),
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new(BIN)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--home",
+                s.home().to_str().unwrap(),
+                "mcp-upload",
+                "--origin",
+                "inline-peer",
+                "--tool",
+                "inline_note",
+                "--argument",
+                "file",
+                "--mime-type",
+                "text/plain",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"exact fixture bytes").await.unwrap();
+        drop(input);
+        let peer_pid: i32 = wait_file(&inline_started).await.trim().parse().unwrap();
+        assert!(started.exists(), "{label}: selected peer never started");
+        assert_eq!(unsafe { libc::kill(child.id().unwrap() as i32, signal) }, 0);
+        let output = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+            .await
+            .expect("signal cleanup must be bounded")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{label}: {output:?}");
+        assert_dead(&[peer_pid]).await;
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("exact fixture bytes"), "{label}: {stdout}");
+        assert!(
+            !stdout.contains("inline_upload_completed"),
+            "{label}: unexpected success receipt: {stdout}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn discovery_paginates_namespaces_and_negotiates_2026_07_28() {
@@ -1317,6 +2027,8 @@ async fn invalid_mcp_config_is_rejected_at_load() {
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\nheader_value_env=\"X\"\n",
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n",
         "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"sse\"\nurl=\"http://127.0.0.1/mcp\"\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://127.0.0.1/mcp\"\n[mcp_servers.inline_files]\nenabled=true\nmax_inline_bytes=1\n",
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"stdio\"\ncommand=\"/bin/true\"\n[mcp_servers.inline_files]\nenabled=true\nmax_inline_bytes=1048577\n",
     ] {
         std::fs::write(&p, format!("{}{bad}", s.toml())).unwrap();
         assert!(Config::load(&p).is_err(), "accepted: {bad}");

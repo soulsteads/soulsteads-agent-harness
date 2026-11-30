@@ -92,6 +92,48 @@ pub fn effective_mcp_configs(
         .collect()
 }
 
+/// Select exactly one effective operator-configured MCP origin without starting
+/// any peer. CLI routes that name an origin use this before accepting input so
+/// their cwd/path resolution and trusted-launch refusal stay identical to the
+/// general MCP connector.
+pub fn selected_operator_mcp_config(
+    loaded: &config::Loaded,
+    origin: &str,
+    workspace: Option<&Path>,
+) -> Result<config::McpServerConfig, HarnessError> {
+    if loaded.config.trusted_launch.is_some() {
+        return Err(HarnessError::Config(
+            "[trusted_launch] MCP connections are unavailable".into(),
+        ));
+    }
+    let mut selected: Vec<_> = effective_mcp_configs(loaded, &[], workspace)
+        .into_iter()
+        .filter(|config| config.source == config::McpSource::Operator && config.name == origin)
+        .collect();
+    if selected.len() != 1 {
+        return Err(HarnessError::Config(
+            "mcp-upload requires enabled inline_files for the exact operator-selected origin"
+                .into(),
+        ));
+    }
+    let selected = selected.pop().expect("length checked above");
+    selected.validate()?;
+    Ok(selected)
+}
+
+/// Start exactly one selected operator-configured MCP origin. General engine
+/// and ACP callers keep using [`connect_mcp`], which intentionally starts all
+/// configured peers.
+pub async fn connect_selected_operator_mcp(
+    loaded: &config::Loaded,
+    origin: &str,
+    workspace: Option<&Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    let selected = selected_operator_mcp_config(loaded, origin, workspace)?;
+    mcp::McpHost::connect(&[selected], &loaded.config.limits, cancel).await
+}
+
 /// Start the MCP servers for one run or ACP session. The caller owns the host
 /// and MUST call `shutdown().await` on every exit path.
 pub async fn connect_mcp(

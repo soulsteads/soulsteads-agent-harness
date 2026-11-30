@@ -74,6 +74,7 @@ impl Manifest {
             default_approval: ApprovalMode::Deny,
             tools,
             skills: false,
+            inline_files: None,
             source: Default::default(),
             require_single_link: false,
         }
