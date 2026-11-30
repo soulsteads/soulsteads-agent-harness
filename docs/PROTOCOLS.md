@@ -155,6 +155,12 @@ untrusted text. With `return_immediately = true` the coordinator can return
 while the peer is still working. A lost or unusable receipt means uncertainty.
 The harness never resends automatically.
 
+A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
+separate read-only tools. They accept only a configured peer and a task ID
+from an earlier send, use the same peer authority, and never widen the peer
+allowlist. `a2a_wait` is bounded to 1–60 seconds and returns the last valid
+snapshot if the task remains non-terminal. Peer text remains untrusted evidence.
+
 ```sh
 soulsteads-harness --config coordinator.toml --home STATE_DIR a2a receipts SESSION_ID
 soulsteads-harness --config coordinator.toml --home STATE_DIR a2a get-task reviewer TASK_ID
@@ -166,8 +172,6 @@ and credentials. `get-task` makes one read through the configured alias and
 checks the exact returned task ID. An explicit `--wait SECONDS` (1–60) reads
 serially until a terminal state, the first error, or expiry. Expiry reports
 the last observed state if available. Use evidence to verify completion.
-Task readback is operator-invoked. Automatic coordinator readback remains
-unavailable pending an isolated receipt-authority design.
 
 ### A2A server
 

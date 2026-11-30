@@ -28,6 +28,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "job_cancel",
     "task_list",
     crate::a2a::SEND_TOOL,
+    crate::a2a::GET_TOOL,
+    crate::a2a::WAIT_TOOL,
 ];
 
 /// Agent-facing background command job tools (`[commands.jobs]`). They are
@@ -1415,6 +1417,14 @@ impl Config {
                 ));
             }
         }
+        if self.grants_a2a_read()
+            && (self.a2a_peers.is_empty()
+                || self.limits.tool_output_max_bytes < crate::a2a::MIN_TASK_OUTPUT)
+        {
+            return Err(HarnessError::Config(
+                "A2A task reads require a2a_peers and tool_output_max_bytes of at least 256".into(),
+            ));
+        }
         if let Some(launch) = self.trusted_launch {
             launch.validate(self)?;
         }
@@ -1431,6 +1441,27 @@ impl Config {
             .tools
             .iter()
             .any(|tool| tool == crate::a2a::SEND_TOOL)
+    }
+
+    pub fn grants_a2a_get(&self) -> bool {
+        self.grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::a2a::GET_TOOL)
+    }
+
+    pub fn grants_a2a_wait(&self) -> bool {
+        self.grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::a2a::WAIT_TOOL)
+    }
+
+    pub fn grants_a2a_read(&self) -> bool {
+        self.grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::a2a::GET_TOOL || tool == crate::a2a::WAIT_TOOL)
     }
 }
 

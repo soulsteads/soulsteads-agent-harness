@@ -309,7 +309,8 @@ fn build_engine_from(
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         tool_names.push(format!("delegation:{}", d.identity()));
     }
-    if cfg.grants_a2a_send() {
+    let a2a_enabled = cfg.grants_a2a_send() || cfg.grants_a2a_read();
+    if a2a_enabled {
         tool_names.extend(cfg.a2a_peers.iter().map(|(name, peer)| peer.identity(name)));
     }
     if let Some(launch) = cfg.trusted_launch {
@@ -347,6 +348,12 @@ fn build_engine_from(
             .max(policy::ApprovalMode::Ask);
         policy.approval.insert(a2a::SEND_TOOL.into(), mode);
         registry.register(Arc::new(a2a::SendTool::new(cfg)));
+    }
+    if cfg.grants_a2a_get() {
+        registry.register(Arc::new(a2a::TaskTool::new(cfg, false)));
+    }
+    if cfg.grants_a2a_wait() {
+        registry.register(Arc::new(a2a::TaskTool::new(cfg, true)));
     }
     let system_pin_text = instructions::compose_system_prompt(&sources);
     let mut system_prompt = system_pin_text.clone();

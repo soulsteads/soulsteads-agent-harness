@@ -9,7 +9,7 @@ model = "coordinator-scripted"
 
 [grants]
 workspace = "coordinator-work"
-tools = ["a2a_send"]
+tools = ["a2a_send", "a2a_get_task", "a2a_wait"]
 approval = { a2a_send = "ask" }
 
 [a2a_peers.reviewer]

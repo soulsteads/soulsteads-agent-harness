@@ -31,10 +31,10 @@ prompt that specified the required line.
   Unknown effects need an explicit acknowledgement. Local usage records
   provide an [admission threshold](OPERATIONS.md#context-checkpoints-and-usage).
 - Independent A2A peers use named loopback connections and explicit send
-  approval. The operator recovers receipts and reads known task IDs.
-  Automatic coordinator readback remains blocked on an isolated authority
-  boundary for send receipts. Real-model delegated teams and integrated
-  long-context recovery remain outside the recorded live qualification.
+  approval. The operator can recover receipts and read known task IDs. An
+  agent may also be granted explicit `a2a_get_task` or `a2a_wait` tools.
+  Real-model delegated teams and integrated long-context recovery remain
+  outside the recorded live qualification.
 
 ## Pinned web
 
