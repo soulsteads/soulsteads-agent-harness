@@ -2032,6 +2032,15 @@ mod http {
         }
         s
     }
+
+    /// Explicit modern-HTTP foreground Tasks opt-in. Keep this separate from
+    /// the ordinary HTTP helper so all existing HTTP clients remain task-free.
+    pub fn tasks_entry(url: &str, header_env: &str) -> String {
+        entry(url, Some(header_env)).replace(
+            "default_approval=\"allow\"\n",
+            "default_approval=\"allow\"\ntasks=true\n",
+        )
+    }
 }
 
 #[tokio::test]
@@ -2158,6 +2167,245 @@ async fn http_call_with_static_header_from_env_and_secret_never_recorded() {
             ))
             .collect::<Vec<_>>()
     );
+    ct.cancel();
+}
+
+/// Modern Streamable HTTP Tasks stays on the configured transport. This proves
+/// the pinned rmcp client supplies request-local routing headers and preserves
+/// the configured authorization header on both the originating tool call and
+/// the task poll; no hand-built HTTP path is involved.
+#[tokio::test]
+async fn opted_in_http_tasks_poll_with_same_task_route_and_authorization() {
+    let d = tempfile::tempdir().unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    std::env::set_var("MCPT_HTTP_TASK_AUTH", "Bearer http-task-secret");
+    let (url, st, ct) = http::serve(
+        mcp_server::TestServer {
+            task_mode: mcp_server::TaskMode::Completed,
+            task_polls: polls.clone(),
+            ..Default::default()
+        },
+        Some("Bearer http-task-secret"),
+        false,
+    )
+    .await;
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__web__echo", r#"{"text":"ignored"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &http::tasks_entry(&url, "MCPT_HTTP_TASK_AUTH"));
+    let h = host(&l).await.expect("modern HTTP task opt-in connects");
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(
+        results(&sink),
+        vec![(
+            "mcp__web__echo".into(),
+            "ok".into(),
+            "task:completed".into()
+        )]
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "one bounded foreground poll"
+    );
+    let seen = st.seen.lock().unwrap();
+    for method in ["tools/call", "tasks/get"] {
+        let (_, headers) = seen
+            .iter()
+            .find(|(_, headers)| headers.get("mcp-method").is_some_and(|v| v == method))
+            .unwrap_or_else(|| panic!("missing {method} request: {seen:?}"));
+        assert_eq!(
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer http-task-secret"),
+            "{method} lost the configured authorization"
+        );
+        assert_eq!(
+            headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2026-07-28"),
+            "{method} must retain stateless modern metadata"
+        );
+    }
+    let task_poll = seen
+        .iter()
+        .find(|(_, headers)| headers.get("mcp-method").is_some_and(|v| v == "tasks/get"))
+        .unwrap();
+    assert_eq!(
+        task_poll.1.get("mcp-name").and_then(|v| v.to_str().ok()),
+        Some("opaque-task-id"),
+        "tasks/get must route by the exact task ID"
+    );
+    let durable = [
+        std::fs::read_to_string(s.session_path(&out.session_id)).unwrap(),
+        serde_json::to_string(&sink.events()).unwrap(),
+        h.identities().join(" "),
+        serde_json::to_string(&h.reports()).unwrap(),
+    ]
+    .join("\n");
+    assert!(
+        !durable.contains("opaque-task-id"),
+        "task ID leaked: {durable}"
+    );
+    assert!(
+        !durable.contains("http-task-secret"),
+        "authorization leaked: {durable}"
+    );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn http_tasks_opt_out_and_legacy_never_poll() {
+    for (label, server, legacy, entry, version) in [
+        (
+            "opt-out",
+            mcp_server::TestServer {
+                task_mode: mcp_server::TaskMode::Completed,
+                ..Default::default()
+            },
+            false,
+            false,
+            "2026-07-28",
+        ),
+        (
+            "legacy",
+            mcp_server::TestServer {
+                task_mode: mcp_server::TaskMode::Completed,
+                versions: vec!["2025-11-25".into()],
+                ..Default::default()
+            },
+            true,
+            true,
+            "2025-11-25",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let server = mcp_server::TestServer {
+            task_polls: polls.clone(),
+            ..server
+        };
+        let (url, st, ct) = http::serve(server, None, legacy).await;
+        let srv = start(vec![
+            ok(call_body("c1", "mcp__web__echo", r#"{"text":"direct"}"#)),
+            ok(text_body("done")),
+        ])
+        .await;
+        let s = Setup::new(d.path(), &srv.url);
+        let entry = if entry {
+            http::tasks_entry(&url, "MCPT_UNUSED_HTTP_TASK_AUTH")
+        } else {
+            http::entry(&url, None)
+        };
+        if entry.contains("header_value_env") {
+            std::env::set_var("MCPT_UNUSED_HTTP_TASK_AUTH", "Bearer unused");
+        }
+        let l = load(&s, &entry);
+        let h = host(&l).await.unwrap();
+        assert_eq!(h.reports()[0].protocol_version, version, "{label}");
+        let (e, sink) = engine(&l, &s.home(), &h, None);
+        let out = run(&e, "go", None).await.unwrap();
+        h.shutdown().await;
+        assert_eq!(out.status, RunStatus::Completed, "{label}: {out:?}");
+        assert_eq!(results(&sink)[0].2, "echo:direct", "{label}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "{label} must not poll");
+        assert!(
+            !st.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, headers)| headers.get("mcp-method").is_some_and(|v| v == "tasks/get")),
+            "{label} must not route tasks/get"
+        );
+        ct.cancel();
+    }
+}
+
+#[tokio::test]
+async fn http_input_required_task_cancels_with_same_route_and_keeps_unknown_effect() {
+    let d = tempfile::tempdir().unwrap();
+    let cancelled = d.path().join("cancelled");
+    let polls = Arc::new(AtomicUsize::new(0));
+    std::env::set_var("MCPT_HTTP_TASK_CANCEL_AUTH", "Bearer http-cancel-secret");
+    let (url, st, ct) = http::serve(
+        mcp_server::TestServer {
+            task_mode: mcp_server::TaskMode::InputRequired,
+            task_polls: polls.clone(),
+            task_cancelled_file: Some(cancelled.clone()),
+            ..Default::default()
+        },
+        Some("Bearer http-cancel-secret"),
+        false,
+    )
+    .await;
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__web__echo",
+        r#"{"text":"ignored"}"#,
+    ))])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &http::tasks_entry(&url, "MCPT_HTTP_TASK_CANCEL_AUTH"));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+
+    assert_eq!(out.status, RunStatus::Uncertain, "{out:?}");
+    assert!(
+        cancelled.exists(),
+        "the peer did not observe cancellation intent"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "one poll before cancellation"
+    );
+    assert!(
+        results(&sink).is_empty(),
+        "unknown work must not publish a result"
+    );
+    assert!(
+        !kinds(&journal(&s, &out.session_id)).contains(&"tool_result".to_string()),
+        "unknown work must not cross the journal fence"
+    );
+    let seen = st.seen.lock().unwrap();
+    for method in ["tools/call", "tasks/get", "tasks/cancel"] {
+        let (_, headers) = seen
+            .iter()
+            .find(|(_, headers)| headers.get("mcp-method").is_some_and(|v| v == method))
+            .unwrap_or_else(|| panic!("missing {method} request: {seen:?}"));
+        assert_eq!(
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer http-cancel-secret"),
+            "{method} lost authorization"
+        );
+        assert_eq!(
+            headers.get("mcp-name").and_then(|v| v.to_str().ok()),
+            if method == "tools/call" {
+                Some("echo")
+            } else {
+                Some("opaque-task-id")
+            },
+            "{method} route"
+        );
+    }
+    let durable = [
+        std::fs::read_to_string(s.session_path(&out.session_id)).unwrap(),
+        serde_json::to_string(&sink.events()).unwrap(),
+        h.identities().join(" "),
+    ]
+    .join("\n");
+    for hidden in ["opaque-task-id", "http-cancel-secret", "input_required"] {
+        assert!(!durable.contains(hidden), "leaked {hidden}: {durable}");
+    }
     ct.cancel();
 }
 
@@ -2507,7 +2755,7 @@ async fn capabilities_reports_mcp_client_only() {
         ("oauth", json!(false)),
         (
             "tasks",
-            json!("stdio_foreground_opt_in_2026_07_28_non_interactive_non_persistent"),
+            json!("foreground_opt_in_2026_07_28_non_interactive_non_persistent"),
         ),
     ] {
         assert_eq!(features[feature], expected, "{feature}");
