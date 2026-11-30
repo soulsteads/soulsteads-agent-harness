@@ -792,9 +792,9 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
-    /// Explicitly opt this stdio server into the non-interactive 2026-07-28
-    /// Tasks extension. The client never advertises Tasks for HTTP or legacy
-    /// negotiation, and task state is foreground-only (never persisted).
+    /// Explicitly opt this server into the non-interactive 2026-07-28 Tasks
+    /// extension. Task state is foreground-only (never persisted), and legacy
+    /// negotiation never advertises the extension.
     #[serde(default)]
     pub tasks: bool,
     #[serde(skip)]
@@ -816,11 +816,6 @@ impl McpServerConfig {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             return Err(bad("name must be 1-24 chars of [a-z0-9-]".into()));
-        }
-        if self.tasks && !matches!(self.transport, McpTransport::Stdio) {
-            return Err(bad(
-                "tasks is currently supported only for transport = \"stdio\"".into(),
-            ));
         }
         match self.transport {
             McpTransport::Stdio => {

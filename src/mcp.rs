@@ -194,7 +194,7 @@ struct Server {
     tools: Vec<ToolEntry>,
     skills_enabled: bool,
     /// Foreground-only Tasks is admitted only after this exact connection
-    /// negotiated the modern extension on stdio.
+    /// negotiated the modern extension.
     tasks_enabled: bool,
     remote_skills: Vec<RemoteSkillEntry>,
     denied: DeniedNames,
@@ -670,10 +670,11 @@ async fn start_transport(
     changed: &Arc<AtomicBool>,
 ) -> Result<Started, (HarnessError, bool)> {
     let name = cfg.name.as_str();
-    // HTTP routing identities (including Mcp-Name) are transport-owned and
-    // not qualified for Tasks here. A legacy retry must also omit Tasks: they
-    // are a 2026-07-28-only extension, never a resolver fallback.
-    let tasks_advertised = cfg.tasks && matches!(cfg.transport, McpTransport::Stdio) && !legacy;
+    // The official transport owns HTTP routing identities (including Mcp-Name)
+    // and preserves configured headers for every request. A legacy retry must
+    // still omit Tasks: this is a 2026-07-28-only extension, never a resolver
+    // fallback.
+    let tasks_advertised = cfg.tasks && !legacy;
     let mut info = client_info(tasks_advertised);
     if legacy {
         info.protocol_version = ProtocolVersion::V_2025_11_25;
@@ -859,10 +860,9 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         .await);
     }
     // Tasks is deliberately narrower than ordinary tools: only an explicit
-    // stdio opt-in, the exact modern protocol, and a peer declaration admit
-    // polling. No task request is sent for any other connection.
+    // per-server opt-in, the exact modern protocol, and a peer declaration
+    // admit polling. No task request is sent for any other connection.
     let tasks_enabled = cfg.tasks
-        && matches!(cfg.transport, McpTransport::Stdio)
         && negotiated == ProtocolVersion::V_2026_07_28
         && info.capabilities.supports_tasks();
     let lifecycle_name = if negotiated.has_initialize() {
@@ -1333,7 +1333,7 @@ struct McpTool {
     peer: Peer<RoleClient>,
     call_timeout: Duration,
     max_result_bytes: usize,
-    /// True only for this connection's explicit, modern stdio task grant.
+    /// True only for this connection's explicit, modern task grant.
     tasks_enabled: bool,
 }
 
@@ -1520,6 +1520,6 @@ pub fn client_matrix() -> Value {
                      "resources": {"read": "skills_only_opt_in", "list": false, "subscribe": false},
                      "prompts": false, "sampling": false, "elicitation": false,
                      "roots": false, "completions": false, "logging": false, "oauth": false,
-                     "tasks": "stdio_foreground_opt_in_2026_07_28_non_interactive_non_persistent"}
+                     "tasks": "foreground_opt_in_2026_07_28_non_interactive_non_persistent"}
     })
 }
