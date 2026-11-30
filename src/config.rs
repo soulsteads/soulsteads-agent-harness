@@ -746,6 +746,35 @@ fn deny_mode() -> crate::policy::ApprovalMode {
     crate::policy::ApprovalMode::Deny
 }
 
+/// Explicit, bounded opt-in for the draft `io.modelcontextprotocol/files`
+/// inline-upload extension. It intentionally admits no paths, filenames,
+/// targets, or out-of-band transfer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineFilesConfig {
+    /// Must be true to expose the operator-only `mcp-upload` CLI route.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Local decoded-byte ceiling for the one stdin-provided inline file.
+    pub max_inline_bytes: usize,
+}
+
+pub const MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
+
+impl InlineFilesConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Err("inline_files.enabled must be true when the table is present".into());
+        }
+        if !(1..=MAX_INLINE_FILE_BYTES).contains(&self.max_inline_bytes) {
+            return Err(format!(
+                "inline_files.max_inline_bytes must be 1..={MAX_INLINE_FILE_BYTES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One operator-configured (or ACP-client-supplied) MCP server.
 ///
 /// A stdio server is an arbitrary subprocess run with the operator's OS
@@ -792,6 +821,10 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Explicit operator-only draft inline upload route. The bytes come from
+    /// the CLI's bounded stdin reader; this configuration never accepts paths.
+    #[serde(default)]
+    pub inline_files: Option<InlineFilesConfig>,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -877,6 +910,19 @@ impl McpServerConfig {
                 }
             }
         }
+        if let Some(files) = &self.inline_files {
+            if self.source != McpSource::Operator {
+                return Err(bad(
+                    "inline_files is only available to operator-configured MCP servers".into(),
+                ));
+            }
+            if self.transport != McpTransport::Stdio {
+                return Err(bad(
+                    "inline_files is limited to operator-configured stdio MCP servers".into(),
+                ));
+            }
+            files.validate().map_err(bad)?;
+        }
         for k in self.env.keys().chain(self.env_pass.iter()) {
             if k.is_empty() || k.contains('=') || k.contains('\0') {
                 return Err(bad(format!("invalid environment variable name `{k}`")));
@@ -907,6 +953,12 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        if let Some(files) = &self.inline_files {
+            canon["inline_files"] = serde_json::json!({
+                "enabled": files.enabled,
+                "max_inline_bytes": files.max_inline_bytes,
+            });
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.

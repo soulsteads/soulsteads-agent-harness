@@ -1,23 +1,27 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use soulsteads_harness::config::Config;
+use soulsteads_harness::config::{Config, MAX_INLINE_FILE_BYTES};
 use soulsteads_harness::events::{EventSink, JsonlSink};
 use soulsteads_harness::interactive::{terminal_safe, TextSink, TtyApprover};
 use soulsteads_harness::journal::observation;
 use soulsteads_harness::journal::{derive_runs, SessionStore};
-use soulsteads_harness::policy::{ApproveAll, Approver};
+use soulsteads_harness::mcp::{validate_inline_upload_cli_config, InlineUploadRequest, McpHost};
+use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
 use soulsteads_harness::usage::{
     ModelFailureCoverage, ResponseCoverage, RunUsageCoverage, SessionUsage,
 };
 use soulsteads_harness::{
-    build_engine, build_engine_with, connect_mcp, permitted_workspace, Engine, EngineOptions,
-    HarnessError, RunRequest, RunStatus,
+    build_engine, build_engine_with, connect_mcp, connect_selected_operator_mcp,
+    permitted_workspace, selected_operator_mcp_config, Engine, EngineOptions, HarnessError,
+    RunRequest, RunStatus,
 };
 use std::io::BufRead;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -61,6 +65,25 @@ enum Cmd {
     McpSkills {
         #[command(subcommand)]
         cmd: McpSkillsCmd,
+    },
+    /// Experimental operator-only one-shot x-mcp-file upload. Reads bytes only
+    /// from stdin; never accepts a path, filename, URL, or destination.
+    #[command(name = "mcp-upload")]
+    McpUpload {
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        argument: String,
+        #[arg(long = "mime-type")]
+        mime_type: String,
+        /// Approve the explicitly configured tool when its policy is `ask`.
+        #[arg(long = "approve-ask", conflicts_with = "ask_tty")]
+        approve_ask: bool,
+        /// Prompt on the controlling terminal when policy is `ask`.
+        #[arg(long = "ask-tty")]
+        ask_tty: bool,
     },
     /// Run a task (new session, or resume with --session).
     Run {
@@ -365,6 +388,149 @@ fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     })
 }
 
+const INLINE_STDIN_POLL: Duration = Duration::from_millis(100);
+const INLINE_STDIN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Register both termination sources before accepting bytes or starting a peer.
+/// Construction of the Unix streams performs registration synchronously; an
+/// unavailable handler is a refusal rather than an uninterruptible upload.
+fn inline_upload_cancel_token() -> Result<CancellationToken, HarnessError> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| {
+        HarnessError::Config(format!(
+            "mcp-upload cannot register SIGINT handling: {error}"
+        ))
+    })?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|error| {
+        HarnessError::Config(format!(
+            "mcp-upload cannot register SIGTERM handling: {error}"
+        ))
+    })?;
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        signal_cancel.cancel();
+    });
+    Ok(cancel)
+}
+
+/// Bounded, cancellation-aware stdin read for mcp-upload. It polls only fd 0,
+/// never changes descriptor flags, and reads only after readiness; no other
+/// task in this CLI owns stdin. An open pipe reaches the finite deadline unless
+/// SIGINT/SIGTERM cancels it first.
+fn read_inline_stdin(
+    cap: usize,
+    origin: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, HarnessError> {
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    if fd != libc::STDIN_FILENO {
+        return Err(HarnessError::Config(
+            "mcp-upload requires the process stdin descriptor".into(),
+        ));
+    }
+    let deadline = Instant::now() + INLINE_STDIN_DEADLINE;
+    let mut bytes = Vec::with_capacity(cap.saturating_add(1));
+    loop {
+        if cancel.is_cancelled() {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_inline_upload_cancelled",
+                "cancelled while reading bounded stdin before any peer was started",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HarnessError::mcp(
+                origin,
+                "mcp_inline_upload_refused",
+                "stdin did not reach EOF within the bounded inline upload read deadline",
+            ));
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(INLINE_STDIN_POLL);
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` contains only stdin fd 0 and has a finite timeout.
+        let polled = unsafe {
+            libc::poll(
+                &mut pollfd,
+                1,
+                i32::try_from(wait.as_millis()).unwrap_or(i32::MAX),
+            )
+        };
+        if polled == 0 {
+            continue;
+        }
+        if polled < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(HarnessError::Io(format!(
+                "polling mcp-upload stdin: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if pollfd.revents & libc::POLLNVAL != 0 {
+            return Err(HarnessError::Io(
+                "mcp-upload stdin descriptor is invalid".into(),
+            ));
+        }
+        let remaining = cap.saturating_add(1).saturating_sub(bytes.len());
+        if remaining == 0 {
+            return Err(HarnessError::Config(
+                "stdin bytes exceed the configured inline upload limit".into(),
+            ));
+        }
+        let mut chunk = [0u8; 8192];
+        // SAFETY: a bounded buffer is valid for `remaining.min(chunk.len())`
+        // bytes, and poll reported stdin readable or hung up. This does not
+        // change any descriptor state.
+        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), remaining.min(chunk.len())) };
+        if read == 0 {
+            break;
+        }
+        if read < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(HarnessError::Io(format!(
+                "reading mcp-upload stdin: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        bytes.extend_from_slice(&chunk[..read as usize]);
+        if bytes.len() > cap {
+            return Err(HarnessError::Config(
+                "stdin bytes exceed the configured inline upload limit".into(),
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
+async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), HarnessError> {
+    tokio::time::timeout(Duration::from_secs(9), host.shutdown())
+        .await
+        .map_err(|_| {
+            HarnessError::mcp(
+                origin,
+                "mcp_inline_upload_failed",
+                "the selected MCP host did not shut down within its bounded cleanup deadline",
+            )
+        })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -425,6 +591,79 @@ async fn main() -> ExitCode {
     }
     match cli.cmd {
         Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::McpUpload {
+            origin,
+            tool,
+            argument,
+            mime_type,
+            approve_ask,
+            ask_tty,
+        } => {
+            // Resolve exactly one effective operator config and reject all
+            // locally knowable fields before consuming stdin or starting a peer.
+            let selected = match selected_operator_mcp_config(&loaded, &origin, None) {
+                Ok(config) => config,
+                Err(error) => return fail(&error, true),
+            };
+            if let Err(error) =
+                validate_inline_upload_cli_config(&selected, &tool, &argument, &mime_type)
+            {
+                return fail(&error, true);
+            }
+            let cap = selected
+                .inline_files
+                .as_ref()
+                .expect("preflight verified enabled inline_files")
+                .max_inline_bytes
+                .min(MAX_INLINE_FILE_BYTES);
+            // Install both handlers before touching stdin. `read_inline_stdin`
+            // owns only fd 0, polls with a finite deadline, and can observe the
+            // cancellation token without changing global descriptor flags.
+            let cancel = match inline_upload_cancel_token() {
+                Ok(cancel) => cancel,
+                Err(error) => return fail(&error, true),
+            };
+            let bytes = match read_inline_stdin(cap, &origin, &cancel) {
+                Ok(bytes) => bytes,
+                Err(error) => return fail(&error, true),
+            };
+            let approver: Arc<dyn Approver> = if approve_ask {
+                Arc::new(ApproveAll)
+            } else if ask_tty {
+                TtyApprover::new()
+            } else {
+                Arc::new(DenyAsk)
+            };
+            let host = match connect_selected_operator_mcp(&loaded, &origin, None, &cancel).await {
+                Ok(host) => host,
+                Err(error) => return fail(&error, true),
+            };
+            let cleanup_origin = origin.clone();
+            let result = host
+                .upload_inline(
+                    InlineUploadRequest {
+                        origin,
+                        tool,
+                        argument,
+                        mime_type,
+                        bytes,
+                    },
+                    approver,
+                    &cancel,
+                )
+                .await;
+            // The selected one-peer host has a bounded shutdown; do not emit a
+            // success receipt until it has completed on every post-connect path.
+            let cleanup = shutdown_inline_host(&host, &cleanup_origin).await;
+            match (result, cleanup) {
+                (_, Err(error)) => fail(&error, true),
+                (Ok(receipt), Ok(())) => {
+                    println!("{}", json!(receipt));
+                    ExitCode::SUCCESS
+                }
+                (Err(error), Ok(())) => fail(&error, true),
+            }
+        }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
             let signal_cancel = cancel.clone();

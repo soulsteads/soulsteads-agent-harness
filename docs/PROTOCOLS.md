@@ -96,6 +96,72 @@ names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
 OAuth, sampling, elicitation, or prompt browsing surface.
 
+### Experimental inline file upload (operator-only)
+
+This narrow opt-in follows the frozen experimental draft
+`io.modelcontextprotocol/files` at commit
+`8a859b8f268926fe4beb84d78565e7cc6f9fa617`; it is not a stable MCP File
+Transfer implementation. It is available only on an operator-configured **stdio**
+`[[mcp_servers]]` entry with an explicit table such as:
+
+```toml
+[mcp_servers.inline_files]
+enabled = true
+max_inline_bytes = 65536
+
+[mcp_servers.tools]
+receiver = "ask" # exact remote tool name; no default-approval fallback
+```
+
+The selected tool must publish one closed, required top-level `x-mcp-file`
+object field. The operator invokes `mcp-upload --origin ORIGIN --tool TOOL
+--argument FIELD --mime-type TYPE` and provides the file bytes on stdin. The
+CLI resolves that exact effective operator origin and its explicitly named
+non-denied tool before consuming stdin; it never starts other configured MCP
+peers for an upload. It accepts neither paths nor filenames, URLs,
+destinations, stored handles, or additional attachments. SIGINT and SIGTERM
+are registered before stdin polling and peer startup. The bounded stdin read
+uses a finite 30-second deadline; cancellation during a partial/open pipe exits
+without starting a peer. It negotiates only modern MCP 2026-07-28 and the
+initial extension revision, requires the peer's positive `maxInlineBytes`,
+and takes the minimum of that cap, `max_inline_bytes`, the schema `maxSize`,
+and the 1 MiB local absolute cap.
+
+This route implements a deliberately small, fail-closed schema subset, **not**
+general JSON Schema conformance. The input must be one closed root object with
+one required selected file argument. That argument must be a closed direct
+`x-mcp-file` object whose properties are only `id`, optional `name`,
+`mimeType`, `size`, `digest`, and `data`; generated draft file-locator metadata
+such as `name` remains omitted. `id`, `mimeType`, and `size` are required.
+`digest`, when required, is a closed `{algorithm, value}` object with both
+string members. `data` is a string and is omitted for an empty file. Leaf
+schemas accept only their exact `string`/`integer` type plus `const` and
+nonempty `enum`, which are evaluated against the final generated arguments.
+The route accepts inert annotations (`title`, `description`, `examples`,
+`default`, `$comment`, `deprecated`, `readOnly`, and `writeOnly`) without
+injecting defaults. It rejects all other assertion, dialect/vocabulary,
+reference, composition, or extension keywords, unknown descriptor members,
+non-closed objects, malformed or extra required members, and any incompatible
+actual generated value. The direct `x-mcp-file` descriptor accepts only a non-negative integer
+`maxSize` and a nonempty `accept` array of exact valid MIME types (not filename
+extensions), because this CLI accepts no filename. MIME acceptance and size are
+likewise checked before that call; a required SHA-256 digest uses unpadded
+base64url.
+
+The route is not registered as a model tool and is unavailable through ACP,
+sessions, journals, plugins, or ordinary MCP calls. `ask` still requires
+`--ask-tty` or explicit `--approve-ask`; otherwise it is denied. A success is
+only an explicit modern `complete` result with `isError: false`, yielding the
+stable non-content receipt (origin, tool, argument, byte count). It is a peer
+call acknowledgement, not storage or effect verification. After dispatch,
+timeout, cancellation, transport/JSON-RPC or deserialize failure, missing or
+invalid acknowledgement, `isError`, an intermediate continuation/task result,
+or any out-of-band request (including reserved `_meta`
+`io.modelcontextprotocol/files` download metadata) all return sanitized
+`mcp_inline_upload_unknown`.
+The client performs no retry, polling, follow-up transfer, or target handling,
+and returns no peer content, bytes, digest, filename, URL, or credential.
+
 ### Skills-over-MCP (read-only preview)
 
 A server's Skills extension is ignored unless its own `[[mcp_servers]]` entry
