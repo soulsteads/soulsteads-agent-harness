@@ -14,6 +14,38 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskMode {
+    #[default]
+    Off,
+    Completed,
+    /// Returns a completed task with a different opaque identity than the
+    /// handle created by the preceding `tools/call`.
+    MismatchedTaskId,
+    /// Returns a completed task whose result is an object but not a
+    /// `CallToolResult` for the originating `tools/call`.
+    MalformedCompletedResult,
+    Failed,
+    Cancelled,
+    InputRequired,
+    Working,
+}
+
+impl TaskMode {
+    fn from_env(value: Option<String>) -> Self {
+        match value.as_deref() {
+            Some("completed") => Self::Completed,
+            Some("mismatched_task_id") => Self::MismatchedTaskId,
+            Some("malformed_completed_result") => Self::MalformedCompletedResult,
+            Some("failed") => Self::Failed,
+            Some("cancelled") => Self::Cancelled,
+            Some("input_required") => Self::InputRequired,
+            Some("working") => Self::Working,
+            _ => Self::Off,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TestServer {
     /// Tools per `tools/list` page (0 = all in one page).
@@ -58,6 +90,11 @@ pub struct TestServer {
     /// A typed synthetic direct manifest injected after official rmcp validation
     /// by the loopback HTTP peer, never from `skills/list`.
     pub skills_get_manifest: Option<SkillsGetManifest>,
+    /// Synthetic SEP-2663 task state for foreground-poll tests.
+    pub task_mode: TaskMode,
+    pub task_polls: Arc<AtomicUsize>,
+    /// Test-only witness that a Tasks cancellation request reached this stdio peer.
+    pub task_cancelled_file: Option<std::path::PathBuf>,
 }
 
 /// Typed direct-lookup manifests that stay out of `skills/list`.
@@ -101,6 +138,9 @@ impl TestServer {
             skills_get_cancelled: None,
             skills_get_started_file: g("MCPT_SKILLS_GET_STARTED_FILE").map(Into::into),
             skills_get_manifest: None,
+            task_mode: TaskMode::from_env(g("MCPT_TASK_MODE")),
+            task_polls: Arc::default(),
+            task_cancelled_file: g("MCPT_TASK_CANCELLED_FILE").map(Into::into),
         }
     }
 
@@ -281,6 +321,16 @@ impl TestServer {
             ),
         }
     }
+
+    fn task(&self, status: TaskStatus) -> Task {
+        Task::new(
+            "opaque-task-id",
+            status,
+            "2026-07-28T00:00:00Z",
+            "2026-07-28T00:00:00Z",
+        )
+        .with_poll_interval_ms(1)
+    }
 }
 
 trait WithOwnedName {
@@ -310,13 +360,22 @@ impl ServerHandler for TestServer {
 
     fn get_info(&self) -> ServerConfig {
         let capabilities = if self.skills {
-            ServerCapabilities::builder()
+            let capabilities = ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
-                .enable_skills()
-                .build()
-        } else {
+                .enable_skills();
+            if self.task_mode == TaskMode::Off {
+                capabilities.build()
+            } else {
+                capabilities.enable_tasks().build()
+            }
+        } else if self.task_mode == TaskMode::Off {
             ServerCapabilities::builder().enable_tools().build()
+        } else {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build()
         };
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("rmcp-test-server", "0.0.1"))
@@ -473,6 +532,11 @@ impl ServerHandler for TestServer {
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
         let args = req.arguments.clone().unwrap_or_default();
         let dir = self.dir.clone();
+        let task_mode = self.task_mode;
+        let task = self.task(TaskStatus::Working);
+        let client_supports_tasks = ctx
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
         async move {
             let s = |k: &str| {
                 args.get(k)
@@ -486,6 +550,9 @@ impl ServerHandler for TestServer {
                     ContentBlock::text(t),
                 ])))
             };
+            if req.name == "echo" && task_mode != TaskMode::Off && client_supports_tasks {
+                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+            }
             match req.name.as_ref() {
                 "echo" => ok(format!("echo:{}", s("text"))),
                 // Server-initiated requests for features the client does not
@@ -586,6 +653,94 @@ impl ServerHandler for TestServer {
                     None,
                 )),
             }
+        }
+    }
+
+    fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<(), ErrorData>> + MaybeSendFuture + '_ {
+        let task = self.task(TaskStatus::Working);
+        let marker = self.task_cancelled_file.clone();
+        async move {
+            if request.task_id != task.task_id {
+                return Err(ErrorData::invalid_params("unknown synthetic task", None));
+            }
+            if let Some(path) = marker {
+                std::fs::write(path, "cancel intent\n")
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetTaskResult, ErrorData>> + MaybeSendFuture + '_ {
+        let task_mode = self.task_mode;
+        let task = self.task(TaskStatus::Working);
+        let polls = self.task_polls.clone();
+        async move {
+            if task_mode == TaskMode::Off || request.task_id != task.task_id {
+                return Err(ErrorData::invalid_params("unknown synthetic task", None));
+            }
+            polls.fetch_add(1, Ordering::SeqCst);
+            let completed_result = || {
+                serde_json::from_value(json!({
+                    "content": [{"type": "text", "text": "task:completed"}],
+                    "isError": false
+                }))
+                .expect("synthetic task result is an object")
+            };
+            let detailed = match task_mode {
+                TaskMode::Completed => DetailedTask::new(
+                    task,
+                    TaskPayload::Completed {
+                        result: completed_result(),
+                    },
+                ),
+                TaskMode::MismatchedTaskId => DetailedTask::new(
+                    Task::new(
+                        "different-opaque-task-id",
+                        TaskStatus::Working,
+                        "2026-07-28T00:00:00Z",
+                        "2026-07-28T00:00:00Z",
+                    )
+                    .with_poll_interval_ms(1),
+                    TaskPayload::Completed {
+                        result: completed_result(),
+                    },
+                ),
+                TaskMode::MalformedCompletedResult => DetailedTask::new(
+                    task,
+                    TaskPayload::Completed {
+                        result: serde_json::from_value(json!({"not": "a CallToolResult"}))
+                            .expect("synthetic malformed result is an object"),
+                    },
+                ),
+                TaskMode::Failed => DetailedTask::new(
+                    task,
+                    TaskPayload::Failed {
+                        error: serde_json::from_value(
+                            json!({"code": -32603, "message": "synthetic"}),
+                        )
+                        .expect("synthetic task error is an object"),
+                    },
+                ),
+                TaskMode::Cancelled => DetailedTask::new(task, TaskPayload::Cancelled),
+                TaskMode::InputRequired => DetailedTask::new(
+                    task,
+                    TaskPayload::InputRequired {
+                        input_requests: Default::default(),
+                    },
+                ),
+                TaskMode::Working => DetailedTask::new(task, TaskPayload::Working),
+                TaskMode::Off => unreachable!("checked above"),
+            };
+            Ok(GetTaskResult::new(detailed))
         }
     }
 }

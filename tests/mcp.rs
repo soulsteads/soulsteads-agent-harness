@@ -84,6 +84,21 @@ fn stdio_skills_entry(name: &str, env: &[(&str, &str)]) -> String {
     s
 }
 
+/// An explicitly opted-in foreground Tasks server. Tasks never persist across
+/// a run and this synthetic peer only returns a task when the client negotiated
+/// the extension on the same stdio connection.
+fn stdio_tasks_entry(name: &str, env: &[(&str, &str)]) -> String {
+    let mut s = format!(
+        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"allow\"\ntasks = true\n",
+        example_bin().display()
+    );
+    s.push_str("[mcp_servers.env]\n");
+    for (k, v) in env {
+        s.push_str(&format!("{k} = \"{v}\"\n"));
+    }
+    s
+}
+
 fn load(s: &Setup, extra: &str) -> Loaded {
     let p = s.dir.join(format!("{}.toml", s.agent));
     std::fs::write(&p, format!("{}{extra}", s.toml())).unwrap();
@@ -925,6 +940,255 @@ async fn too_many_tools_are_capped() {
 }
 
 // ------------------------------------------------------------ calls
+
+#[tokio::test]
+async fn opted_in_stdio_tasks_poll_to_a_terminal_tool_result() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__tasks__echo", r#"{"text":"ignored"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_tasks_entry("tasks", &[("MCPT_TASK_MODE", "completed")]),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(
+        results(&sink),
+        vec![(
+            "mcp__tasks__echo".into(),
+            "ok".into(),
+            "task:completed".into()
+        )]
+    );
+}
+
+async fn assert_task_poll_rejection(mode: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(call_body("c1", "mcp__tasks__echo", r#"{"text":"ignored"}"#)),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(&s, &stdio_tasks_entry("tasks", &[("MCPT_TASK_MODE", mode)]));
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+
+    assert_eq!(out.status, RunStatus::Uncertain, "{mode}: {out:?}");
+    assert!(
+        results(&sink).is_empty(),
+        "{mode} must not publish a tool result"
+    );
+    assert!(
+        !kinds(&journal(&s, &out.session_id)).contains(&"tool_result".to_string()),
+        "{mode} must preserve the unknown-attempt fence"
+    );
+}
+
+/// Plain synthetic loopback conformance: `tasks/get` is only authoritative for
+/// the exact opaque task handle returned by the same `tools/call`.
+#[tokio::test]
+async fn task_poll_refuses_a_different_task_id_without_output() {
+    assert_task_poll_rejection("mismatched_task_id").await;
+}
+
+/// Plain synthetic loopback conformance: a completed Tasks payload must decode
+/// as the original `tools/call` result before it can cross the attempt fence.
+#[tokio::test]
+async fn task_poll_refuses_malformed_completed_call_result_without_output() {
+    assert_task_poll_rejection("malformed_completed_result").await;
+}
+
+#[tokio::test]
+async fn input_required_task_is_not_success_and_sends_only_best_effort_cancel_intent() {
+    let d = tempfile::tempdir().unwrap();
+    let cancelled = d.path().join("cancelled");
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__tasks__echo",
+        r#"{"text":"ignored"}"#,
+    ))])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_tasks_entry(
+            "tasks",
+            &[
+                ("MCPT_TASK_MODE", "input_required"),
+                ("MCPT_TASK_CANCELLED_FILE", cancelled.to_str().unwrap()),
+            ],
+        ),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Uncertain, "{out:?}");
+    assert!(
+        cancelled.exists(),
+        "the peer did not observe tasks/cancel intent"
+    );
+    let output = results(&sink);
+    assert!(
+        output.is_empty(),
+        "input_required must not produce tool success: {output:?}"
+    );
+    let rows = journal(&s, &out.session_id);
+    assert!(
+        !kinds(&rows).contains(&"tool_result".to_string()),
+        "input_required keeps the unknown-effect fence: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn tasks_default_off_server_gate_and_legacy_never_poll() {
+    for (name, extra, version) in [
+        (
+            "default-off",
+            stdio_entry(
+                "default-off",
+                "allow",
+                &[("MCPT_TASK_MODE", "completed")],
+                &[],
+            ),
+            "2026-07-28",
+        ),
+        (
+            "server-gate",
+            stdio_tasks_entry("server-gate", &[]),
+            "2026-07-28",
+        ),
+        (
+            "legacy",
+            stdio_tasks_entry(
+                "legacy",
+                &[
+                    ("MCPT_TASK_MODE", "completed"),
+                    ("MCPT_VERSIONS", "2025-11-25"),
+                ],
+            ),
+            "2025-11-25",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![
+            ok(call_body(
+                "c1",
+                &format!("mcp__{name}__echo"),
+                r#"{"text":"direct"}"#,
+            )),
+            ok(text_body("done")),
+        ])
+        .await;
+        let s = Setup::new(d.path(), &srv.url);
+        let l = load(&s, &extra);
+        let h = host(&l).await.unwrap();
+        assert_eq!(h.reports()[0].protocol_version, version, "{name}");
+        let (e, sink) = engine(&l, &s.home(), &h, None);
+        let out = run(&e, "go", None).await.unwrap();
+        h.shutdown().await;
+        assert_eq!(out.status, RunStatus::Completed, "{name}: {out:?}");
+        assert_eq!(results(&sink)[0].2, "echo:direct", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_tasks_never_become_success_or_leak_task_data() {
+    for state in ["failed", "cancelled"] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![
+            ok(call_body("c1", "mcp__tasks__echo", r#"{"text":"ignored"}"#)),
+            ok(text_body("done")),
+        ])
+        .await;
+        let s = Setup::new(d.path(), &srv.url);
+        let l = load(
+            &s,
+            &stdio_tasks_entry("tasks", &[("MCPT_TASK_MODE", state)]),
+        );
+        let h = host(&l).await.unwrap();
+        let (e, sink) = engine(&l, &s.home(), &h, None);
+        let out = run(&e, "go", None).await.unwrap();
+        h.shutdown().await;
+        assert_eq!(out.status, RunStatus::Completed, "{state}: {out:?}");
+        let result = results(&sink);
+        assert_eq!(result[0].1, "error", "{state}: {result:?}");
+        assert!(
+            !result[0].2.contains("opaque-task-id") && !result[0].2.contains("synthetic"),
+            "{state}: {:?}",
+            result[0]
+        );
+    }
+}
+
+#[tokio::test]
+async fn working_task_call_timeout_stays_an_unknown_effect_attempt() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__tasks__echo",
+        r#"{"text":"ignored"}"#,
+    ))])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "mcp_call_timeout_secs = 1";
+    let l = load(
+        &s,
+        &stdio_tasks_entry("tasks", &[("MCPT_TASK_MODE", "working")]),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "go", None).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Uncertain, "{out:?}");
+    assert!(results(&sink).is_empty());
+    assert!(
+        !kinds(&journal(&s, &out.session_id)).contains(&"tool_result".to_string()),
+        "timeout must preserve the unknown-effect fence"
+    );
+}
+
+#[tokio::test]
+async fn working_task_interrupt_stays_cancelled_without_a_tool_result() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(call_body(
+        "c1",
+        "mcp__tasks__echo",
+        r#"{"text":"ignored"}"#,
+    ))])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let l = load(
+        &s,
+        &stdio_tasks_entry("tasks", &[("MCPT_TASK_MODE", "working")]),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+    let out = run_c(&e, "go", None, cancel).await.unwrap();
+    h.shutdown().await;
+    assert_eq!(out.status, RunStatus::Cancelled, "{out:?}");
+    assert!(results(&sink).is_empty());
+    assert!(
+        !kinds(&journal(&s, &out.session_id)).contains(&"tool_result".to_string()),
+        "outer cancellation must retain the unknown-effect fence"
+    );
+}
 
 #[tokio::test]
 async fn call_success_goes_through_the_one_engine_loop_and_journal() {
@@ -2241,7 +2505,10 @@ async fn capabilities_reports_mcp_client_only() {
         ("completions", json!(false)),
         ("logging", json!(false)),
         ("oauth", json!(false)),
-        ("tasks", json!(false)),
+        (
+            "tasks",
+            json!("stdio_foreground_opt_in_2026_07_28_non_interactive_non_persistent"),
+        ),
     ] {
         assert_eq!(features[feature], expected, "{feature}");
     }

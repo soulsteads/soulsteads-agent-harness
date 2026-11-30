@@ -119,10 +119,33 @@ frontmatter equality before it is printed. A read uses
 The pinned MCP transport bounds inbound data before JSON decoding: 16 MiB
 per stdio line, HTTP JSON response body, or HTTP SSE event. This wire limit
 is separate from `limits.skills_max_resource_bytes` (64 KiB by default), which
-limits the decoded file. Files are not materialized or executed. This
-milestone does **not** offer remote skills to model runs, activate them,
+limits the decoded file. Files are not materialized or executed. This milestone
+does **not** offer remote skills to model runs, activate them,
 persist approval, grant local code execution, spawn child agents, or enable
 hooks. `allowed-tools` and all remote content stay untrusted.
+
+### Tasks (foreground, non-interactive)
+
+Tasks are off by default. Set `tasks = true` only on a trusted operator-managed
+**stdio** `[[mcp_servers]]` entry. The Harness advertises the SEP-2663 extension
+only for that entry's initial modern negotiation; it never injects Tasks on the
+2025-11-25 resolver fallback and requires the negotiated server declaration
+before polling. Streamable HTTP (including `Mcp-Name` routing) is intentionally
+not advertised for Tasks until its exact header/identity propagation is
+qualified.
+
+For one already-authorized `tools/call`, a task handle is kept only in memory
+and foreground-polled on the same peer until a terminal result or the existing
+call/parent deadline. The opaque task ID, status messages, and task errors are
+never exposed or journaled. Each poll must echo the original task ID before its
+interval, state, or terminal result is accepted. Completed results must decode
+as the original `tools/call` result before ordinary tool-result mapping. Failed
+or cancelled tasks are ordinary tool failures; `input_required` never receives
+invented user/model input, requests best-effort `tasks/cancel`, and remains an
+unknown-effect attempt because an acknowledgement is intent, not proof the
+remote work stopped. A parent cancellation/deadline can drop the polling future
+at the Engine guard, so it makes no remote-cancellation claim. There is no task
+persistence, detach, restart/recovery handle, or automatic replay.
 
 - A stdio server is a subprocess with your OS privileges. Its environment
   consists of configured entries and named pass-through variables.

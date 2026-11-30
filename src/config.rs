@@ -792,6 +792,11 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Explicitly opt this stdio server into the non-interactive 2026-07-28
+    /// Tasks extension. The client never advertises Tasks for HTTP or legacy
+    /// negotiation, and task state is foreground-only (never persisted).
+    #[serde(default)]
+    pub tasks: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -811,6 +816,11 @@ impl McpServerConfig {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             return Err(bad("name must be 1-24 chars of [a-z0-9-]".into()));
+        }
+        if self.tasks && !matches!(self.transport, McpTransport::Stdio) {
+            return Err(bad(
+                "tasks is currently supported only for transport = \"stdio\"".into(),
+            ));
         }
         match self.transport {
             McpTransport::Stdio => {
@@ -907,6 +917,11 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        // The foreground task protocol is a per-server grant. Omission stays
+        // byte-for-byte compatible with existing tool-only session identities.
+        if self.tasks {
+            canon["tasks"] = serde_json::json!(true);
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
