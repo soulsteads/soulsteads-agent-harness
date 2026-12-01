@@ -183,7 +183,7 @@ impl Responses {
         if stream && response.status().is_success() {
             sse::read(response, req.max_response_bytes, &self.key).await
         } else {
-            read_json_response(response, req.max_response_bytes, |bytes| {
+            read_json_response(response, req.max_response_bytes, Some(&self.key), |bytes| {
                 parse_response(bytes, &self.key)
             })
             .await

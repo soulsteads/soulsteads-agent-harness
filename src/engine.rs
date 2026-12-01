@@ -3164,7 +3164,8 @@ impl Engine {
             .provider_failure
             .take()
             .filter(|_| status == RunStatus::Failed);
-        let error = match (error, &diag) {
+        let output_diag = diag.as_ref().map(|d| d.for_output());
+        let error = match (error, &output_diag) {
             (Some(Value::Object(mut m)), Some(d)) => {
                 m.insert(
                     "provider_diagnostic".into(),
@@ -3182,7 +3183,7 @@ impl Engine {
             run_id: run_id.to_string(),
             status: status.as_str().into(),
             reason: reason.clone(),
-            provider_failure: diag.clone(),
+            provider_failure: diag,
             context_limit: context_limit.clone(),
         })?;
         ctx.emit(Event::RunFinished {
@@ -3191,7 +3192,7 @@ impl Engine {
             final_text: final_text.clone(),
             turns,
             tool_calls,
-            provider_failure: diag,
+            provider_failure: output_diag,
             context_limit,
         });
         Ok(RunOutcome {

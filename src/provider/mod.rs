@@ -5,6 +5,8 @@ mod responses;
 
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
+pub use crate::error::RouterErrorCategory;
+
 use crate::{
     config::{ProviderConfig, ProviderKind},
     error::HarnessError,
@@ -201,9 +203,25 @@ pub struct ProviderDiagnostic {
     pub detail: String,
     #[serde(default)]
     pub detail_truncated: bool,
+    /// Router correlation ID, retained only for its 32-character lowercase-hex shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Exact router code from the bounded allowlist; arbitrary codes are omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_error_category: Option<RouterErrorCategory>,
 }
 
 impl ProviderDiagnostic {
+    /// Keep the existing diagnostic fields in caller-facing output without
+    /// exposing the Router correlation metadata retained in private journals.
+    pub fn for_output(&self) -> Self {
+        Self {
+            request_id: None,
+            router_error_category: None,
+            ..self.clone()
+        }
+    }
+
     /// `None` unless `e` is a provider error.
     #[allow(clippy::too_many_arguments)]
     pub fn from_error(
@@ -241,6 +259,8 @@ impl ProviderDiagnostic {
             check_id: check_id.map(str::to_string),
             detail,
             detail_truncated,
+            request_id: facts.as_ref().and_then(|f| f.router_request_id.clone()),
+            router_error_category: facts.as_ref().and_then(|f| f.router_error_category),
         })
     }
 }

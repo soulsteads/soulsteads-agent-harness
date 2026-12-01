@@ -217,8 +217,8 @@ pub enum Event {
         final_text: Option<String>,
         turns: u32,
         tool_calls: u32,
-        /// Redacted diagnostic when a provider request failed the run (the
-        /// same value the journal's `run_finished` record keeps).
+        /// Redacted diagnostic when a provider request failed the run.
+        /// Router correlation metadata is kept in the journal, not the event.
         #[serde(skip_serializing_if = "Option::is_none")]
         provider_failure: Option<crate::provider::ProviderDiagnostic>,
         /// Set when the run stopped at `limits.max_context_bytes` before its

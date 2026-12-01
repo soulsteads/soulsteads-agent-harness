@@ -150,6 +150,12 @@ with working advisory locks. Keep an offline copy before maintenance.
    `--allow-grants-change`, respectively. For other identity changes start
    a new session. Already-applied edits persist across cancellation or restart.
 
+For a failed Model Router request, the private journal diagnostic can include
+`request_id` for correlation with Router logs and `router_error_category` for
+a recognized error code. Missing values are omitted. The Harness does not
+save raw provider headers or error bodies in the diagnostic. Run outcomes,
+events (including CLI JSONL), `show`, and A2A task responses omit both fields.
+
 A live run holds the session lock. There is no stale PID file to remove.
 A later run may preserve and trim a torn tail under the lock. A corrupt
 complete record causes refusal and an attention marker. Preserve the journal
