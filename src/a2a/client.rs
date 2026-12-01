@@ -274,11 +274,12 @@ impl TaskTool {
                 "A2A task read cancelled before dispatch".into(),
             ));
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        let params = json!({"id": task_id, "historyLength": 0});
+        let fetch = || fetch_task_snapshot(peer, &token, task_id, self.output_bytes);
         if !self.waits {
-            let body = request(peer, &token, &id, "GetTask", params).await?;
-            return read_receipt(&body, &id, task_id, &token, self.output_bytes);
+            let snapshot = fetch().await.map_err(CallError::for_read)?;
+            return Ok(ToolOutput {
+                text: snapshot.json,
+            });
         }
         let seconds = args["timeout_seconds"].as_u64().ok_or_else(|| {
             ToolError::Denied("timeout_seconds must be an integer from 1 to 60".into())
@@ -289,21 +290,14 @@ impl TaskTool {
             if cancel.is_cancelled() {
                 return Err(ToolError::Denied("A2A task wait cancelled".into()));
             }
-            let id = uuid::Uuid::new_v4().to_string();
-            let Ok(result) = timeout_at(
-                deadline,
-                request(peer, &token, &id, "GetTask", params.clone()),
-            )
-            .await
-            else {
+            let Ok(result) = timeout_at(deadline, fetch()).await else {
                 break;
             };
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let body = result?;
-            let snapshot = read_receipt_snapshot(&body, &id, task_id, &token, self.output_bytes)?;
+            let snapshot = result.map_err(CallError::for_read)?;
             if snapshot.terminal {
                 return Ok(ToolOutput {
                     text: snapshot.json,
@@ -378,7 +372,9 @@ impl Tool for SendTool {
             "configuration": {"returnImmediately": return_immediately, "historyLength": 0,
                               "acceptedOutputModes": ["text/plain"]}
         });
-        let body = request(peer, &token, &id, "SendMessage", params).await?;
+        let body = request(peer, &token, &id, "SendMessage", params)
+            .await
+            .map_err(CallError::for_send)?;
         receipt(&body, &id, &token, self.output_bytes)
     }
 }
@@ -464,13 +460,7 @@ impl<'a> TaskRead<'a> {
     }
 
     async fn fetch(&self) -> Result<TaskSnapshot, HarnessError> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let params = json!({"id": self.task_id, "historyLength": 0});
-        let body = request(self.peer, &self.token, &id, "GetTask", params).await?;
-        let task: PeerTask = decode_receipt(&body, &id)?;
-        let terminal = is_terminal(&task.status.state);
-        let json = project_receipt(task, Some(self.task_id), &self.token, OUTPUT_BYTES)?;
-        Ok(TaskSnapshot { json, terminal })
+        Ok(fetch_task_snapshot(self.peer, &self.token, self.task_id, OUTPUT_BYTES).await?)
     }
 }
 
@@ -488,11 +478,21 @@ enum CallError {
     Unusable(&'static str),
 }
 
-impl From<CallError> for ToolError {
-    fn from(error: CallError) -> Self {
-        match error {
-            CallError::BeforeDispatch(message) => Self::Failed(message.into()),
-            CallError::Unusable(message) => Self::Interrupted(message.into()),
+impl CallError {
+    fn for_send(self) -> ToolError {
+        match self {
+            Self::BeforeDispatch(message) => ToolError::Failed(message.into()),
+            Self::Unusable(message) => ToolError::Interrupted(message.into()),
+        }
+    }
+
+    fn for_read(self) -> ToolError {
+        // GetTask has no write outcome to reconcile. Journal the failure so
+        // the agent can handle it and resume without an effect acknowledgement.
+        match self {
+            Self::BeforeDispatch(message) | Self::Unusable(message) => {
+                ToolError::Failed(message.into())
+            }
         }
     }
 }
@@ -628,34 +628,24 @@ struct PlainPart {
 }
 
 fn receipt(body: &[u8], id: &str, token: &str, max: usize) -> Result<ToolOutput, ToolError> {
-    let sent: TaskReceipt = decode_receipt(body, id)?;
-    let text = project_receipt(sent.task, None, token, max)?;
+    let sent: TaskReceipt = decode_receipt(body, id).map_err(CallError::for_send)?;
+    let text = project_receipt(sent.task, None, token, max).map_err(CallError::for_send)?;
     Ok(ToolOutput { text })
 }
 
-fn read_receipt_snapshot(
-    body: &[u8],
-    id: &str,
-    expected_task_id: &str,
+async fn fetch_task_snapshot(
+    peer: &A2aPeerConfig,
     token: &str,
+    task_id: &str,
     max: usize,
-) -> Result<TaskSnapshot, ToolError> {
-    let task: PeerTask = decode_receipt(body, id)?;
+) -> Result<TaskSnapshot, CallError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let params = json!({"id": task_id, "historyLength": 0});
+    let body = request(peer, token, &id, "GetTask", params).await?;
+    let task: PeerTask = decode_receipt(&body, &id)?;
     let terminal = is_terminal(&task.status.state);
-    let json = project_receipt(task, Some(expected_task_id), token, max)?;
+    let json = project_receipt(task, Some(task_id), token, max)?;
     Ok(TaskSnapshot { json, terminal })
-}
-
-fn read_receipt(
-    body: &[u8],
-    id: &str,
-    expected_task_id: &str,
-    token: &str,
-    max: usize,
-) -> Result<ToolOutput, ToolError> {
-    read_receipt_snapshot(body, id, expected_task_id, token, max).map(|snapshot| ToolOutput {
-        text: snapshot.json,
-    })
 }
 
 fn invalid_receipt() -> CallError {
