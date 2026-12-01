@@ -71,6 +71,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         mcp_expected: false,
         skills: None,
         before_stop: None,
+        workboard: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
@@ -108,6 +109,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         provider_requests: 0,
         provider_failure: None,
         context_limit: None,
+        workboard_budget: None,
         usage: Default::default(),
     }
 }

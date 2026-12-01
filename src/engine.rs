@@ -153,6 +153,8 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
+    /// Set only on the per-run engine created by the A2A listener.
+    pub(crate) workboard: Option<crate::a2a::workboard::Binding>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +255,8 @@ struct Ctx<'a> {
     /// Set when an agent request was refused at `max_context_bytes`; written
     /// into the terminal `run_finished` record by [`Engine::finish`].
     context_limit: Option<ContextLimit>,
+    /// Cancellation and the existing run deadline also bound the final board read.
+    workboard_budget: Option<(CancellationToken, Instant)>,
 }
 
 impl Ctx<'_> {
@@ -1352,6 +1356,7 @@ impl Engine {
             provider_failure: None,
             context_limit: None,
             usage: crate::usage::SessionUsage::from_records(&records),
+            workboard_budget: self.workboard.as_ref().map(|_| (cancel.clone(), deadline)),
         };
         ctx.emit(Event::SessionStarted {
             agent_id: self.store_agent(),
@@ -3158,6 +3163,24 @@ impl Engine {
         } else {
             (status, reason)
         };
+        let (status, reason, final_text) = match (&self.workboard, &ctx.workboard_budget) {
+            (Some(binding), Some((cancel, deadline))) if status == RunStatus::Completed => {
+                use crate::a2a::workboard::{NOT_VERIFIED, VERIFIED};
+                if !ctx.uncertain.is_empty() {
+                    (RunStatus::Uncertain, None, None)
+                } else {
+                    let result = guarded(binding.verify(self, cancel), cancel, *deadline).await;
+                    match result
+                        .and_then(|verified| pre_check(cancel, *deadline).map_or(Ok(verified), Err))
+                    {
+                        Ok(true) => (status, Some(VERIFIED.into()), final_text),
+                        Ok(false) => (RunStatus::Blocked, Some(NOT_VERIFIED.into()), None),
+                        Err(stop) => (stop_status(stop), Some(stop_reason(stop)), None),
+                    }
+                }
+            }
+            _ => (status, reason, final_text),
+        };
         // Only a FAILED run carries the diagnostic of the request that failed
         // it; a stop that won the race (cancel/deadline) does not.
         let diag = ctx
@@ -3216,6 +3239,9 @@ impl Engine {
         content: &str,
         truncated: bool,
     ) -> Result<(), HarnessError> {
+        if status == "uncertain" && ctx.run_id.is_some() && (ctx.keep || self.workboard.is_some()) {
+            ctx.uncertain.push(c.attempt_id.into());
+        }
         if ctx.keep && ctx.run_id.is_some() {
             let e = Entry::Result {
                 attempt_id: c.attempt_id.into(),
@@ -3226,9 +3252,6 @@ impl Engine {
                 ctx.check_transcript.push(e);
             } else {
                 ctx.transcript.push(e);
-            }
-            if status == "uncertain" {
-                ctx.uncertain.push(c.attempt_id.into());
             }
         }
         ctx.journal.append(&Record::ToolResult {

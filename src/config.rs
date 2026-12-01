@@ -566,6 +566,16 @@ pub struct A2aConfig {
     /// Seconds a request may take to arrive, and a blocking `SendMessage` may
     /// wait before it answers with the still-working task.
     pub request_timeout_secs: u64,
+    /// Dedicated Workboard listener: every inbound task must bind a project issue.
+    pub workboard: Option<A2aWorkboardConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aWorkboardConfig {
+    pub server: String,
+    pub project: String,
+    pub require_approval: bool,
 }
 
 impl Default for A2aConfig {
@@ -582,6 +592,7 @@ impl Default for A2aConfig {
             max_contexts: 1000,
             max_streams: 8,
             request_timeout_secs: 120,
+            workboard: None,
         }
     }
 }
@@ -1391,6 +1402,25 @@ impl Config {
             )));
         }
         self.a2a.validate()?;
+        if let Some(board) = &self.a2a.workboard {
+            if !self.a2a.enabled
+                || !crate::a2a::workboard::valid_project(&board.project)
+                || !self.mcp_servers.iter().any(|server| {
+                    server.name == board.server
+                        && server
+                            .tools
+                            .get("workboard_execute")
+                            .copied()
+                            .unwrap_or(server.default_approval)
+                            == crate::policy::ApprovalMode::Allow
+                })
+                || self.hooks.before_tool.unknown.is_some()
+            {
+                return Err(HarnessError::Config(
+                    "a2a.workboard requires an enabled listener, a Workboard project key, and a configured MCP server with workboard_execute already allowed without approval".into(),
+                ));
+            }
+        }
         if self.a2a_peers.len() > 8 || self.a2a_peers.keys().any(|name| !valid_a2a_alias(name)) {
             return Err(HarnessError::Config(
                 "a2a_peers admits up to 8 names of 1–64 characters from [a-z0-9_-]".into(),

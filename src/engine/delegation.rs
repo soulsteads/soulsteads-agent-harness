@@ -630,6 +630,7 @@ impl Engine {
                 mcp_expected: false,
                 skills: None,
                 before_stop: None,
+                workboard: None,
             };
             let req = RunRequest {
                 task,
