@@ -1732,3 +1732,134 @@ async fn agent_task_read_failures_are_journaled_and_do_not_block_resume() {
         }
     }
 }
+
+#[tokio::test]
+async fn interrupted_agent_task_reads_do_not_block_resume() {
+    use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+    use soulsteads_harness::{journal::Record, policy::ApproveAll, RunRequest, RunStatus};
+    use std::{net::Ipv4Addr, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+
+    for (tool, args) in [
+        (
+            "a2a_get_task",
+            r#"{"peer":"reviewer","task_id":"peer-task"}"#,
+        ),
+        (
+            "a2a_wait",
+            r#"{"peer":"reviewer","task_id":"peer-task","timeout_seconds":60}"#,
+        ),
+    ] {
+        for expected_status in [RunStatus::Cancelled, RunStatus::TimedOut] {
+            let dir = tempfile::tempdir().unwrap();
+            let peer = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = peer.local_addr().unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let peer_reads = reads.clone();
+            let cancel = CancellationToken::new();
+            let cancel_on_read = (expected_status == RunStatus::Cancelled).then(|| cancel.clone());
+            let app = Router::new().route(
+                "/a2a",
+                post(move |body: Bytes| {
+                    let peer_reads = peer_reads.clone();
+                    let cancel_on_read = cancel_on_read.clone();
+                    async move {
+                        let call: Value = serde_json::from_slice(&body).unwrap();
+                        let (status, result) = if call["method"] == "SendMessage" {
+                            (
+                                StatusCode::OK,
+                                json!({"task": {
+                                    "id":"peer-task", "contextId":"peer-context",
+                                    "status":{"state":"TASK_STATE_WORKING"}
+                                }}),
+                            )
+                        } else {
+                            assert_eq!(call["method"], "GetTask");
+                            assert_eq!(call["params"]["id"], "peer-task");
+                            peer_reads.fetch_add(1, Ordering::SeqCst);
+                            if let Some(cancel) = cancel_on_read {
+                                cancel.cancel();
+                            } else {
+                                // Let the real HTTP exchange reach the peer before advancing time.
+                                tokio::time::pause();
+                                tokio::time::advance(std::time::Duration::from_secs(31)).await;
+                            }
+                            std::future::pending().await
+                        };
+                        (
+                            status,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            json!({"jsonrpc":"2.0", "id":call["id"], "result":result}).to_string(),
+                        )
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(peer, app).await.unwrap() });
+            let key = unique_var();
+            std::env::set_var(&key, uuid::Uuid::new_v4().simple().to_string());
+            let peers =
+                format!("[a2a_peers.reviewer]\naddress = '{address}'\ntoken_env = '{key}'\n");
+            let fake = start(vec![
+                ok(calls_body(&[(
+                    "send",
+                    "a2a_send",
+                    r#"{"peer":"reviewer","brief":"Review fixture.","return_immediately":true}"#,
+                )])),
+                ok(calls_body(&[("read", tool, args)])),
+                ok(text_body("Resumed.")),
+            ])
+            .await;
+            let mut setup = Setup::new(dir.path(), &fake.url);
+            setup.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+            setup.extra_toml = &peers;
+            if expected_status == RunStatus::TimedOut {
+                setup.limits = "deadline_secs = 30";
+            }
+            let (mut engine, _) = setup.engine();
+            engine.approver = Arc::new(ApproveAll);
+            let request = |session_id| RunRequest {
+                task: "Use the configured review peer.".into(),
+                session_id,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            };
+            let first = engine.run(request(None), cancel).await.unwrap();
+            if expected_status == RunStatus::TimedOut && reads.load(Ordering::SeqCst) != 0 {
+                tokio::time::resume();
+            }
+            std::env::remove_var(key);
+            server.abort();
+            let _ = server.await;
+
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                1,
+                "{tool}, {expected_status:?}"
+            );
+            let records = engine.store.records(&first.session_id).unwrap();
+            assert!(records.iter().any(|record| matches!(record,
+                Record::ToolResult { call_id, status, .. } if call_id == "send" && status == "ok"
+            )));
+            assert_eq!(first.status, expected_status);
+            let (resumed_engine, _) = setup.engine();
+            let resumed = resumed_engine
+                .run(request(Some(first.session_id)), CancellationToken::new())
+                .await;
+            assert!(
+                resumed.is_ok(),
+                "{tool}, {expected_status:?}: resume must not require acknowledgment: {:?}",
+                resumed.as_ref().err()
+            );
+            let resumed = resumed.unwrap();
+            assert!(records.iter().any(|record| matches!(record,
+                Record::ToolResult { call_id, status, content, .. }
+                    if call_id == "read" && status == "cancelled" && !content.contains("effect unknown")
+            )), "{tool}, {expected_status:?}: missing terminal read result");
+            assert_eq!(resumed.status, RunStatus::Completed);
+            assert_eq!(resumed.final_text.as_deref(), Some("Resumed."));
+        }
+    }
+}
