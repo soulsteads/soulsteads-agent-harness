@@ -156,10 +156,20 @@ while the peer is still working. A lost or unusable receipt means uncertainty.
 The harness never resends automatically.
 
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
-separate read-only tools. They accept only a configured peer and a task ID
-from an earlier send, use the same peer authority, and never widen the peer
-allowlist. `a2a_wait` is bounded to 1–60 seconds and returns the last valid
-snapshot if the task remains non-terminal. Peer text remains untrusted evidence.
+separate read-only tools. Before contacting a peer, the harness requires a
+successful `a2a_send` receipt in the active session journal for that task ID
+and the same configured peer. A resumed session can use its earlier receipts.
+The harness denies reads if it cannot validate the complete journal within
+its evidence limits. Keep the harness home outside the agent workspace.
+If the coordinator grants `run_command` or command jobs, it must set
+`[commands]` `sandbox = "landlock"` and keep all command writable roots
+disjoint from the harness home. Resume only from journals protected from
+untrusted writes. If other agents need unconfined commands, isolate them
+at the OS level; separate home paths alone do not provide isolation.
+Run only trusted MCP servers.
+
+`a2a_wait` polls for 1–60 seconds and returns the last valid snapshot if the
+task remains non-terminal. Peer text remains untrusted evidence.
 
 ```sh
 soulsteads-harness --config coordinator.toml --home STATE_DIR a2a receipts SESSION_ID

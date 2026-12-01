@@ -3,6 +3,7 @@
 use super::{is_terminal, validate_token, PROTOCOL_VERSION};
 use crate::config::{A2aPeerConfig, Config};
 use crate::error::HarnessError;
+use crate::journal::SessionStore;
 use crate::tools::{Effect, Tool, ToolError, ToolOutput};
 use async_trait::async_trait;
 use reqwest::{header, StatusCode};
@@ -89,13 +90,16 @@ impl SendTool {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TaskTool {
     peers: BTreeMap<String, A2aPeerConfig>,
     output_bytes: usize,
     waits: bool,
+    scope: Option<(SessionStore, String)>,
 }
 
 struct CheckedTaskRead<'a> {
+    alias: &'a str,
     peer: &'a A2aPeerConfig,
     task_id: &'a str,
     token: String,
@@ -107,7 +111,21 @@ impl TaskTool {
             peers: config.a2a_peers.clone(),
             output_bytes: config.limits.tool_output_max_bytes.min(OUTPUT_BYTES),
             waits,
+            scope: None,
         }
+    }
+
+    pub(crate) fn for_session(&self, store: &SessionStore, session: &str) -> Self {
+        Self {
+            scope: Some((store.clone(), session.into())),
+            ..self.clone()
+        }
+    }
+
+    fn scope(&self) -> Result<&(SessionStore, String), ToolError> {
+        self.scope
+            .as_ref()
+            .ok_or_else(|| ToolError::Denied("A2A task reads require an active session".into()))
     }
 
     fn checked<'a>(&'a self, args: &'a Value) -> Result<CheckedTaskRead<'a>, ToolError> {
@@ -127,9 +145,9 @@ impl TaskTool {
                 allowed.join(", ")
             )));
         }
-        let peer = args["peer"]
+        let (alias, peer) = args["peer"]
             .as_str()
-            .and_then(|name| self.peers.get(name))
+            .and_then(|name| self.peers.get(name).map(|peer| (name, peer)))
             .ok_or_else(|| ToolError::Denied("unconfigured A2A peer".into()))?;
         let task_id = args["task_id"]
             .as_str()
@@ -158,6 +176,7 @@ impl TaskTool {
             ));
         }
         Ok(CheckedTaskRead {
+            alias,
             peer,
             task_id,
             token,
@@ -186,7 +205,7 @@ impl Tool for TaskTool {
     fn parameters(&self) -> Value {
         let mut properties = json!({
             "peer": {"type":"string","enum":self.peers.keys().collect::<Vec<_>>()},
-            "task_id": {"type":"string","minLength":1,"maxLength":64,"description":"Opaque task ID returned by an earlier a2a_send."}
+            "task_id": {"type":"string","minLength":1,"maxLength":64,"description":"Opaque task ID returned by a successful a2a_send from this session to this peer."}
         });
         if self.waits {
             properties["timeout_seconds"] = json!({"type":"integer","minimum":1,"maximum":MAX_WAIT_SECONDS,"description":"Overall wait before returning the last observed state."});
@@ -203,7 +222,9 @@ impl Tool for TaskTool {
     }
 
     fn precheck(&self, args: &Value) -> Result<(), ToolError> {
-        self.checked(args).map(|_| ())
+        self.checked(args)?;
+        self.scope()?;
+        Ok(())
     }
 
     async fn call(
@@ -211,11 +232,43 @@ impl Tool for TaskTool {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
+        let checked = self.checked(args)?;
+        let (store, session) = self.scope()?.clone();
+        let alias = checked.alias.to_owned();
+        if cancel.is_cancelled() {
+            return Err(ToolError::Denied(
+                "A2A task read cancelled before dispatch".into(),
+            ));
+        }
+        let peer_pin = checked.peer.identity(&alias);
+        let task = checked.task_id.to_owned();
+        let allowed = crate::tools::blocking_value(move || {
+            super::receipts::authorizes(&store, &session, &alias, &peer_pin, &task)
+                .map_err(|_| ToolError::Denied("A2A send receipt evidence is unavailable".into()))
+        })
+        .await?;
+        if !allowed {
+            return Err(ToolError::Denied(
+                "A2A task read requires a successful send receipt for this session and peer".into(),
+            ));
+        }
+        self.read(checked, args, cancel).await
+    }
+}
+
+impl TaskTool {
+    async fn read(
+        &self,
+        checked: CheckedTaskRead<'_>,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput, ToolError> {
         let CheckedTaskRead {
             peer,
             task_id,
             token,
-        } = self.checked(args)?;
+            ..
+        } = checked;
         if cancel.is_cancelled() {
             return Err(ToolError::Denied(
                 "A2A task read cancelled before dispatch".into(),
@@ -947,6 +1000,7 @@ mod tests {
             )]),
             output_bytes: 4096,
             waits,
+            scope: None,
         }
     }
 
@@ -965,6 +1019,53 @@ mod tests {
             std::fs::write(&path, format!("{source}{peer}")).unwrap();
             assert!(Config::load(&path).is_ok());
         }
+    }
+
+    #[test]
+    fn task_read_grants_require_landlock_when_commands_are_granted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let load = |tools: &str, sandbox: &str| {
+            let config = format!(
+                "[agent]\nid = 'coordinator'\n[grants]\nworkspace = {:?}\ntools = [{tools}]\n\
+                 [a2a_peers.reviewer]\naddress = '127.0.0.1:9999'\ntoken_env = 'FIXTURE_A2A'\n\
+                 [commands]\nsandbox = '{sandbox}'\nallow = [['true']]\n\
+                 [commands.jobs]\nenabled = true\nallow = [['true']]\n",
+                dir.path().display().to_string(),
+            );
+            std::fs::write(&path, config).unwrap();
+            Config::load(&path)
+        };
+        let jobs = "'job_start', 'job_status', 'job_wait', 'job_cancel'";
+        for read in [super::GET_TOOL, super::WAIT_TOOL] {
+            for command in ["'run_command'", jobs] {
+                let error = load(&format!("'{read}', {command}"), "none").unwrap_err();
+                assert!(
+                    error.to_string().contains("A2A task reads require"),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("landlock"), "{error}");
+                load(&format!("'{read}', {command}"), "landlock").unwrap();
+            }
+            // A dormant commands table does not grant subprocess execution.
+            load(&format!("'{read}'"), "none").unwrap();
+        }
+        load("'run_command'", "none").unwrap();
+        load(jobs, "none").unwrap();
+    }
+
+    #[test]
+    fn task_read_requires_a_session_binding() {
+        let token_env = format!("FIXTURE_A2A_{}", uuid::Uuid::new_v4().simple());
+        std::env::set_var(&token_env, TOKEN);
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9));
+        let get = task_tool(false, address, &token_env)
+            .precheck(&json!({"peer":"reviewer","task_id":"peer-task"}));
+        let wait = task_tool(true, address, &token_env)
+            .precheck(&json!({"peer":"reviewer","task_id":"peer-task","timeout_seconds":1}));
+        std::env::remove_var(token_env);
+        assert!(matches!(get, Err(ToolError::Denied(_))));
+        assert!(matches!(wait, Err(ToolError::Denied(_))));
     }
 
     #[tokio::test]
@@ -1025,9 +1126,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let token_env = format!("FIXTURE_A2A_{}", uuid::Uuid::new_v4().simple());
         std::env::set_var(&token_env, TOKEN);
-        let output = task_tool(false, address, &token_env)
-            .call(
-                &json!({"peer":"reviewer","task_id":"peer-task"}),
+        let tool = task_tool(false, address, &token_env);
+        let args = json!({"peer":"reviewer","task_id":"peer-task"});
+        let output = tool
+            .read(
+                tool.checked(&args).unwrap(),
+                &args,
                 &CancellationToken::new(),
             )
             .await
@@ -1082,9 +1186,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let token_env = format!("FIXTURE_A2A_{}", uuid::Uuid::new_v4().simple());
         std::env::set_var(&token_env, TOKEN);
-        let output = task_tool(true, address, &token_env)
-            .call(
-                &json!({"peer":"reviewer","task_id":"peer-task","timeout_seconds":5}),
+        let tool = task_tool(true, address, &token_env);
+        let args = json!({"peer":"reviewer","task_id":"peer-task","timeout_seconds":5});
+        let output = tool
+            .read(
+                tool.checked(&args).unwrap(),
+                &args,
                 &CancellationToken::new(),
             )
             .await
