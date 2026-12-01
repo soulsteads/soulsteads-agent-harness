@@ -211,6 +211,11 @@ fn build_engine_from(
                 cfg.limits.max_write_bytes,
             )
             .map_err(|e| HarnessError::Config(format!("workspace: {e}")))?;
+            if cfg.grants_a2a_read() && workspace_overlaps_home(ws.root(), home) {
+                return Err(HarnessError::Config(
+                    "A2A task reads require a workspace disjoint from the harness home".into(),
+                ));
+            }
             if cfg
                 .grants
                 .tools
@@ -350,10 +355,10 @@ fn build_engine_from(
         registry.register(Arc::new(a2a::SendTool::new(cfg)));
     }
     if cfg.grants_a2a_get() {
-        registry.register(Arc::new(a2a::TaskTool::new(cfg, false)));
+        registry.register_a2a_read(a2a::TaskTool::new(cfg, false));
     }
     if cfg.grants_a2a_wait() {
-        registry.register(Arc::new(a2a::TaskTool::new(cfg, true)));
+        registry.register_a2a_read(a2a::TaskTool::new(cfg, true));
     }
     let system_pin_text = instructions::compose_system_prompt(&sources);
     let mut system_prompt = system_pin_text.clone();
@@ -393,7 +398,7 @@ fn build_engine_from(
         registry,
         policy,
         store: journal::SessionStore::new(home, &cfg.agent.id)
-            .with_single_link(cfg.grants_commands()),
+            .with_single_link(cfg.grants_commands() || cfg.grants_a2a_read()),
         system_prompt,
         system_pin_text,
         instruction_provenance: sources
@@ -448,6 +453,12 @@ fn protected_forms(p: &Path) -> Vec<PathBuf> {
     v
 }
 
+fn workspace_overlaps_home(workspace: &Path, home: &Path) -> bool {
+    protected_forms(home)
+        .iter()
+        .any(|path| path.starts_with(workspace) || workspace.starts_with(path))
+}
+
 /// A batch may return source contents from its entire workspace. Keep the
 /// harness's private home, config and other configured control files outside
 /// that scope. The scanner also rejects aliases with multiple hard links.
@@ -457,9 +468,7 @@ fn check_read_batch_authority(
     workspace: &Path,
     client_mcp: &[config::McpServerConfig],
 ) -> Result<(), HarnessError> {
-    let overlaps = protected_forms(home)
-        .iter()
-        .any(|path| path.starts_with(workspace) || workspace.starts_with(path));
+    let overlaps = workspace_overlaps_home(workspace, home);
     let config_files = std::iter::once(loaded.config_file.clone())
         .chain(
             loaded
@@ -510,6 +519,7 @@ pub fn check_command_authority(
     workspace: Option<&Path>,
 ) -> Result<(), HarnessError> {
     let cfg = &loaded.config;
+    cfg.check_a2a_read_command_sandbox()?;
     if !cfg.grants_commands() {
         return Ok(());
     }

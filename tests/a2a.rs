@@ -1442,3 +1442,161 @@ async fn instantly_refused_run_answers_blocking_send_without_waiting() {
     assert!(fake.requests.lock().unwrap().is_empty());
     t.srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
+    use axum::{body::Bytes, routing::post, Router};
+    use soulsteads_harness::{policy::ApproveAll, RunRequest, RunStatus};
+    use std::{net::Ipv4Addr, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+
+    let d = tempfile::tempdir().unwrap();
+    let peer = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = peer.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let app = Router::new().route(
+        "/a2a",
+        post(move |body: Bytes| {
+            let log = log.clone();
+            async move {
+                let call: Value = serde_json::from_slice(&body).unwrap();
+                let method = call["method"].as_str().unwrap();
+                log.lock().unwrap().push(method.to_owned());
+                let mut task = json!({
+                    "id":"peer-task", "contextId":"peer-context",
+                    "status":{"state":"TASK_STATE_WORKING"}
+                });
+                let result = if method == "SendMessage" {
+                    assert_eq!(call["params"]["configuration"]["returnImmediately"], true);
+                    json!({"task": task})
+                } else {
+                    assert_eq!(method, "GetTask");
+                    assert_eq!(call["params"]["id"], "peer-task");
+                    task["status"]["state"] = json!("TASK_STATE_COMPLETED");
+                    task["artifacts"] = json!([{
+                        "artifactId":"report", "parts":[{"text":"Fixture report."}]
+                    }]);
+                    task
+                };
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    json!({"jsonrpc":"2.0", "id":call["id"], "result":result}).to_string(),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(peer, app).await.unwrap() });
+    let key = unique_var();
+    std::env::set_var(&key, uuid::Uuid::new_v4().simple().to_string());
+    let peers = format!(
+        "[a2a_peers.reviewer]\naddress = '{address}'\ntoken_env = '{key}'\n\
+         [a2a_peers.other]\naddress = '{address}'\ntoken_env = '{key}'\n"
+    );
+    let fake = start(vec![
+        ok(calls_body(&[
+            (
+                "send",
+                "a2a_send",
+                r#"{"peer":"reviewer","brief":"Review fixture.","return_immediately":true}"#,
+            ),
+            (
+                "get",
+                "a2a_get_task",
+                r#"{"peer":"reviewer","task_id":"peer-task"}"#,
+            ),
+        ])),
+        ok(text_body("Recorded.")),
+        ok(calls_body(&[
+            (
+                "other-peer-get",
+                "a2a_get_task",
+                r#"{"peer":"other","task_id":"peer-task"}"#,
+            ),
+            (
+                "other-peer-wait",
+                "a2a_wait",
+                r#"{"peer":"other","task_id":"peer-task","timeout_seconds":2}"#,
+            ),
+            (
+                "wait",
+                "a2a_wait",
+                r#"{"peer":"reviewer","task_id":"peer-task","timeout_seconds":2}"#,
+            ),
+        ])),
+        ok(text_body("Resumed.")),
+        ok(calls_body(&[
+            (
+                "other-session-get",
+                "a2a_get_task",
+                r#"{"peer":"reviewer","task_id":"peer-task"}"#,
+            ),
+            (
+                "other-session-wait",
+                "a2a_wait",
+                r#"{"peer":"reviewer","task_id":"peer-task","timeout_seconds":2}"#,
+            ),
+        ])),
+        ok(text_body("No receipt in this session.")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    setup.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+    setup.extra_toml = &peers;
+    let (mut engine, _) = setup.engine();
+    engine.approver = Arc::new(ApproveAll);
+    let request = |session| RunRequest {
+        task: "Use the configured review peer.".into(),
+        session_id: session,
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    };
+    let first = engine
+        .run(request(None), CancellationToken::new())
+        .await
+        .unwrap();
+    let (resumed_engine, resume_events) = setup.engine();
+    let resumed = resumed_engine
+        .run(request(Some(first.session_id)), CancellationToken::new())
+        .await
+        .unwrap();
+    let (separate_engine, separate_events) = setup.engine();
+    let separate = separate_engine
+        .run(request(None), CancellationToken::new())
+        .await
+        .unwrap();
+    std::env::remove_var(key);
+    server.abort();
+    let _ = server.await;
+
+    assert_eq!(first.status, RunStatus::Completed);
+    assert_eq!(resumed.status, RunStatus::Completed);
+    assert_eq!(separate.status, RunStatus::Completed);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["SendMessage", "GetTask", "GetTask"]
+    );
+    let provider_log = fake.requests.lock().unwrap();
+    assert_eq!(provider_log.len(), 6);
+    assert!(provider_log[1].contains("Fixture report."));
+    assert!(provider_log[3].contains("Fixture report."));
+    for (sink, expected) in [
+        (resume_events, ["other-peer-get", "other-peer-wait"]),
+        (separate_events, ["other-session-get", "other-session-wait"]),
+    ] {
+        let denied: Vec<_> = sink
+            .events()
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                soulsteads_harness::events::Event::ToolResult {
+                    call_id, status, ..
+                } if status == "denied" => Some(call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denied, expected);
+    }
+}

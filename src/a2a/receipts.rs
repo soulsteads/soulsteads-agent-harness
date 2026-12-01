@@ -1,9 +1,9 @@
-//! Operator-only projection of bounded coordinator journal evidence.
+//! Correlation of bounded coordinator journal evidence for inspection and task reads.
 
 use super::client::{valid_brief, valid_task_id, valid_task_state, OUTPUT_BYTES, SEND_TOOL};
 use crate::config::valid_a2a_alias;
 use crate::instructions::sha256_hex;
-use crate::journal::{Record, SessionStore};
+use crate::journal::{evidence::Coverage, Record, SessionStore};
 use crate::provider::ToolCall;
 use crate::HarnessError;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ struct Send {
     peer: String,
     approval: Option<RecordRef>,
     attempt: Option<RecordRef>,
+    peer_pin: Option<String>,
     result: Option<(RecordRef, Resolution)>,
     conflicted: bool,
 }
@@ -89,6 +90,7 @@ impl Send {
             peer: args.peer,
             approval: None,
             attempt: None,
+            peer_pin: None,
             result: None,
             conflicted: false,
         })
@@ -127,12 +129,14 @@ fn native_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
 }
 
-/// An offline view of genuine A2A sends in one explicitly selected session.
-/// This reads the existing bounded prefix and exposes only whitelisted data.
-pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessError> {
+fn correlate(
+    store: &SessionStore,
+    session_id: &str,
+) -> Result<(Coverage, HashMap<String, Send>), HarnessError> {
     let mut proposals = HashSet::new();
     let mut premature = HashSet::new();
     let mut sends = HashMap::<String, Send>::new();
+    let mut grants = Vec::new();
     let coverage = store.visit_evidence_prefix(session_id, |record, offset, raw| {
         let event_id = match &record {
             Record::ApprovalDecision { attempt_id, .. }
@@ -146,6 +150,8 @@ pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessE
         }
         let source = || RecordRef::new(offset, raw);
         match record {
+            Record::SessionStarted { tools, .. } => grants = tools.unwrap_or_default(),
+            Record::GrantsChanged { new_tools, .. } => grants = new_tools,
             Record::AssistantMessage {
                 run_id,
                 tool_calls,
@@ -214,6 +220,13 @@ pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessE
                         && send.attempt.is_none()
                     {
                         send.attempt = Some(source());
+                        if grants.iter().any(|grant| grant == SEND_TOOL) {
+                            let prefix = format!("a2a_peer:{}@", send.peer);
+                            let mut pins = grants.iter().filter(|pin| pin.starts_with(&prefix));
+                            if let Some(pin) = pins.next().filter(|_| pins.next().is_none()) {
+                                send.peer_pin = Some(pin.clone());
+                            }
+                        }
                     } else {
                         send.conflicted = true;
                     }
@@ -250,6 +263,33 @@ pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessE
             "A2A receipt inspection cannot correlate evidence across an oversized record".into(),
         ));
     }
+    Ok((coverage, sends))
+}
+
+/// A read needs a complete journal observation and a successful, correlated
+/// send in this session to the same pinned peer. The operator's bounded display
+/// can show partial evidence, but partial evidence is not authority to read.
+pub(super) fn authorizes(
+    store: &SessionStore,
+    session_id: &str,
+    peer: &str,
+    peer_pin: &str,
+    task_id: &str,
+) -> Result<bool, HarnessError> {
+    let (coverage, sends) = correlate(store, session_id)?;
+    Ok(coverage.omitted_tail_bytes == 0
+        && sends.values().any(|send| {
+            !send.conflicted
+                && send.peer == peer
+                && send.peer_pin.as_deref() == Some(peer_pin)
+                && matches!(&send.result, Some((_, Resolution::Receipt(receipt))) if receipt.task_id == task_id)
+        }))
+}
+
+/// An offline view of genuine A2A sends in one explicitly selected session.
+/// This reads the existing bounded prefix and exposes only whitelisted data.
+pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessError> {
+    let (coverage, sends) = correlate(store, session_id)?;
     let mut attempts: Vec<_> = sends
         .into_iter()
         .filter_map(|(id, send)| send.project(id))
@@ -291,6 +331,13 @@ mod tests {
     }
 
     fn journal(rows: impl IntoIterator<Item = Value>) -> (tempfile::TempDir, SessionStore) {
+        journal_with_grants(rows, &[])
+    }
+
+    fn journal_with_grants(
+        rows: impl IntoIterator<Item = Value>,
+        grants: &[&str],
+    ) -> (tempfile::TempDir, SessionStore) {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path(), "coordinator");
         let path = store.path(SESSION).unwrap();
@@ -298,12 +345,40 @@ mod tests {
         let mut file = std::fs::File::create(path).unwrap();
         let header = json!({"kind":"session_started","session_id":SESSION,
             "agent_id":"coordinator","model":"fixture","provider":"openai-compat",
-            "instructions":[],"workspace":null,"tools":[]});
+            "instructions":[],"workspace":null,"tools":grants});
         for mut record in std::iter::once(header).chain(rows) {
             record["ts_ms"] = json!(1);
             writeln!(file, "{record}").unwrap();
         }
         (home, store)
+    }
+
+    #[test]
+    fn task_readback_requires_the_matching_complete_receipt() {
+        let pin = format!("a2a_peer:reviewer@{}", "a".repeat(64));
+        let grants = [SEND_TOOL, pin.as_str()];
+        let (_home, store) = journal_with_grants(chain(ATTEMPT), &grants);
+        let lets_read = |store: &SessionStore| {
+            authorizes(store, SESSION, "reviewer", &pin, "known-task").unwrap()
+        };
+        assert!(lets_read(&store));
+        assert!(!authorizes(&store, SESSION, "other", &pin, "known-task").unwrap());
+        assert!(!authorizes(&store, SESSION, "reviewer", &pin, "other-task").unwrap());
+        let changed_pin = format!("a2a_peer:reviewer@{}", "b".repeat(64));
+        assert!(!authorizes(&store, SESSION, "reviewer", &changed_pin, "known-task").unwrap());
+
+        let (_empty, store) = journal_with_grants([], &grants);
+        assert!(!lets_read(&store));
+        let (_unpinned, store) = journal(chain(ATTEMPT));
+        assert!(!lets_read(&store));
+        let mut incomplete = chain(ATTEMPT);
+        incomplete[3]["truncated"] = json!(true);
+        let (_truncated, store) = journal_with_grants(incomplete, &grants);
+        assert!(!lets_read(&store));
+        let extra = (0..MAX_RECORDS).map(|_| json!({"kind":"run_admitted","run_id":RUN}));
+        let (_out_of_bounds, store) =
+            journal_with_grants(chain(ATTEMPT).into_iter().chain(extra), &grants);
+        assert!(!lets_read(&store));
     }
 
     #[test]

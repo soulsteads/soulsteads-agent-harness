@@ -120,6 +120,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     read_batch: Option<Arc<ReadBatch>>,
+    a2a_reads: Vec<crate::a2a::TaskTool>,
 }
 
 impl ToolRegistry {
@@ -133,6 +134,17 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    pub(crate) fn register_a2a_read(&mut self, tool: crate::a2a::TaskTool) {
+        self.register(Arc::new(tool.clone()));
+        self.a2a_reads.push(tool);
+    }
+
+    pub(crate) fn bind_a2a_reads(&mut self, store: &crate::journal::SessionStore, session: &str) {
+        for tool in std::mem::take(&mut self.a2a_reads) {
+            self.register(Arc::new(tool.for_session(store, session)));
+        }
     }
 
     /// Built-in file tools bound to one workspace. Registered is not offered:

@@ -1425,6 +1425,7 @@ impl Config {
                 "A2A task reads require a2a_peers and tool_output_max_bytes of at least 256".into(),
             ));
         }
+        self.check_a2a_read_command_sandbox()?;
         if let Some(launch) = self.trusted_launch {
             launch.validate(self)?;
         }
@@ -1462,6 +1463,21 @@ impl Config {
             .tools
             .iter()
             .any(|tool| tool == crate::a2a::GET_TOOL || tool == crate::a2a::WAIT_TOOL)
+    }
+
+    /// Journal receipts are authorization evidence for task reads. Do not
+    /// grant a command runner that can write outside its declared roots.
+    pub(crate) fn check_a2a_read_command_sandbox(&self) -> Result<(), HarnessError> {
+        if self.grants_a2a_read()
+            && self.grants_commands()
+            && self.commands.as_ref().and_then(|c| c.sandbox) != Some(SandboxMode::Landlock)
+        {
+            return Err(HarnessError::Config(
+                "A2A task reads require `sandbox = \"landlock\"` when run_command or command jobs are granted"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -1308,8 +1308,9 @@ impl Engine {
         state.messages = selected;
 
         // Per-run registry: never bind a shared Engine to another session.
-        // Freeze before any of this run's messages or retrieval results exist.
         let mut registry = self.registry.clone();
+        registry.bind_a2a_reads(&self.store, &session_id);
+        // Freeze search evidence before this run's messages or results exist.
         if crate::tools::evidence::NAMES
             .iter()
             .any(|n| self.policy.granted_tools.contains(*n))
