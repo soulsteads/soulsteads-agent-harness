@@ -408,6 +408,7 @@ fn build_engine_from(
             .clone()
             .filter(|h| h.enabled)
             .map(hooks::BeforeStopHook::new),
+        workboard: None,
     })
 }
 

@@ -181,6 +181,52 @@ a server-owned context. Lost working runs can be reported as failed after
 restart. They do not resume automatically. TLS, public listening, push
 notifications, extended cards and other protocol bindings are unsupported.
 
+#### Workboard-backed delivery
+
+Run a dedicated listener for tasks that must leave submission evidence on
+Workboard. In its config, name the existing trusted Workboard MCP server:
+
+```toml
+[a2a.workboard]
+server = "board"
+project = "DEMO"
+require_approval = false
+```
+
+The named server must already allow `workboard_execute` without approval.
+If the Harness rejects the Workboard command schema at discovery, set
+`mcp_max_schema_bytes = 65536` in the listener's `[limits]`. Workboard
+publishes all commands in one schema, which can exceed the default limit.
+The verifier issues only `issue_get`; it cannot claim, submit, approve, or
+transition an issue. This setting does not grant the agent any new tools.
+
+For `a2a_send`, pass `workboard: {"issueKey":"DEMO-1","afterRevision":4}`
+separately from the brief. Direct A2A callers put the object in
+`message.metadata.soulsteads.workboard`. Put the issue and the requested work
+in the brief as well; metadata is not model input. A Workboard listener
+requires the binding on every send, and a listener without this setting
+rejects an explicit binding. The initial read requires the exact current
+revision before the agent runs.
+
+Before recording successful completion, the Harness reads the same issue
+again. It requires a newer submission from the assignee with evidence
+references. If `require_approval` is true, the board must also have an
+independent approval for that exact submission. A rejected review is not
+accepted even when approval is optional. This is a point-in-time board check,
+not proof that this run authored the submission and not verification of
+external artifacts or later changes to the issue. If the check fails, the
+Harness reports failure without a result artifact.
+The journal and A2A task preserve the terminal outcome; reads do not retry
+the work or re-evaluate later board changes. Coordinator receipts expose the
+peer's claim as `peer_workboard_delivery_verified`, not as an independent
+verification by the coordinator. Keep approval off for standalone worker
+runs that must return before a reviewer starts.
+
+When A2A renders task history or a result artifact, it redacts exact
+Workboard lease values from that context's recorded tool exchanges. The
+private journal and model tool context still retain those values so the
+worker can use its lease. This is not a general secret scanner.
+
 ## Installable MCP plugins
 
 A schema-1 plugin is a local TOML manifest for an already-running

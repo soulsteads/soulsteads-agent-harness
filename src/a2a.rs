@@ -15,6 +15,7 @@
 
 mod client;
 mod receipts;
+pub(crate) mod workboard;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{SendTool, MIN_SEND_OUTPUT, SEND_TOOL};
 pub use receipts::inspect as inspect_send_receipts;
@@ -572,6 +573,11 @@ fn build_task(
                     status.clone(),
                     Some(format!("The run stopped at a configured limit{}.", safe.map(|s| format!(" ({s})")).unwrap_or_default())),
                 ),
+                "blocked" if reason.as_deref() == Some(workboard::NOT_VERIFIED) => (
+                    *ts,
+                    status.clone(),
+                    Some("Workboard did not confirm a new evidence submission and any required independent approval. Delivery was not reported as complete.".into()),
+                ),
                 "blocked" => (
                     *ts,
                     status.clone(),
@@ -624,12 +630,19 @@ fn build_task(
         if r.starts_with("finish_reason=") {
             task["metadata"]["soulsteads"]["reason"] = json!(r);
         }
+        if r == workboard::VERIFIED || r == workboard::NOT_VERIFIED {
+            task["metadata"]["soulsteads"]["workboardDeliveryVerified"] =
+                json!(r == workboard::VERIFIED && state == "TASK_STATE_COMPLETED");
+        }
     }
     if let Some(c) = &ctxlim {
         task["metadata"]["soulsteads"]["contextLimit"] = json!(c);
     }
     let completed = state == "TASK_STATE_COMPLETED";
-    let final_text = final_text.filter(|t| completed && !t.is_empty());
+    let leases = workboard::LeaseOutputFilter::from_records(recs);
+    let final_text = final_text
+        .filter(|t| completed && !t.is_empty())
+        .map(|t| leases.clean(t));
     if with_artifacts {
         if let Some(t) = &final_text {
             task["artifacts"] = json!([{"artifactId": format!("{task_id}-result"), "name": "result",
@@ -638,6 +651,7 @@ fn build_task(
     }
     let mut hist = vec![];
     if let Some(u) = user {
+        let u = leases.clean(u);
         hist.push(
             json!({"messageId": format!("{task_id}-user"), "contextId": ctx, "taskId": task_id,
             "role": "ROLE_USER", "parts": [{"text": u}]}),
@@ -768,6 +782,7 @@ fn refused(e: &HarnessError) -> RpcErr {
 
 struct SendReq {
     text: String,
+    workboard: Option<workboard::Binding>,
     context_id: Option<String>,
     task_id: Option<String>,
     return_immediately: bool,
@@ -902,8 +917,15 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .map(str::to_string)
     };
     let cfg = params.get("configuration");
+    let workboard = workboard::Binding::parse(
+        st.cfg.workboard.as_ref(),
+        m.get("metadata")
+            .and_then(|v| v["soulsteads"].get("workboard")),
+    )
+    .map_err(invalid)?;
     Ok(SendReq {
         text,
+        workboard,
         context_id: opt("contextId"),
         task_id: opt("taskId"),
         return_immediately: cfg
@@ -1108,6 +1130,7 @@ async fn execute(
     st: Arc<State>,
     entry: Arc<Entry>,
     text: String,
+    workboard: Option<workboard::Binding>,
     started: oneshot::Sender<String>,
 ) -> Result<RunOutcome, HarnessError> {
     let sink = Arc::new(EntrySink {
@@ -1137,6 +1160,24 @@ async fn execute(
                 mcp: host.clone(),
             },
         )?;
+        if let Some(binding) = &workboard {
+            let verified = tokio::time::timeout(
+                Duration::from_secs(
+                    st.cfg
+                        .request_timeout_secs
+                        .min(engine.policy.limits.deadline_secs),
+                ),
+                binding.admit(&engine, &entry.cancel),
+            )
+            .await
+            .unwrap_or(false);
+            if !verified || entry.cancel.is_cancelled() {
+                return Err(HarnessError::SessionInvalid(
+                    "Workboard issue and starting revision could not be verified".into(),
+                ));
+            }
+        }
+        engine.workboard = workboard;
         let mk = |session_id: Option<String>| RunRequest {
             task: text.clone(),
             session_id,
@@ -1293,11 +1334,16 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
         r.active_by_context.insert(ctx.clone(), entry.clone());
     }
     {
-        let (st2, e2, text) = (st.clone(), entry.clone(), req.text.clone());
+        let (st2, e2, text, workboard) = (
+            st.clone(),
+            entry.clone(),
+            req.text.clone(),
+            req.workboard.clone(),
+        );
         let mut runs = st.runs.lock().unwrap();
         while runs.try_join_next().is_some() {}
         runs.spawn(async move {
-            let r = execute(st2.clone(), e2.clone(), text, started_tx).await;
+            let r = execute(st2.clone(), e2.clone(), text, workboard, started_tx).await;
             let task = {
                 // the task id is whatever the sink registered for this entry
                 let reg = st2.reg.lock().unwrap();
@@ -1313,7 +1359,12 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
     let started = tokio::select! {
         biased;
         t = started_rx => t.ok(),
-        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => None,
+        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => {
+            if req.workboard.is_some() {
+                entry.cancel.cancel();
+            }
+            None
+        },
     };
     match started {
         Some(task_id) => Ok(Admitted { task_id, entry, rx }),
@@ -1702,4 +1753,119 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         root,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod workboard_output_tests {
+    use super::*;
+
+    #[test]
+    fn workboard_lease_is_hidden_in_a2a_artifact_and_history() {
+        let run = "test-run".to_string();
+        let token = uuid::Uuid::new_v4().to_string();
+        let unrelated_id = uuid::Uuid::new_v4().to_string();
+        let records = vec![
+            (
+                1,
+                Record::RunStarted {
+                    run_id: run.clone(),
+                    system_sha256: String::new(),
+                },
+            ),
+            (
+                2,
+                Record::ToolAttempt {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"issue_claim","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                3,
+                Record::ToolResult {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: format!(
+                        "{}\n[structuredContent] {{}}",
+                        json!({"claimed":{"key":"DEMO-1","lease":{"token":token,"expires_at":1}}})
+                    ),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+            (
+                4,
+                Record::AssistantMessage {
+                    run_id: run.clone(),
+                    content: Some(format!("Lease {token}; report {unrelated_id}")),
+                    tool_calls: vec![],
+                    attempt_ids: vec![],
+                    check_id: None,
+                },
+            ),
+            (
+                5,
+                Record::RunFinished {
+                    run_id: run.clone(),
+                    status: "completed".into(),
+                    reason: None,
+                    provider_failure: None,
+                    context_limit: None,
+                },
+            ),
+        ];
+        let task = build_task(&run, "context", &records, false, None, true).unwrap();
+        assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+        for field in ["artifacts", "history"] {
+            let public = task[field].to_string();
+            assert!(
+                !public.contains(&token),
+                "workboard lease escaped into {field}"
+            );
+            assert!(public.contains(&unrelated_id));
+            assert!(public.contains("[redacted Workboard lease]"));
+        }
+    }
+
+    #[test]
+    fn workboard_event_arrays_do_not_hide_normal_a2a_text() {
+        let run_id = "test-run".to_owned();
+        let records = vec![
+            (
+                1,
+                Record::ToolAttempt {
+                    run_id: run_id.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"events","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                2,
+                Record::ToolResult {
+                    run_id,
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: "[]\n[structuredContent] {\"result\":[]}".into(),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+        ];
+        let filter = workboard::LeaseOutputFilter::from_records(&records);
+        assert_eq!(
+            filter.clean("No issue events yet.".into()),
+            "No issue events yet."
+        );
+    }
 }

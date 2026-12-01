@@ -19,6 +19,8 @@ struct SendArguments {
     brief: String,
     #[serde(rename = "return_immediately", default)]
     _return_immediately: bool,
+    #[serde(default)]
+    workboard: Option<super::workboard::Target>,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +28,8 @@ struct SendArguments {
 struct PeerReceipt {
     task_id: String,
     state: String,
+    #[serde(default, rename = "peer_workboard_delivery_verified")]
+    _peer_workboard_delivery_verified: Option<bool>,
     #[serde(rename = "untrusted_peer_text", default)]
     _peer_text: String,
 }
@@ -80,7 +84,10 @@ impl Resolution {
 impl Send {
     fn new(run_id: &str, call: ToolCall) -> Option<Self> {
         let args: SendArguments = serde_json::from_str(&call.arguments).ok()?;
-        if !valid_a2a_alias(&args.peer) || !valid_brief(&args.brief) {
+        if !valid_a2a_alias(&args.peer)
+            || !valid_brief(&args.brief)
+            || args.workboard.is_some_and(|target| !target.valid())
+        {
             return None;
         }
         Some(Self {

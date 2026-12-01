@@ -152,6 +152,212 @@ async fn missing_or_wrong_credentials_are_refused_and_no_engine_work_happens() {
 }
 
 #[tokio::test]
+async fn workboard_binding_is_not_silently_ignored_when_unconfigured() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("claimed done"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let mut msg = user_msg("complete this issue");
+    msg["metadata"]["soulsteads"]["workboard"] = json!({"issueKey":"DEMO-1","afterRevision":1});
+    let (_, reply) = t.rpc("SendMessage", json!({"message":msg})).await;
+    assert_eq!(reply["error"]["code"], -32602);
+    assert!(fake.requests.lock().unwrap().is_empty());
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn workboard_binding_checks_live_evidence_and_matching_approval() {
+    use rmcp::model::*;
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Board {
+        final_issue: Value,
+        calls: Arc<Mutex<Vec<Value>>>,
+        read_started: Arc<tokio::sync::Notify>,
+        hold_final_read: bool,
+    }
+    impl rmcp::ServerHandler for Board {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(Implementation::new("fixture-workboard", "0.1"))
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema = json!({"type":"object"}).as_object().unwrap().clone();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "workboard_execute",
+                "Fixture Workboard",
+                Arc::new(schema),
+            )]))
+        }
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            assert_eq!(request.name.as_ref(), "workboard_execute");
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(json!(request.arguments));
+                calls.len() == 1
+            };
+            let issue = if first {
+                json!({"project":"DEMO","key":"DEMO-1","revision":4,"state":"in_progress"})
+            } else {
+                if self.hold_final_read {
+                    self.read_started.notify_one();
+                    // Fail with a successful snapshot if the listener waits
+                    // instead of honoring cancellation during the board read.
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                }
+                self.final_issue.clone()
+            };
+            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text(json!({"issue":issue}).to_string()),
+            ])))
+        }
+    }
+
+    for (approval, mutation, verified) in [
+        (false, "none", false),
+        (false, "unreviewed", true),
+        (true, "unreviewed", false),
+        (true, "approved", true),
+        (true, "wrong_submission", false),
+        (true, "self_review", false),
+        (true, "stale", false),
+        (true, "wrong_issue", false),
+        (true, "empty_evidence", false),
+        (true, "stale_baseline", false),
+        (false, "rejected_review", false),
+        (true, "cancel_read", false),
+    ] {
+        let mut issue = json!({"project":"DEMO","key":"DEMO-1","revision":6,"state":"in_review",
+            "assignee":"fixture-worker", "submission":{"id":"new-submission","actor":"fixture-worker",
+                "revision":5,"evidence":[{"reference":"test://result","summary":"Test suite passed"}]},
+            "review":{"approved":true,"submission_id":"new-submission","actor":"fixture-reviewer"}});
+        match mutation {
+            "none" => issue["submission"] = Value::Null,
+            "unreviewed" => issue["review"] = Value::Null,
+            "wrong_submission" => issue["review"]["submission_id"] = json!("old-submission"),
+            "self_review" => issue["review"]["actor"] = json!("fixture-worker"),
+            "stale" => issue["submission"]["revision"] = json!(4),
+            "wrong_issue" => issue["key"] = json!("DEMO-2"),
+            "empty_evidence" => issue["submission"]["evidence"] = json!([]),
+            "rejected_review" => issue["review"]["approved"] = json!(false),
+            _ => {}
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let read_started = Arc::new(tokio::sync::Notify::new());
+        let board = Board {
+            final_issue: issue,
+            calls: calls.clone(),
+            read_started: read_started.clone(),
+            hold_final_read: mutation == "cancel_read",
+        };
+        let mcp: StreamableHttpService<Board, LocalSessionManager> = StreamableHttpService::new(
+            move || Ok(board.clone()),
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mcp_addr = listener.local_addr().unwrap();
+        let mcp_task = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().nest_service("/mcp", mcp))
+                .await
+                .unwrap();
+        });
+        let d = tempfile::tempdir().unwrap();
+        let fake = start(vec![ok(text_body("claimed done"))]).await;
+        let mut s = Setup::new(d.path(), &fake.url);
+        let t = start_with(
+            &mut s,
+            &format!(
+                r#"
+[a2a.workboard]
+server = "board"
+project = "DEMO"
+require_approval = {approval}
+[[mcp_servers]]
+name = "board"
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+[mcp_servers.tools]
+workboard_execute = "allow"
+"#
+            ),
+        )
+        .await;
+        let mut msg = user_msg("complete this issue");
+        let revision = if mutation == "stale_baseline" { 3 } else { 4 };
+        msg["metadata"]["soulsteads"]["workboard"] =
+            json!({"issueKey":"DEMO-1","afterRevision":revision});
+        let (_, reply) = t
+            .rpc(
+                "SendMessage",
+                json!({"message":msg,
+            "configuration":{"returnImmediately":mutation == "cancel_read"}}),
+            )
+            .await;
+        let read = json!({"op":"issue_get","key":"DEMO-1"});
+        if mutation == "stale_baseline" {
+            assert!(reply["error"].is_object());
+            assert!(fake.requests.lock().unwrap().is_empty());
+            assert_eq!(*calls.lock().unwrap(), vec![read]);
+        } else if mutation == "cancel_read" {
+            let task = &reply["result"]["task"];
+            assert_eq!(task["status"]["state"], "TASK_STATE_WORKING");
+            tokio::time::timeout(Duration::from_secs(3), read_started.notified())
+                .await
+                .unwrap();
+            let (_, canceled) = tokio::time::timeout(
+                Duration::from_secs(3),
+                t.rpc("CancelTask", json!({"id":task["id"]})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(canceled["result"]["status"]["state"], "TASK_STATE_CANCELED");
+            assert!(canceled["result"].get("artifacts").is_none());
+            assert!(canceled["result"]["metadata"]["soulsteads"]
+                .get("workboardDeliveryVerified")
+                .is_none());
+            assert_eq!(*calls.lock().unwrap(), vec![read.clone(), read]);
+        } else {
+            let task = &reply["result"]["task"];
+            let state = if verified {
+                "TASK_STATE_COMPLETED"
+            } else {
+                "TASK_STATE_FAILED"
+            };
+            assert_eq!(task["status"]["state"], state, "{mutation}: {task}");
+            assert_eq!(
+                task["metadata"]["soulsteads"]["workboardDeliveryVerified"],
+                verified
+            );
+            assert_eq!(task.get("artifacts").is_some(), verified);
+            let (_, reread) = t.rpc("GetTask", json!({"id":task["id"]})).await;
+            assert_eq!(reread["result"]["status"]["state"], state);
+            assert_eq!(*calls.lock().unwrap(), vec![read.clone(), read]);
+        }
+        t.srv.shutdown().await;
+        mcp_task.abort();
+        let _ = mcp_task.await;
+    }
+}
+
+#[tokio::test]
 async fn send_message_runs_a_tool_bearing_task_to_completion_with_an_artifact() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
