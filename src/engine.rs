@@ -3675,6 +3675,22 @@ impl Engine {
                     name: call.name.clone(),
                     reason: why.clone(),
                 });
+                // These built-in calls only observe the peer. Unlike a send,
+                // an interrupted read cannot leave a remote effect to reconcile.
+                if matches!(
+                    call.name.as_str(),
+                    crate::a2a::GET_TOOL | crate::a2a::WAIT_TOOL
+                ) {
+                    self.append_result(
+                        ctx,
+                        messages,
+                        &cr,
+                        "cancelled",
+                        &format!("A2A task read stopped ({why}); no snapshot returned"),
+                        false,
+                    )?;
+                    return Ok(Some((stop_status(s), why)));
+                }
                 return Ok(Some((
                     stop_status(s),
                     format!("{why}: tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id})", call.name),
