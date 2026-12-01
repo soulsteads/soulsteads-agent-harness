@@ -1600,3 +1600,135 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
         assert_eq!(denied, expected);
     }
 }
+
+#[tokio::test]
+async fn agent_task_read_failures_are_journaled_and_do_not_block_resume() {
+    use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+    use soulsteads_harness::{journal::Record, policy::ApproveAll, RunRequest, RunStatus};
+    use std::{net::Ipv4Addr, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+
+    for (tool, args) in [
+        (
+            "a2a_get_task",
+            r#"{"peer":"reviewer","task_id":"peer-task"}"#,
+        ),
+        (
+            "a2a_wait",
+            r#"{"peer":"reviewer","task_id":"peer-task","timeout_seconds":2}"#,
+        ),
+    ] {
+        for (status, error) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A2A peer returned a non-success HTTP status",
+            ),
+            (
+                StatusCode::OK,
+                "A2A response task ID did not match the request",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let peer = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = peer.local_addr().unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let peer_reads = reads.clone();
+            let app = Router::new().route(
+                "/a2a",
+                post(move |body: Bytes| {
+                    let peer_reads = peer_reads.clone();
+                    async move {
+                        let call: Value = serde_json::from_slice(&body).unwrap();
+                        let (status, result) = if call["method"] == "SendMessage" {
+                            (
+                                StatusCode::OK,
+                                json!({"task": {
+                                    "id":"peer-task", "contextId":"peer-context",
+                                    "status":{"state":"TASK_STATE_WORKING"}
+                                }}),
+                            )
+                        } else {
+                            assert_eq!(call["method"], "GetTask");
+                            assert_eq!(call["params"]["id"], "peer-task");
+                            peer_reads.fetch_add(1, Ordering::SeqCst);
+                            (
+                                status,
+                                json!({
+                                    "id":"wrong-task", "contextId":"peer-context",
+                                    "status":{"state":"TASK_STATE_COMPLETED"}
+                                }),
+                            )
+                        };
+                        (
+                            status,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            json!({"jsonrpc":"2.0", "id":call["id"], "result":result}).to_string(),
+                        )
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(peer, app).await.unwrap() });
+            let key = unique_var();
+            std::env::set_var(&key, uuid::Uuid::new_v4().simple().to_string());
+            let peers =
+                format!("[a2a_peers.reviewer]\naddress = '{address}'\ntoken_env = '{key}'\n");
+            let fake = start(vec![
+                ok(calls_body(&[(
+                    "send",
+                    "a2a_send",
+                    r#"{"peer":"reviewer","brief":"Review fixture.","return_immediately":true}"#,
+                )])),
+                ok(calls_body(&[("read", tool, args)])),
+                ok(text_body("Handled the read failure.")),
+                ok(text_body("Resumed.")),
+            ])
+            .await;
+            let mut setup = Setup::new(dir.path(), &fake.url);
+            setup.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+            setup.extra_toml = &peers;
+            let (mut engine, _) = setup.engine();
+            engine.approver = Arc::new(ApproveAll);
+            let request = |session_id| RunRequest {
+                task: "Use the configured review peer.".into(),
+                session_id,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            };
+            let first = engine
+                .run(request(None), CancellationToken::new())
+                .await
+                .unwrap();
+            std::env::remove_var(key);
+            server.abort();
+            let _ = server.await;
+
+            assert_eq!(reads.load(Ordering::SeqCst), 1, "{tool}, {status}");
+            let records = engine.store.records(&first.session_id).unwrap();
+            assert!(records.iter().any(|record| matches!(record,
+                Record::ToolResult { call_id, status, .. } if call_id == "send" && status == "ok"
+            )));
+            let expected = format!("ERROR: {error}");
+            assert!(
+                records.iter().any(|record| matches!(record,
+                    Record::ToolResult { call_id, status, content, .. }
+                        if call_id == "read" && status == "error" && content == &expected
+                )),
+                "{tool}, {status}: missing journaled read error (run was {:?})",
+                first.status
+            );
+            assert_eq!(first.status, RunStatus::Completed);
+            assert!(fake.requests.lock().unwrap()[2].contains(error));
+
+            let (resumed_engine, _) = setup.engine();
+            let resumed = resumed_engine
+                .run(request(Some(first.session_id)), CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(resumed.status, RunStatus::Completed);
+            assert_eq!(resumed.final_text.as_deref(), Some("Resumed."));
+        }
+    }
+}
