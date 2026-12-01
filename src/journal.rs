@@ -1126,7 +1126,8 @@ pub struct RunView {
     /// identity the ACP projector sends (attempt id, provider call id, tool,
     /// status, truncated).
     pub tool_outcomes: Vec<ToolOutcome>,
-    /// Redacted diagnostic of the provider request that failed the run.
+    /// Caller-facing diagnostic of the failed provider request, without Router
+    /// correlation metadata from the underlying journal record.
     pub provider_failure: Option<crate::provider::ProviderDiagnostic>,
     /// Set when the run stopped at `max_context_bytes` before a request.
     pub context_limit: Option<ContextLimit>,
@@ -1215,7 +1216,7 @@ pub fn derive_runs(
                 ..
             } => {
                 a.fin = Some((status.clone(), reason.clone()));
-                a.diag = provider_failure.clone();
+                a.diag = provider_failure.as_ref().map(|d| d.for_output());
                 a.ctxlim = context_limit.clone();
             }
             Record::ToolResult {

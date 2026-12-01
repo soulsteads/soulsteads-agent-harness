@@ -257,10 +257,15 @@ impl Provider for OpenAiCompat {
     async fn complete(&self, req: &ModelRequest) -> Result<ModelResponse, HarnessError> {
         let body = self.build_body(req)?;
         let resp = self.send(&body).await?;
-        read_json_response(resp, req.max_response_bytes, parse_response)
-            .await
-            .map(|r| self.scrub_ok(r))
-            .map_err(|e| self.scrub(e))
+        read_json_response(
+            resp,
+            req.max_response_bytes,
+            self.api_key.as_deref(),
+            parse_response,
+        )
+        .await
+        .map(|r| self.scrub_ok(r))
+        .map_err(|e| self.scrub(e))
     }
 
     async fn complete_streaming(
@@ -280,10 +285,15 @@ impl Provider for OpenAiCompat {
             .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
         if !resp.status().is_success() || !is_sse {
             // An error, or a server that ignored `stream: true`.
-            return read_json_response(resp, req.max_response_bytes, parse_response)
-                .await
-                .map(|r| self.scrub_ok(r))
-                .map_err(|e| self.scrub(e));
+            return read_json_response(
+                resp,
+                req.max_response_bytes,
+                self.api_key.as_deref(),
+                parse_response,
+            )
+            .await
+            .map(|r| self.scrub_ok(r))
+            .map_err(|e| self.scrub(e));
         }
         read_sse_response(resp, req.max_response_bytes, on_text)
             .await
@@ -350,13 +360,55 @@ impl OpenAiCompat {
     }
 }
 
+fn validated_router_request_id(
+    headers: &reqwest::header::HeaderMap,
+    credential: Option<&str>,
+) -> Option<String> {
+    let mut values = headers.get_all("x-request-id").iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() != 32
+        || !bytes
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let id = std::str::from_utf8(bytes).ok()?;
+    if credential.is_some_and(|key| !key.is_empty() && id.contains(key)) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+fn router_error_category_from_body(body: &[u8]) -> Option<RouterErrorCategory> {
+    #[derive(serde::Deserialize)]
+    struct RouterErrorEnvelope {
+        error: RouterErrorBody,
+    }
+    #[derive(serde::Deserialize)]
+    struct RouterErrorBody {
+        code: RouterErrorCategory,
+    }
+
+    serde_json::from_slice::<RouterErrorEnvelope>(body)
+        .ok()
+        .map(|envelope| envelope.error.code)
+}
+
 pub(super) async fn read_json_response(
     mut resp: reqwest::Response,
     max_response_bytes: usize,
+    credential: Option<&str>,
     parse: impl FnOnce(&[u8]) -> Result<ModelResponse, HarnessError>,
 ) -> Result<ModelResponse, HarnessError> {
     let status = resp.status();
     let code = status.as_u16();
+    let request_id = validated_router_request_id(resp.headers(), credential);
+    let mut router_error_category = None;
     async {
         let cap = if status.is_success() {
             max_response_bytes
@@ -364,6 +416,7 @@ pub(super) async fn read_json_response(
             2048
         };
         let mut buf: Vec<u8> = Vec::new();
+        let mut truncated = false;
         loop {
             match resp.chunk().await {
                 Ok(Some(c)) => {
@@ -376,6 +429,7 @@ pub(super) async fn read_json_response(
                             ));
                         }
                         buf.extend_from_slice(&c[..cap - buf.len()]);
+                        truncated = true;
                         break;
                     }
                     buf.extend_from_slice(&c);
@@ -391,8 +445,11 @@ pub(super) async fn read_json_response(
             }
         }
         if !status.is_success() {
-            // The body is server prose (may echo keys, tokens, URLs): only
-            // its size is recorded, never its content.
+            // Record the byte count and an allowlisted code from a complete
+            // JSON envelope, never server prose or a truncated prefix.
+            if !truncated {
+                router_error_category = router_error_category_from_body(&buf);
+            }
             return Err(HarnessError::provider_at(
                 "http_status",
                 "http_status",
@@ -408,7 +465,10 @@ pub(super) async fn read_json_response(
     }
     .await
     // Once a response line arrived its status is a typed fact.
-    .map_err(|e| e.with_http_status(code))
+    .map_err(|e| {
+        e.with_http_status(code)
+            .with_router_diagnostics(request_id, router_error_category)
+    })
 }
 
 /// One tool call being assembled from stream fragments (keyed by `index`).

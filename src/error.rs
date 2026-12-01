@@ -1,6 +1,56 @@
 //! Structured errors. Every error has a stable machine-readable `code`.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// A bounded set of exact Model Router error codes safe to record privately.
+/// Unknown or upstream-defined codes are intentionally omitted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterErrorCategory {
+    AuthCapacity,
+    ClassCapacity,
+    ClassCapacityExhausted,
+    CloudCapacity,
+    CloudNotAllowed,
+    CodexAuthRejected,
+    CodexAuthUnavailable,
+    CodexResponse,
+    CodexSessionUnavailable,
+    CodexTransport,
+    ContextLengthExceeded,
+    Forbidden,
+    InvalidApiKey,
+    InvalidJson,
+    InvalidModel,
+    InvalidRequest,
+    InvalidResponseFormat,
+    InvalidSession,
+    InvalidToolOutput,
+    InvalidTools,
+    JsonRequired,
+    MemoryCapacity,
+    MemoryDisabled,
+    MemoryNotAllowed,
+    ModelNotAllowed,
+    ModelNotFound,
+    NoServingCapacity,
+    RateLimitExceeded,
+    RequestIdUnavailable,
+    RequestTooLarge,
+    RetainNotAllowed,
+    RouteNotAllowed,
+    RouteUnavailable,
+    TimeoutBudget,
+    UnsupportedEndpoint,
+    UnsupportedMessageField,
+    UnsupportedModality,
+    UnsupportedParameter,
+    UpstreamAuthError,
+    UpstreamError,
+    UpstreamTransport,
+    WrongEndpoint,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
@@ -186,6 +236,24 @@ impl HarnessError {
         self
     }
 
+    /// Attach validated, bounded metadata returned by the configured router.
+    pub(crate) fn with_router_diagnostics(
+        mut self,
+        request_id: Option<String>,
+        category: Option<RouterErrorCategory>,
+    ) -> Self {
+        if let Self::Provider { facts, .. } = &mut self {
+            let facts = facts.get_or_insert_with(Default::default);
+            if request_id.is_some() {
+                facts.router_request_id = request_id;
+            }
+            if category.is_some() {
+                facts.router_error_category = category;
+            }
+        }
+        self
+    }
+
     /// Attach the model id the server reported serving before the failure.
     pub fn with_served_model(mut self, model: Option<String>) -> Self {
         if let Self::Provider { facts, .. } = &mut self {
@@ -207,6 +275,8 @@ pub struct ProviderFacts {
     pub stage: &'static str,
     pub http_status: Option<u16>,
     pub served_model: Option<String>,
+    pub router_request_id: Option<String>,
+    pub router_error_category: Option<RouterErrorCategory>,
 }
 
 impl From<std::io::Error> for HarnessError {
