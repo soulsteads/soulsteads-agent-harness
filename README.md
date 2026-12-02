@@ -1,4 +1,8 @@
+![Soulsteads Agent Harness](assets/banner.svg)
+
 # Soulsteads Harness
+
+**An inspectable AI agent runtime built in Rust.**
 
 A standalone Linux CLI for running a model with explicitly granted tools in a
 local workspace. It records each session in a local journal so you can inspect
@@ -8,6 +12,12 @@ This source preview covers local CLI tasks, explicit tool approval, and
 session inspection and recovery on Linux x86-64. ACP, MCP, Agent Skills
 and loopback A2A are optional and have separate scope and setup. See the
 [recorded qualification and preview limits](docs/QUALIFICATION.md).
+
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![CI](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml) · [Source preview v0.1.0](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+
+[Quickstart](#install-from-source) · [Documentation](docs/QUALIFICATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Ecosystem](https://soulsteads.github.io/soulsteads/#agent-harness)
+
+**[Watch the source preview read a file and write a session journal](https://github.com/soulsteads/soulsteads/blob/main/examples/adoption/README.md#agent-harness-read-a-file-and-write-a-session-journal)**. The runtime and read tool are real; the model endpoint is scripted. The native harness is optional and still a source preview.
 
 ## Install from source
 
@@ -123,3 +133,10 @@ diagnostic rather than a raw journal or config.
 
 Licensed under [Apache-2.0](LICENSE). Third-party components retain their own
 licenses and notices. See [distribution notes](docs/OPERATIONS.md#distribution).
+
+## Ecosystem and contributions
+
+Use the Harness on its own. Add [Agent Workboard](https://github.com/soulsteads/soulsteads-agent-workboard) for shared task coordination, or use [Model Router](https://github.com/soulsteads/soulsteads-model-router) as an endpoint after checking request compatibility.
+See the [Soulsteads lineup](https://soulsteads.github.io/soulsteads/) for other components.
+
+For planned or in-review changes, see the [issue tracker](https://github.com/soulsteads/soulsteads-agent-harness/issues) and [open pull requests](https://github.com/soulsteads/soulsteads-agent-harness/pulls). Test changes with disposable state and include the version, platform, and a minimal reproduction. Do not include private logs, credentials, or agent files.
