@@ -71,5 +71,8 @@ Description: Standalone Linux agent harness
  Runs a model with explicitly granted tools in a local workspace and records
  sessions for inspection and recovery.
 EOF
+chmod 0644 "$work/deb/DEBIAN/control"
+# Normalize the archived tree without opening up the enclosing mktemp directory.
+find "$work/deb" -type d -exec chmod 0755 {} +
 dpkg-deb --root-owner-group --build "$work/deb" "$dist/$deb"
 (cd -- "$dist" && sha256sum -- "$archive" "$deb" > SHA256SUMS)

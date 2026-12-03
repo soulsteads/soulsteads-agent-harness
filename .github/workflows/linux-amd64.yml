@@ -73,10 +73,14 @@ jobs:
         run: |
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
           export SOURCE_DATE_EPOCH
-          bash scripts/package-linux-amd64.sh target/x86_64-unknown-linux-gnu/release/soulsteads-harness "$RUNNER_TEMP/harness-dist"
+          binary=target/x86_64-unknown-linux-gnu/release/soulsteads-harness
+          (umask 022; bash scripts/package-linux-amd64.sh "$binary" "$RUNNER_TEMP/harness-dist")
+          (umask 077; bash scripts/package-linux-amd64.sh "$binary" "$RUNNER_TEMP/harness-dist-private-umask")
           version=$(cargo +"$RUST_TOOLCHAIN" pkgid --locked --offline)
           version=${version##*@}
           bash tests/package_linux_amd64.sh "$RUNNER_TEMP/harness-dist" "$version"
+          bash tests/package_linux_amd64.sh "$RUNNER_TEMP/harness-dist-private-umask" "$version"
+          cmp "$RUNNER_TEMP/harness-dist/SHA256SUMS" "$RUNNER_TEMP/harness-dist-private-umask/SHA256SUMS"
           # Install on the disposable runner only after the metadata, payload,
           # and absence of maintainer scripts have been checked.
           deb="$RUNNER_TEMP/harness-dist/soulsteads-harness_${version}_amd64.deb"

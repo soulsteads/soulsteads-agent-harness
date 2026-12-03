@@ -27,6 +27,14 @@ tar -xzf "$archive" -C "$work/tar"
 [[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
 [[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
 [[ $(dpkg-deb -f "$deb" Depends) == 'libc6 (>= 2.39), libgcc-s1, ca-certificates' ]]
+# Check the stored metadata before extracting: extraction modes can be affected
+# by the verifier's own umask, and an existing directory can mask a bad mode.
+dpkg-deb --fsys-tarfile "$deb" | tar -tvf - | awk '$1 ~ /^d/ {print $1, $2, $NF}' | sort | diff - <(
+  printf 'drwxr-xr-x root/root %s\n' ./ ./usr/ ./usr/bin/ ./usr/share/ ./usr/share/doc/ "./usr/share/doc/$name/" | sort
+)
+dpkg-deb --ctrl-tarfile "$deb" | tar -tvf - | awk '$1 ~ /^d/ {print $1, $2, $NF}' | diff - <(
+  printf 'drwxr-xr-x root/root ./\n'
+)
 dpkg-deb --control "$deb" "$work/control"
 [[ $(find "$work/control" -mindepth 1 -printf '%P\n') == control ]]
 dpkg-deb --extract "$deb" "$work/deb"
