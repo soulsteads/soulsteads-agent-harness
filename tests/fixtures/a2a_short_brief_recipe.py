@@ -27,6 +27,8 @@ BRIEF = "Review PR #22."
 DIFF = "pr-22.diff"
 VERDICT = "REQUEST_CHANGES: pr-22.diff removes the check that rejects empty titles."
 DENIAL = "The review request was declined at approval."
+COORDINATOR_TOOLS = ["a2a_send", "a2a_get_task", "a2a_wait"]
+REVIEWER_TOOLS = ["read_file"]
 QUESTION = b"allow? [y]es / [N]o / [a]lways for this tool in this session: "
 # Attach the slave in the exec helper. The fixture has HTTP threads, so avoid
 # running Python code in a preexec_fn between fork and exec.
@@ -41,18 +43,19 @@ os.execv(sys.argv[2], sys.argv[2:])
 
 
 class RecipeModel(Model):
-    def messages(self, request, role, tool):
+    def messages(self, request, role, tools):
         peer = self.server
         messages = request["messages"]
         own, other = (role, "reviewer" if role == "coordinator" else "coordinator")
         assert messages[0]["role"] == "system"
         assert messages[0]["content"].endswith("\n\n" + peer.instructions[own])
         assert all(peer.instructions[other] not in (message.get("content") or "") for message in messages)
-        assert [t["function"]["name"] for t in request["tools"]] == [tool]
+        actual = [t["function"]["name"] for t in request["tools"]]
+        assert sorted(actual) == sorted(tools), (actual, tools)
         return messages
 
     def coordinator(self, request, index):
-        messages = self.messages(request, "coordinator", "a2a_send")
+        messages = self.messages(request, "coordinator", COORDINATOR_TOOLS)
         assert messages[1] == {"role": "user", "content": TASK}
         if index == 0:
             assert len(messages) == 2
@@ -68,7 +71,7 @@ class RecipeModel(Model):
         return {"content": "Reviewer verdict: " + receipt["untrusted_peer_text"]}
 
     def reviewer(self, request, index):
-        messages = self.messages(request, "reviewer", "read_file")
+        messages = self.messages(request, "reviewer", REVIEWER_TOOLS)
         assert self.server.case == "approve" and messages[1] == {"role": "user", "content": BRIEF}
         if index == 0:
             assert len(messages) == 2
@@ -130,7 +133,7 @@ def exercise(binary, root, case, send, receive, wire):
     coord_cfg, review_cfg = (recipe / f"{role}.toml" for role in roles)
     configured_copy(coord_cfg, 'address = "127.0.0.1:8470"', f'address = "127.0.0.1:{wire.server_port}"')
     configured_copy(review_cfg, 'bind = "127.0.0.1:8470"', 'bind = "127.0.0.1:0"')
-    for path, allowed in ((coord_cfg, ["a2a_send"]), (review_cfg, ["read_file"])):
+    for path, allowed in ((coord_cfg, COORDINATOR_TOOLS), (review_cfg, REVIEWER_TOOLS)):
         cfg = tomllib.loads(path.read_text())
         assert cfg["grants"]["tools"] == allowed
         assert not ({"commands", "delegation", "mcp_servers"} & cfg.keys())
