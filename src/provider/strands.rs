@@ -107,9 +107,9 @@ impl Driver {
     }
 
     /// Feed the complete, journaled Harness response back into the same Agent.
-    /// Tool events preserve provider names and ids where SDK input accepts them;
-    /// malformed/non-object arguments and unknown names are routed to the narrow
-    /// fallback while their original `ToolCall` remains authoritative in Engine.
+    /// Tool events retain provider IDs and use private SDK aliases. Malformed or
+    /// non-object arguments and unknown names use the fallback; in all cases
+    /// the original `ToolCall` remains authoritative in Engine.
     pub(crate) fn respond_model(&mut self, response: ModelResponse) -> Result<(), HarnessError> {
         let reply = self
             .model_reply
@@ -187,14 +187,19 @@ pub(crate) async fn drive<T>(
     let names: Arc<HashMap<String, String>> = Arc::new(
         tools
             .iter()
-            .map(|t| (t.name.clone(), t.name.clone()))
+            .enumerate()
+            // Strands treats '-' and '_' as equivalent in registry names;
+            // Harness (including MCP discovery and policy) does not.
+            .map(|(i, t)| (t.name.clone(), format!("harness_tool_{i}")))
             .collect(),
     );
     let fallback_calls = Arc::new(Mutex::new(HashMap::new()));
     let model = BridgeModel::new(sender.clone(), names.clone(), fallback_calls.clone());
     let mut sdk_tools = Vec::with_capacity(tools.len() + 1);
     for tool in tools {
+        let alias = names[&tool.name].clone();
         sdk_tools.push(callback_tool(
+            alias,
             tool.name,
             tool.description,
             tool.parameters,
@@ -203,6 +208,7 @@ pub(crate) async fn drive<T>(
         ));
     }
     sdk_tools.push(callback_tool(
+        FALLBACK_TOOL.into(),
         FALLBACK_TOOL.into(),
         "Harness typed denial fallback".into(),
         json!(true),
@@ -263,15 +269,17 @@ pub(crate) async fn drive<T>(
 }
 
 fn callback_tool(
+    alias: String,
     name: String,
     description: String,
     schema: Value,
     sender: mpsc::UnboundedSender<Request>,
     fallback_calls: Arc<Mutex<HashMap<String, (String, Value)>>>,
 ) -> FunctionTool {
-    FunctionTool::builder(name, description)
+    FunctionTool::builder(alias, description)
         .input_schema(schema)
         .callback(move |input, context| {
+            let name = name.clone();
             let sender = sender.clone();
             let fallback_calls = fallback_calls.clone();
             async move {
@@ -281,7 +289,7 @@ fn callback_tool(
                     .lock()
                     .expect("fallback map poisoned")
                     .remove(&use_.tool_use_id)
-                    .unwrap_or_else(|| (use_.name.clone(), input));
+                    .unwrap_or((name, input));
                 sender
                     .send(Request::Tool(ToolRequest {
                         name,
@@ -372,7 +380,7 @@ fn model_events(
     for call in response.tool_calls {
         let (name, input) = match serde_json::from_str::<Value>(&call.arguments) {
             Ok(Value::Object(_)) if known.contains_key(&call.name) => {
-                (call.name.clone(), call.arguments.clone())
+                (known[&call.name].clone(), call.arguments)
             }
             _ => {
                 fallback_calls
