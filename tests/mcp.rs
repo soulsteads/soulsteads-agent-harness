@@ -965,6 +965,77 @@ async fn call_success_goes_through_the_one_engine_loop_and_journal() {
 }
 
 #[tokio::test]
+async fn mcp_names_that_differ_by_dash_and_underscore_remain_distinct() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            ("c1", "mcp__web__read-item", r#"{"text":"dash"}"#),
+            ("c2", "mcp__web__read_item", r#"{"text":"underscore"}"#),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let (url, _, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            alias_pair: true,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &[];
+    let extra =
+        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let extra =
+        format!("{extra}\n[mcp_servers.tools]\nread-item = \"allow\"\nread_item = \"allow\"\n");
+    let l = load(&s, &extra);
+    let h = host(&l).await.unwrap();
+    let (e, sink) = engine(&l, &s.home(), &h, None);
+    let out = run(&e, "call both echo tools", None).await;
+    h.shutdown().await;
+    server_cancel.cancel();
+    let out = out.unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(
+        results(&sink),
+        vec![
+            (
+                "mcp__web__read-item".into(),
+                "ok".into(),
+                "read-item:dash".into()
+            ),
+            (
+                "mcp__web__read_item".into(),
+                "ok".into(),
+                "read_item:underscore".into()
+            ),
+        ]
+    );
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: Value = serde_json::from_str(&requests[0]).unwrap();
+    let names: std::collections::BTreeSet<_> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert_eq!(names, ["mcp__web__read-item", "mcp__web__read_item"].into());
+    let entries = journal(&s, &out.session_id);
+    let attempts: Vec<_> = entries
+        .iter()
+        .filter(|v| v["kind"] == "tool_attempt")
+        .map(|v| (v["call_id"].as_str().unwrap(), v["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        attempts,
+        [("c1", "mcp__web__read-item"), ("c2", "mcp__web__read_item")]
+    );
+}
+
+#[tokio::test]
 async fn is_error_result_and_protocol_error_are_distinct() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
@@ -1285,7 +1356,10 @@ async fn missing_command_unreachable_url_and_missing_credentials_fail_structured
         "{e}"
     );
 
-    let l = load(&s, "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://127.0.0.1:1/mcp\"\nheader_value_env=\"MCPT_DEFINITELY_UNSET_VAR\"\n");
+    let l = load(
+        &s,
+        "\n[[mcp_servers]]\nname=\"x\"\ntransport=\"http\"\nurl=\"http://127.0.0.1:1/mcp\"\nheader_value_env=\"MCPT_DEFINITELY_UNSET_VAR\"\n",
+    );
     let e = host(&l).await.err().unwrap();
     assert_eq!(e.code(), "missing_credential", "{e}");
     assert!(e.to_string().contains("MCPT_DEFINITELY_UNSET_VAR"));

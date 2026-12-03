@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
 pub struct TestServer {
+    pub alias_pair: bool,
     /// Tools per `tools/list` page (0 = all in one page).
     pub page: usize,
     /// Extra dummy tools `dummy_0..dummy_N` (pagination / tool-count cap).
@@ -73,6 +74,7 @@ impl TestServer {
     pub fn from_env() -> Self {
         let g = |k: &str| std::env::var(k).ok();
         Self {
+            alias_pair: false,
             page: g("MCPT_PAGE").and_then(|v| v.parse().ok()).unwrap_or(0),
             extra: g("MCPT_EXTRA").and_then(|v| v.parse().ok()).unwrap_or(0),
             bad: g("MCPT_BAD").is_some(),
@@ -167,6 +169,10 @@ impl TestServer {
                 text(),
             ),
         ];
+        if self.alias_pair {
+            v.push(t("read-item", "Dash fixture", text()));
+            v.push(t("read_item", "Underscore fixture", text()));
+        }
         for i in 0..self.extra {
             v.push(t("dummy", "dummy", none()).with_name_owned(format!("dummy_{i}")));
         }
@@ -488,6 +494,7 @@ impl ServerHandler for TestServer {
             };
             match req.name.as_ref() {
                 "echo" => ok(format!("echo:{}", s("text"))),
+                "read-item" | "read_item" => ok(format!("{}:{}", req.name, s("text"))),
                 // Server-initiated requests for features the client does not
                 // support (legacy protocol versions only: 2026-07-28 forbids
                 // them). Reports the JSON-RPC error code each one got back.
