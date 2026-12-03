@@ -2,6 +2,7 @@
 
 mod openai;
 mod responses;
+pub(crate) mod strands;
 
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
