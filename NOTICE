@@ -1,2 +1,7 @@
 Copyright (c) 2026 Soulsteads
 Author: Scott Glover
+
+This product includes the Strands Agents Harness SDK for Rust, version 0.1.0,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+https://github.com/strands-agents/harness-sdk/tree/8b1e1d6d3aced1563ddc70026314fc646a3598af
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.

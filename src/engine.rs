@@ -1567,546 +1567,579 @@ impl Engine {
         let mut turns = 0u32;
         let mut used = 0u32;
 
-        let outcome = async {
+        use crate::provider::strands::Callback;
+        // Dispatch only callbacks initiated by Strands. The journaled round is
+        // retained for exact call IDs and skipped-result accounting, not to
+        // schedule model calls or execute tools.
+        let outcome = crate::provider::strands::drive(tool_defs.clone(), async |mut driver| {
+            let mut pending = None;
             let outcome = 'run: loop {
-                if let Some(s) = pre_check(&cancel, deadline) {
-                    break 'run self.finish(
-                        &mut ctx,
-                        &run_id,
-                        stop_status(s),
-                        Some(stop_reason(s)),
-                        None,
-                        turns,
-                        used,
-                        None,
-                    ).await?;
-                }
-                if turns >= limits.max_turns {
-                    break 'run self.finish(
-                        &mut ctx,
-                        &run_id,
-                        RunStatus::LimitExceeded,
-                        Some("max_turns".into()),
-                        None,
-                        turns,
-                        used,
-                        None,
-                    ).await?;
-                }
-                if let Some(usage) = visible_usage(&ctx, limits.max_session_tokens) {
-                    if let Some(c) = crate::usage::ceiling(limits.max_session_tokens, &usage) {
-                        ctx.emit(Event::Error {
-                            code: c.code().into(),
-                            message: c.message(),
-                        });
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            RunStatus::LimitExceeded,
-                            Some(c.code().into()),
-                            None,
-                            turns,
-                            used,
-                            Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage})),
-                        ).await?;
-                    }
-                }
-                if let Some(jc) = &self.jobs {
-                    jobs::inject_notifications(&mut ctx, &mut state.messages, jc.cfg.status_tail_bytes).await?;
-                }
-                crate::followup::drain(
-                    &self.store,
-                    &mut ctx.journal,
-                    &session_id,
-                    &run_id,
-                    &mut state.messages,
-                    cancel.is_cancelled(),
-                )?;
-                turns += 1;
-                let PreparedRequest {
-                    mut messages,
-                    elided,
-                    limit,
-                    ..
-                } = prepare_request(
-                    &self.system_prompt,
-                    &state.messages,
-                    limits.max_context_bytes,
-                    turns,
-                    semantic_compaction.is_some(),
-                    skill.as_deref(),
-                );
-                // Admission: after every permitted elision the request must fit.
-                // What still exceeds it is protected material (system prompt,
-                // newest user message, unanswered tool results, call/result
-                // pairing), never silently dropped: the request is NOT sent.
-                if let Some(cl) = limit {
-                    let message = format!(
-                        "context limit: turn {} request would be {} bytes of message content, above max_context_bytes={} after eliding {} older message(s); not sent. {}",
-                        cl.turn, cl.request_bytes, cl.max_context_bytes, cl.elided_messages, cl.remedy
-                    );
-                    ctx.emit(Event::Error {
-                        code: "context_limit_exceeded".into(),
-                        message: message.clone(),
-                    });
-                    let error = serde_json::json!({
-                        "code": "context_limit_exceeded",
-                        "message": message,
-                        "context_limit": cl,
-                    });
-                    ctx.context_limit = Some(cl);
-                    break 'run self.finish(
-                        &mut ctx,
-                        &run_id,
-                        RunStatus::LimitExceeded,
-                        Some("max_context_bytes".into()),
-                        None,
-                        turns,
-                        used,
-                        Some(error),
-                    ).await?;
-                }
-                if let Some((elided_messages, elided_bytes, request_bytes)) = elided {
-                    ctx.emit(Event::ContextCompacted {
-                        turn: turns,
-                        elided_messages,
-                        elided_bytes,
-                        request_bytes,
-                    });
-                }
-                let image_bytes = messages.iter().map(message_image_bytes).sum();
-                if let Err(e) = crate::image::check_wire_total(image_bytes)
-                    .and_then(|()| self.store.load_images(&session_id, &mut messages))
-                {
-                    ctx.emit(Event::Error { code: e.code().into(), message: e.to_string() });
-                    break 'run self.finish(
-                        &mut ctx, &run_id, RunStatus::Failed, Some(e.code().into()),
-                        None, turns, used, Some(e.to_json()),
-                    ).await?;
-                }
-                if let Some(selection) = &semantic_compaction {
-                    let history = messages[1..].to_vec();
-                    ctx.journal.append(&Record::CompactionUsed {
-                        run_id: run_id.clone(),
-                        turn: turns,
-                        selection: selection.clone(),
-                        system_sha256: sha256_hex(self.system_prompt.as_bytes()),
-                        messages_sha256: sha256_hex(
-                            &serde_json::to_vec(&history)
-                                .map_err(|e| HarnessError::Journal(e.to_string()))?,
-                        ),
-                        messages: history,
-                    })?;
-                }
-                let mreq = ModelRequest {
-                    max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
-                    messages,
-                    tools: tool_defs.clone(),
-                    require_tool_call: false,
-                    max_response_bytes: limits.max_model_response_bytes,
-                };
-                if let Some(b) = &ctx.budget {
-                    if !b.charge("request", &ctx.session_id, &run_id)? {
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            RunStatus::LimitExceeded,
-                            Some("shared_request_limit".into()),
-                            None,
-                            turns,
-                            used,
-                            None,
-                        ).await?;
-                    }
-                }
-                let budget = ctx.budget.clone();
-                let mut slot = match shared_provider_admission(
-                    budget.as_deref(), limits.max_session_tokens, &cancel, deadline,
-                ).await {
-                    SharedProviderAdmission::Ready(slot) => slot,
-                    SharedProviderAdmission::Stopped(s) => {
-                        break 'run self.finish(&mut ctx, &run_id, stop_status(s),
-                            Some(stop_reason(s)), None, turns, used, None).await?;
-                    }
-                    SharedProviderAdmission::Refused(c, usage) => {
-                        ctx.emit(Event::Error { code: c.code().into(), message: c.message() });
-                        break 'run self.finish(&mut ctx, &run_id, RunStatus::LimitExceeded,
-                            Some(c.code().into()), None, turns, used,
-                            Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage}))).await?;
-                    }
-                };
-                ctx.emit(Event::ModelRequest {
-                    turn: turns,
-                    messages: mreq.messages.len(),
-                    tools: mreq.tools.len(),
-                });
-                let ordinal = ctx.next_request();
-                let on_text = |t: &str| {
-                    ctx.emit_shared(Event::AssistantDelta {
-                        text: t.to_string(),
-                    })
-                };
-                let streamed = guarded(
-                    async {
-                        if let Some(b) = &budget {
-                            b.append(&Record::ProviderDispatch {
-                                session_id: ctx.session_id.clone(),
-                                run_id: run_id.clone(),
-                                ordinal,
-                                status: "started".into(),
-                            })?;
+                match driver.next().await? {
+                    Callback::Model => {
+                        if let Some(s) = pre_check(&cancel, deadline) {
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                stop_status(s),
+                                Some(stop_reason(s)),
+                                None,
+                                turns,
+                                used,
+                                None,
+                            ).await?;
                         }
-                        let response = self.provider.complete_streaming(&mreq, &on_text).await;
-                        if let Some(b) = &budget {
-                            b.append(&Record::ProviderDispatch {
-                                session_id: ctx.session_id.clone(),
-                                run_id: run_id.clone(),
-                                ordinal,
-                                status: "returned".into(),
-                            })?;
+                        if turns >= limits.max_turns {
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                RunStatus::LimitExceeded,
+                                Some("max_turns".into()),
+                                None,
+                                turns,
+                                used,
+                                None,
+                            ).await?;
                         }
-                        response
-                    },
-                    &cancel,
-                    deadline,
-                )
-                .await;
-                let resp = match streamed {
-                    Err(s) => {
-                        drop(slot);
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            stop_status(s),
-                            Some(stop_reason(s)),
-                            None,
-                            turns,
-                            used,
-                            None,
-                        ).await?
-                    }
-                    Ok(Err(e)) => {
-                        drop(slot);
-                        ctx.emit(Event::Error {
-                            code: e.code().into(),
-                            message: e.to_string(),
-                        });
-                        self.record_provider_failure(&mut ctx, &e, ordinal, None);
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            RunStatus::Failed,
-                            Some(e.to_string()),
-                            None,
-                            turns,
-                            used,
-                            Some(e.to_json()),
-                        ).await?;
-                    }
-                    Ok(Ok(r)) => r,
-                };
-                // Provider-reported usage is journaled before the response is acted
-                // on (unknown stays null, never zero); see `crate::usage`.
-                let usage_record = Record::ModelUsage {
-                    run_id: run_id.clone(),
-                    ordinal,
-                    check_id: None,
-                    prompt_tokens: resp.usage.prompt_tokens,
-                    completion_tokens: resp.usage.completion_tokens,
-                    served_model: resp.served_model.clone(),
-                };
-                let response_event = Event::ModelResponse {
-                    turn: turns,
-                    content_bytes: resp.content.as_ref().map_or(0, String::len),
-                    tool_calls: resp.tool_calls.len(),
-                    finish_reason: resp.finish_reason.clone(),
-                    served_model: resp.served_model.clone(),
-                    prompt_tokens: resp.usage.prompt_tokens,
-                    completion_tokens: resp.usage.completion_tokens,
-                };
-                // The parent counts decoded responses even if their tool calls
-                // are subsequently rejected. Do not depend on event delivery.
-                if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
-                    if owned_child {
-                        budget.append_response(slot, &Record::ChildModelResponse {
-                            session_id: ctx.session_id.clone(),
-                            response: serde_json::to_value(&response_event)
-                                .map_err(|e| HarnessError::Journal(e.to_string()))?,
-                        })?;
-                        ctx.journal.append(&usage_record)?;
-                    } else {
-                        budget.append_response(slot, &usage_record)?;
-                    }
-                } else {
-                    ctx.journal.append(&usage_record)?;
-                }
-                drop(slot);
-                ctx.usage.record_response(&usage_record);
-                let mut seen = BTreeSet::new();
-                if let Some(pos) = resp
-                    .tool_calls
-                    .iter()
-                    .position(|c| !seen.insert(c.id.clone()))
-                {
-                    // The id itself is server text and is not echoed.
-                    let e = HarnessError::provider_at(
-                        "response_validation",
-                        "malformed_response",
-                        format!("duplicate tool call id at tool_calls[{pos}]"),
-                    )
-                    .with_served_model(resp.served_model.clone());
-                    ctx.emit(Event::Error {
-                        code: e.code().into(),
-                        message: e.to_string(),
-                    });
-                    self.record_provider_failure(&mut ctx, &e, ordinal, None);
-                    break 'run self.finish(
-                        &mut ctx,
-                        &run_id,
-                        RunStatus::Failed,
-                        Some(e.to_string()),
-                        None,
-                        turns,
-                        used,
-                        Some(e.to_json()),
-                    ).await?;
-                }
-                ctx.emit(response_event);
-                // Harness-unique ids; the provider's call ids may repeat across turns.
-                let attempt_ids: Vec<String> = resp
-                    .tool_calls
-                    .iter()
-                    .map(|_| uuid::Uuid::new_v4().to_string())
-                    .collect();
-                ctx.journal.append(&Record::AssistantMessage {
-                    run_id: run_id.clone(),
-                    content: resp.content.clone(),
-                    tool_calls: resp.tool_calls.clone(),
-                    attempt_ids: attempt_ids.clone(),
-                    check_id: None,
-                })?;
-                state.messages.push(Message::Assistant {
-                    content: resp.content.clone(),
-                    tool_calls: resp.tool_calls.clone(),
-                });
-                ctx.emit(Event::AssistantMessage {
-                    content: resp.content.clone(),
-                });
-                if ctx.keep && !resp.tool_calls.is_empty() {
-                    if let Some(t) = resp.content.as_ref().filter(|t| !t.is_empty()) {
-                        ctx.transcript.push(Entry::Assistant(t.clone()));
-                    }
-                    for (c, aid) in resp.tool_calls.iter().zip(&attempt_ids) {
-                        ctx.transcript.push(Entry::Call {
-                            attempt_id: aid.clone(),
-                            name: c.name.clone(),
-                            arguments: c.arguments.clone(),
-                        });
-                    }
-                }
-
-                if resp.tool_calls.is_empty() {
-                    let empty_output = resp
-                        .content
-                        .as_ref()
-                        .map(|text| text.trim().is_empty())
-                        .unwrap_or(true);
-                    if resp.finish_reason.as_deref() == Some("length") && empty_output {
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            RunStatus::LimitExceeded,
-                            Some("max_tokens".to_string()),
-                            None,
-                            turns,
-                            used,
-                            Some(serde_json::json!({
-                                "kind": "provider_finish_reason",
-                                "finish_reason": "length"
-                            })),
-                        )
-                        .await?;
-                    }
-                    let reason = match resp.finish_reason.as_deref() {
-                        Some("length") => {
-                            Some("finish_reason=length: output may be truncated".to_string())
+                        if let Some(usage) = visible_usage(&ctx, limits.max_session_tokens) {
+                            if let Some(c) = crate::usage::ceiling(limits.max_session_tokens, &usage) {
+                                ctx.emit(Event::Error {
+                                    code: c.code().into(),
+                                    message: c.message(),
+                                });
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    RunStatus::LimitExceeded,
+                                    Some(c.code().into()),
+                                    None,
+                                    turns,
+                                    used,
+                                    Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage})),
+                                ).await?;
+                            }
                         }
-                        Some("content_filter") => {
-                            Some("finish_reason=content_filter: the provider withheld output".into())
+                        if let Some(jc) = &self.jobs {
+                            jobs::inject_notifications(&mut ctx, &mut state.messages, jc.cfg.status_tail_bytes).await?;
                         }
-                        _ => None,
-                    };
-                    let Some(hook) = &self.before_stop else {
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            RunStatus::Completed,
-                            reason,
-                            resp.content,
-                            turns,
-                            used,
-                            None,
-                        ).await?;
-                    };
-                    // A proposed successful terminal stop: consult the opt-in hook.
-                    match self
-                        .propose_stop(
-                            hook,
-                            &mut ctx,
-                            &mut hs,
-                            &mut state.messages,
-                            &run_id,
-                            &task_text,
-                            resp.content,
-                            reason,
-                            &mut turns,
-                            &mut used,
-                            &cancel,
-                            deadline,
-                        )
-                        .await?
-                    {
-                        StopFlow::Finish(o) => break 'run o,
-                        StopFlow::Continue => continue 'run,
-                    }
-                }
-
-                let calls = resp.tool_calls;
-                for (i, call) in calls.iter().enumerate() {
-                    let stop = if let Some(s) = pre_check(&cancel, deadline) {
-                        Some((stop_status(s), stop_reason(s)))
-                    } else if used >= limits.max_tool_calls {
-                        Some((RunStatus::LimitExceeded, "max_tool_calls".to_string()))
-                    } else {
-                        None
-                    };
-                    if let Some((status, reason)) = stop {
-                        self.skip_rest(
-                            &mut ctx,
-                            &mut state.messages,
-                            &run_id,
-                            &calls[i..],
-                            &attempt_ids[i..],
-                            &reason,
-                        )?;
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            status,
-                            Some(reason),
-                            None,
-                            turns,
-                            used,
-                            None,
-                        ).await?;
-                    }
-                    used += 1;
-                    if let Some((status, reason)) = self
-                        .execute_one(
-                            &mut ctx,
-                            &mut state.messages,
-                            &run_id,
-                            &attempt_ids[i],
-                            call,
-                            &mut used,
-                            &cancel,
-                            deadline,
-                        )
-                        .await?
-                    {
-                        self.skip_rest(
-                            &mut ctx,
-                            &mut state.messages,
-                            &run_id,
-                            &calls[i + 1..],
-                            &attempt_ids[i + 1..],
-                            &reason,
-                        )?;
-                        break 'run self.finish(
-                            &mut ctx,
-                            &run_id,
-                            status,
-                            Some(reason),
-                            None,
-                            turns,
-                            used,
-                            None,
-                        ).await?;
-                    }
-                }
-                // A whole tool round is the only active-run boundary at which
-                // every effect is recorded and no call is unanswered. Keep the
-                // already-held writer lock: the active helper journals directly
-                // instead of recursively reopening this run.
-                let threshold = limits.auto_compact_bytes;
-                let before_bytes = prepare_request(
-                    &self.system_prompt,
-                    &state.messages,
-                    limits.max_context_bytes,
-                    turns.saturating_add(1),
-                    semantic_compaction.is_some(),
-                    skill.as_deref(),
-                )
-                .before_bytes;
-                if threshold > 0
-                    // Delegation's shared budget is the authoritative admission
-                    // boundary for these sessions; active compaction has no
-                    // delegation charge, so it is not admitted here.
-                    && self.delegation.is_none()
-                    // Child runs carry their authoritative shared delegation
-                    // envelope in the context rather than in `self`.
-                    && ctx.budget.is_none()
-                    // Keep the complete four-message tail plus at least one
-                    // earlier complete exchange; a shorter history is left to
-                    // the existing pre-resume trigger rather than churning a
-                    // just-opened conversation.
-                    && state.messages.len() >= 8
-                    && before_bytes > threshold
-                    && turns < limits.max_turns
-                    && ctx.uncertain.is_empty()
-                    && pre_check(&cancel, deadline).is_none()
-                {
-                    let compaction = self
-                        .compact_active_round(
-                            &session_id,
-                            &state,
+                        crate::followup::drain(
+                            &self.store,
                             &mut ctx.journal,
+                            &session_id,
+                            &run_id,
+                            &mut state.messages,
+                            cancel.is_cancelled(),
+                        )?;
+                        turns += 1;
+                        let PreparedRequest {
+                            mut messages,
+                            elided,
+                            limit,
+                            ..
+                        } = prepare_request(
+                            &self.system_prompt,
+                            &state.messages,
+                            limits.max_context_bytes,
+                            turns,
+                            semantic_compaction.is_some(),
+                            skill.as_deref(),
+                        );
+                        // Admission: after every permitted elision the request must fit.
+                        // What still exceeds it is protected material (system prompt,
+                        // newest user message, unanswered tool results, call/result
+                        // pairing), never silently dropped: the request is NOT sent.
+                        if let Some(cl) = limit {
+                            let message = format!(
+                                "context limit: turn {} request would be {} bytes of message content, above max_context_bytes={} after eliding {} older message(s); not sent. {}",
+                                cl.turn, cl.request_bytes, cl.max_context_bytes, cl.elided_messages, cl.remedy
+                            );
+                            ctx.emit(Event::Error {
+                                code: "context_limit_exceeded".into(),
+                                message: message.clone(),
+                            });
+                            let error = serde_json::json!({
+                                "code": "context_limit_exceeded",
+                                "message": message,
+                                "context_limit": cl,
+                            });
+                            ctx.context_limit = Some(cl);
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                RunStatus::LimitExceeded,
+                                Some("max_context_bytes".into()),
+                                None,
+                                turns,
+                                used,
+                                Some(error),
+                            ).await?;
+                        }
+                        if let Some((elided_messages, elided_bytes, request_bytes)) = elided {
+                            ctx.emit(Event::ContextCompacted {
+                                turn: turns,
+                                elided_messages,
+                                elided_bytes,
+                                request_bytes,
+                            });
+                        }
+                        let image_bytes = messages.iter().map(message_image_bytes).sum();
+                        if let Err(e) = crate::image::check_wire_total(image_bytes)
+                            .and_then(|()| self.store.load_images(&session_id, &mut messages))
+                        {
+                            ctx.emit(Event::Error { code: e.code().into(), message: e.to_string() });
+                            break 'run self.finish(
+                                &mut ctx, &run_id, RunStatus::Failed, Some(e.code().into()),
+                                None, turns, used, Some(e.to_json()),
+                            ).await?;
+                        }
+                        if let Some(selection) = &semantic_compaction {
+                            let history = messages[1..].to_vec();
+                            ctx.journal.append(&Record::CompactionUsed {
+                                run_id: run_id.clone(),
+                                turn: turns,
+                                selection: selection.clone(),
+                                system_sha256: sha256_hex(self.system_prompt.as_bytes()),
+                                messages_sha256: sha256_hex(
+                                    &serde_json::to_vec(&history)
+                                        .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                ),
+                                messages: history,
+                            })?;
+                        }
+                        let mreq = ModelRequest {
+                            max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
+                            messages,
+                            tools: tool_defs.clone(),
+                            require_tool_call: false,
+                            max_response_bytes: limits.max_model_response_bytes,
+                        };
+                        if let Some(b) = &ctx.budget {
+                            if !b.charge("request", &ctx.session_id, &run_id)? {
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    RunStatus::LimitExceeded,
+                                    Some("shared_request_limit".into()),
+                                    None,
+                                    turns,
+                                    used,
+                                    None,
+                                ).await?;
+                            }
+                        }
+                        let budget = ctx.budget.clone();
+                        let mut slot = match shared_provider_admission(
+                            budget.as_deref(), limits.max_session_tokens, &cancel, deadline,
+                        ).await {
+                            SharedProviderAdmission::Ready(slot) => slot,
+                            SharedProviderAdmission::Stopped(s) => {
+                                break 'run self.finish(&mut ctx, &run_id, stop_status(s),
+                                    Some(stop_reason(s)), None, turns, used, None).await?;
+                            }
+                            SharedProviderAdmission::Refused(c, usage) => {
+                                ctx.emit(Event::Error { code: c.code().into(), message: c.message() });
+                                break 'run self.finish(&mut ctx, &run_id, RunStatus::LimitExceeded,
+                                    Some(c.code().into()), None, turns, used,
+                                    Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage}))).await?;
+                            }
+                        };
+                        ctx.emit(Event::ModelRequest {
+                            turn: turns,
+                            messages: mreq.messages.len(),
+                            tools: mreq.tools.len(),
+                        });
+                        let ordinal = ctx.next_request();
+                        let on_text = |t: &str| {
+                            ctx.emit_shared(Event::AssistantDelta {
+                                text: t.to_string(),
+                            })
+                        };
+                        let streamed = guarded(
+                            async {
+                                if let Some(b) = &budget {
+                                    b.append(&Record::ProviderDispatch {
+                                        session_id: ctx.session_id.clone(),
+                                        run_id: run_id.clone(),
+                                        ordinal,
+                                        status: "started".into(),
+                                    })?;
+                                }
+                                let response = self.provider.complete_streaming(&mreq, &on_text).await;
+                                if let Some(b) = &budget {
+                                    b.append(&Record::ProviderDispatch {
+                                        session_id: ctx.session_id.clone(),
+                                        run_id: run_id.clone(),
+                                        ordinal,
+                                        status: "returned".into(),
+                                    })?;
+                                }
+                                response
+                            },
                             &cancel,
                             deadline,
                         )
                         .await;
-                    // A rejected summary can still have consumed tokens. Use
-                    // journaled usage before admitting any further capped
-                    // request, while preserving uncapped failure handling.
-                    if compaction.is_ok() || limits.max_session_tokens > 0 {
-                        ctx.usage = crate::usage::SessionUsage::from_records(
-                            &self.store.records(&session_id)?,
-                        );
-                    }
-                    match compaction {
-                        Ok((selected, selection)) => {
-                            state.messages = selected;
-                            semantic_compaction = Some(selection.clone());
-                            ctx.emit(Event::InRunAutoCompaction {
-                                status: "completed".into(),
-                                reason: None,
-                                before_bytes,
-                                threshold_bytes: threshold,
-                                selection: Some(selection),
-                            });
+                        let resp = match streamed {
+                            Err(s) => {
+                                drop(slot);
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    stop_status(s),
+                                    Some(stop_reason(s)),
+                                    None,
+                                    turns,
+                                    used,
+                                    None,
+                                ).await?
+                            }
+                            Ok(Err(e)) => {
+                                drop(slot);
+                                ctx.emit(Event::Error {
+                                    code: e.code().into(),
+                                    message: e.to_string(),
+                                });
+                                self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    RunStatus::Failed,
+                                    Some(e.to_string()),
+                                    None,
+                                    turns,
+                                    used,
+                                    Some(e.to_json()),
+                                ).await?;
+                            }
+                            Ok(Ok(r)) => r,
+                        };
+                        // Provider-reported usage is journaled before the response is acted
+                        // on (unknown stays null, never zero); see `crate::usage`.
+                        let usage_record = Record::ModelUsage {
+                            run_id: run_id.clone(),
+                            ordinal,
+                            check_id: None,
+                            prompt_tokens: resp.usage.prompt_tokens,
+                            completion_tokens: resp.usage.completion_tokens,
+                            served_model: resp.served_model.clone(),
+                        };
+                        let response_event = Event::ModelResponse {
+                            turn: turns,
+                            content_bytes: resp.content.as_ref().map_or(0, String::len),
+                            tool_calls: resp.tool_calls.len(),
+                            finish_reason: resp.finish_reason.clone(),
+                            served_model: resp.served_model.clone(),
+                            prompt_tokens: resp.usage.prompt_tokens,
+                            completion_tokens: resp.usage.completion_tokens,
+                        };
+                        // The parent counts decoded responses even if their tool calls
+                        // are subsequently rejected. Do not depend on event delivery.
+                        if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                            if owned_child {
+                                budget.append_response(slot, &Record::ChildModelResponse {
+                                    session_id: ctx.session_id.clone(),
+                                    response: serde_json::to_value(&response_event)
+                                        .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                })?;
+                                ctx.journal.append(&usage_record)?;
+                            } else {
+                                budget.append_response(slot, &usage_record)?;
+                            }
+                        } else {
+                            ctx.journal.append(&usage_record)?;
                         }
-                        Err(e) => ctx.emit(Event::InRunAutoCompaction {
-                            status: "failed".into(),
-                            reason: Some(e.to_string()),
-                            before_bytes,
-                            threshold_bytes: threshold,
-                            selection: None,
-                        }),
+                        drop(slot);
+                        ctx.usage.record_response(&usage_record);
+                        let mut seen = BTreeSet::new();
+                        if let Some(pos) = resp
+                            .tool_calls
+                            .iter()
+                            .position(|c| !seen.insert(c.id.clone()))
+                        {
+                            // The id itself is server text and is not echoed.
+                            let e = HarnessError::provider_at(
+                                "response_validation",
+                                "malformed_response",
+                                format!("duplicate tool call id at tool_calls[{pos}]"),
+                            )
+                            .with_served_model(resp.served_model.clone());
+                            ctx.emit(Event::Error {
+                                code: e.code().into(),
+                                message: e.to_string(),
+                            });
+                            self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                RunStatus::Failed,
+                                Some(e.to_string()),
+                                None,
+                                turns,
+                                used,
+                                Some(e.to_json()),
+                            ).await?;
+                        }
+                        ctx.emit(response_event);
+                        // Harness-unique ids; the provider's call ids may repeat across turns.
+                        let attempt_ids: Vec<String> = resp
+                            .tool_calls
+                            .iter()
+                            .map(|_| uuid::Uuid::new_v4().to_string())
+                            .collect();
+                        ctx.journal.append(&Record::AssistantMessage {
+                            run_id: run_id.clone(),
+                            content: resp.content.clone(),
+                            tool_calls: resp.tool_calls.clone(),
+                            attempt_ids: attempt_ids.clone(),
+                            check_id: None,
+                        })?;
+                        state.messages.push(Message::Assistant {
+                            content: resp.content.clone(),
+                            tool_calls: resp.tool_calls.clone(),
+                        });
+                        ctx.emit(Event::AssistantMessage {
+                            content: resp.content.clone(),
+                        });
+                        if ctx.keep && !resp.tool_calls.is_empty() {
+                            if let Some(t) = resp.content.as_ref().filter(|t| !t.is_empty()) {
+                                ctx.transcript.push(Entry::Assistant(t.clone()));
+                            }
+                            for (c, aid) in resp.tool_calls.iter().zip(&attempt_ids) {
+                                ctx.transcript.push(Entry::Call {
+                                    attempt_id: aid.clone(),
+                                    name: c.name.clone(),
+                                    arguments: c.arguments.clone(),
+                                });
+                            }
+                        }
+
+                        if resp.tool_calls.is_empty() {
+                            let empty_output = resp
+                                .content
+                                .as_ref()
+                                .map(|text| text.trim().is_empty())
+                                .unwrap_or(true);
+                            if resp.finish_reason.as_deref() == Some("length") && empty_output {
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    RunStatus::LimitExceeded,
+                                    Some("max_tokens".to_string()),
+                                    None,
+                                    turns,
+                                    used,
+                                    Some(serde_json::json!({
+                                        "kind": "provider_finish_reason",
+                                        "finish_reason": "length"
+                                    })),
+                                )
+                                .await?;
+                            }
+                            let reason = match resp.finish_reason.as_deref() {
+                                Some("length") => {
+                                    Some("finish_reason=length: output may be truncated".to_string())
+                                }
+                                Some("content_filter") => {
+                                    Some("finish_reason=content_filter: the provider withheld output".into())
+                                }
+                                _ => None,
+                            };
+                            let Some(hook) = &self.before_stop else {
+                                driver.finish_model(resp.clone()).await?;
+                                break 'run self.finish(
+                                    &mut ctx,
+                                    &run_id,
+                                    RunStatus::Completed,
+                                    reason,
+                                    resp.content,
+                                    turns,
+                                    used,
+                                    None,
+                                ).await?;
+                            };
+                            // A proposed successful terminal stop: consult the opt-in hook.
+                            match self
+                                .propose_stop(
+                                    hook,
+                                    &mut ctx,
+                                    &mut hs,
+                                    &mut state.messages,
+                                    &run_id,
+                                    &task_text,
+                                    resp.content.clone(),
+                                    reason,
+                                    &mut turns,
+                                    &mut used,
+                                    &cancel,
+                                    deadline,
+                                )
+                                .await?
+                            {
+                                StopFlow::Finish(o) => {
+                                    driver.finish_model(resp).await?;
+                                    break 'run o;
+                                }
+                                StopFlow::Continue => {
+                                    driver.continue_after_stop(resp)?;
+                                    continue 'run;
+                                }
+                            }
+                        }
+                        pending = Some((resp.tool_calls.clone(), attempt_ids, 0usize));
+                        driver.respond_model(resp)?;
+                    }
+                    Callback::Tool => {
+                        let (calls, attempt_ids, index) = pending.as_mut().ok_or_else(|| {
+                            HarnessError::Unsupported("Strands tool callback without an admitted round".into())
+                        })?;
+                        let i = *index;
+                        *index += 1;
+                        let call = calls.get(i).ok_or_else(|| {
+                            HarnessError::Unsupported("Strands tool callback exceeds the admitted round".into())
+                        })?;
+                        let stop = if let Some(s) = pre_check(&cancel, deadline) {
+                            Some((stop_status(s), stop_reason(s)))
+                        } else if used >= limits.max_tool_calls {
+                            Some((RunStatus::LimitExceeded, "max_tool_calls".to_string()))
+                        } else {
+                            None
+                        };
+                        if let Some((status, reason)) = stop {
+                            self.skip_rest(
+                                &mut ctx,
+                                &mut state.messages,
+                                &run_id,
+                                &calls[i..],
+                                &attempt_ids[i..],
+                                &reason,
+                            )?;
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                status,
+                                Some(reason),
+                                None,
+                                turns,
+                                used,
+                                None,
+                            ).await?;
+                        }
+                        used += 1;
+                        if let Some((status, reason)) = self
+                            .execute_one(
+                                &mut ctx,
+                                &mut state.messages,
+                                &run_id,
+                                &attempt_ids[i],
+                                call,
+                                &mut used,
+                                &cancel,
+                                deadline,
+                            )
+                            .await?
+                        {
+                            self.skip_rest(
+                                &mut ctx,
+                                &mut state.messages,
+                                &run_id,
+                                &calls[i + 1..],
+                                &attempt_ids[i + 1..],
+                                &reason,
+                            )?;
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                status,
+                                Some(reason),
+                                None,
+                                turns,
+                                used,
+                                None,
+                            ).await?;
+                        }
+                        let tool_result = match state.messages.last() {
+                            Some(Message::Tool { content, .. }) => content.clone(),
+                            _ => return Err(HarnessError::Unsupported("strands bridge protocol: Harness tool callback completed without a tool result".into())),
+                        };
+                        driver.tool_done(tool_result)?;
+                        if i + 1 != calls.len() {
+                            continue 'run;
+                        }
+                        pending = None;
+                        // A whole tool round is the only active-run boundary at which
+                        // every effect is recorded and no call is unanswered. Keep the
+                        // already-held writer lock: the active helper journals directly
+                        // instead of recursively reopening this run.
+                        let threshold = limits.auto_compact_bytes;
+                        let before_bytes = prepare_request(
+                            &self.system_prompt,
+                            &state.messages,
+                            limits.max_context_bytes,
+                            turns.saturating_add(1),
+                            semantic_compaction.is_some(),
+                            skill.as_deref(),
+                        )
+                        .before_bytes;
+                        if threshold > 0
+                            // Delegation's shared budget is the authoritative admission
+                            // boundary for these sessions; active compaction has no
+                            // delegation charge, so it is not admitted here.
+                            && self.delegation.is_none()
+                            // Child runs carry their authoritative shared delegation
+                            // envelope in the context rather than in `self`.
+                            && ctx.budget.is_none()
+                            // Keep the complete four-message tail plus at least one
+                            // earlier complete exchange; a shorter history is left to
+                            // the existing pre-resume trigger rather than churning a
+                            // just-opened conversation.
+                            && state.messages.len() >= 8
+                            && before_bytes > threshold
+                            && turns < limits.max_turns
+                            && ctx.uncertain.is_empty()
+                            && pre_check(&cancel, deadline).is_none()
+                        {
+                            let compaction = self
+                                .compact_active_round(
+                                    &session_id,
+                                    &state,
+                                    &mut ctx.journal,
+                                    &cancel,
+                                    deadline,
+                                )
+                                .await;
+                            // A rejected summary can still have consumed tokens. Use
+                            // journaled usage before admitting any further capped
+                            // request, while preserving uncapped failure handling.
+                            if compaction.is_ok() || limits.max_session_tokens > 0 {
+                                ctx.usage = crate::usage::SessionUsage::from_records(
+                                    &self.store.records(&session_id)?,
+                                );
+                            }
+                            match compaction {
+                                Ok((selected, selection)) => {
+                                    state.messages = selected;
+                                    semantic_compaction = Some(selection.clone());
+                                    ctx.emit(Event::InRunAutoCompaction {
+                                        status: "completed".into(),
+                                        reason: None,
+                                        before_bytes,
+                                        threshold_bytes: threshold,
+                                        selection: Some(selection),
+                                    });
+                                }
+                                Err(e) => ctx.emit(Event::InRunAutoCompaction {
+                                    status: "failed".into(),
+                                    reason: Some(e.to_string()),
+                                    before_bytes,
+                                    threshold_bytes: threshold,
+                                    selection: None,
+                                }),
+                            }
+                        }
                     }
                 }
             };
             Ok(outcome)
-        }.await;
+        }).await;
         // Errors (including journal failures) also close owned work. Persistence
         // failure remains uncertainty; cleanup never refunds reservations.
         let cleanup = delegation::close_child(&mut ctx).await;
@@ -2121,7 +2154,7 @@ impl Engine {
         cleanup?;
         job_cleanup?;
         inbox_cleanup?;
-        outcome
+        outcome?
     }
 
     #[allow(clippy::too_many_arguments)]

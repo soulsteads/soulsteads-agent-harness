@@ -1,10 +1,9 @@
 //! TLS crypto provider selection.
 //!
-//! `reqwest` is built with `rustls-no-provider` and `rmcp` with
-//! `reqwest-tls-no-provider`, so NO provider is compiled in implicitly. This
-//! crate enables exactly one (`rustls/ring`, pure Rust + assembly, no cmake or
-//! C++ toolchain at build time) and installs it as the process default here
-//! before the first HTTP client is built. Idempotent and cheap.
+//! Harness HTTP clients explicitly select `rustls/ring` before construction.
+//! Strands also enables AWS-LC through reqwest's additive Cargo features;
+//! reqwest honors the process default before falling back to its own provider.
+//! An embedding application can install a different process default first.
 
 use std::sync::Once;
 

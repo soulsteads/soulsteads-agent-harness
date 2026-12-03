@@ -512,12 +512,27 @@ async fn cancel_before_injection_records_rejected_not_injected() {
     let cancel = CancellationToken::new();
     let c2 = cancel.clone();
     let dir = d.path().to_path_buf();
-    tokio::spawn(async move {
+    let requests = srv.requests.clone();
+    let cancel_task = tokio::spawn(async move {
+        // Hold the job until the provider sees the second request. Otherwise
+        // the job can exit before that turn's injection checkpoint and be
+        // legitimately injected before the fixture sends cancellation.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while requests.lock().unwrap().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second request must be in flight before releasing the job");
         release_and_wait_exited(&dir).await;
         c2.cancel();
     });
     let out = e.run(req(None, vec![]), cancel).await.unwrap();
+    cancel_task.await.unwrap();
     assert_eq!(out.status, RunStatus::Cancelled, "{:?}", out.reason);
+    let requests = srv.reqs();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| notes(r).is_empty()));
     let j = journal(&s, &out.session_id);
     assert!(notif(&j, "injected").is_empty());
     assert_eq!(notif(&j, "rejected").len(), 1);
