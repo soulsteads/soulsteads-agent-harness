@@ -28,24 +28,17 @@ Skip the fetch if you already have the locked dependencies cached. For an
 offline build, test and installed smoke check, use the
 [Linux verification command](docs/OPERATIONS.md#verify-on-linux-without-credentials).
 
-### CI packages
+### What you can download
 
-GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39),
-checks the locked Rust suite, and smoke-tests both the tarball and the `.deb`.
-The Debian package installs `/usr/bin/soulsteads-harness` without adding a
-service or running package scripts. It requires `libc6` 2.39 or newer and
-`libgcc-s1`, plus `ca-certificates` for HTTPS trust roots.
+The [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+contains source only. Download its source archive and follow the
+[matching build instructions](https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.1.0/README.md#install-from-source).
+There is no prebuilt binary or Debian package attached to the prerelease.
 
-Same-repository CI runs can retain a tarball, `.deb`, and `SHA256SUMS` while
-this repository is private. These are test artifacts, not GitHub Releases.
-Routine public CI does not upload builds. Before changing repository visibility,
-stop or drain queued and running private workflow runs, then expire or remove
-retained packages. Binary redistribution needs a separate third-party notice
-review. When using a private CI artifact, verify the contained files with
-`sha256sum -c SHA256SUMS` before extracting or installing.
-
-Maintainers can [attach verified packages to a draft release](docs/OPERATIONS.md#attach-packages-to-a-draft-release)
-once binary notice review is complete.
+GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39), runs
+its locked Rust tests, and verifies the tarball and Debian package. Routine
+public CI does not publish those packages. Binary distribution requires
+[separate notice review](docs/OPERATIONS.md#attach-packages-to-a-draft-release).
 
 ## Run a read-only task
 
