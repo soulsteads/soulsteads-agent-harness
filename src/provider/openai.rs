@@ -32,7 +32,7 @@ impl OpenAiCompat {
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| HarnessError::provider("client_build", e.to_string()))?;
+            .map_err(client_build_error)?;
         let extra = match &cfg.extra_body {
             Some(t) => {
                 match serde_json::to_value(t).map_err(|e| HarnessError::Config(e.to_string()))? {
@@ -113,6 +113,26 @@ impl OpenAiCompat {
         }
         Ok(body)
     }
+}
+
+fn client_build_error(error: reqwest::Error) -> HarnessError {
+    let mut cause = std::error::Error::source(&error);
+    while let Some(current) = cause {
+        // The Linux platform verifier reports this specific error when its
+        // trust store is empty. Allowlist the cause instead of exposing the
+        // chain, which may include paths or operator configuration.
+        if matches!(
+            current.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::General(message)) if message == "No CA certificates were loaded from the system"
+        ) {
+            return HarnessError::provider(
+                "client_build",
+                "no trusted CA certificates were loaded; install the system CA bundle or set SSL_CERT_FILE to a readable CA bundle",
+            );
+        }
+        cause = current.source();
+    }
+    HarnessError::provider("client_build", error.to_string())
 }
 
 pub(super) fn declared(

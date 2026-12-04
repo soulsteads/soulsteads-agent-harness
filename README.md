@@ -76,6 +76,10 @@ Set the actual model ID in the config and export `HARNESS_BASE_URL` with the
 base URL of an OpenAI-compatible Chat Completions endpoint that supports tool
 calls. Use the API key environment reference if your endpoint requires one.
 
+On Linux, the client loads system CA roots at startup even for a plain HTTP
+endpoint. In a minimal container, install the system CA bundle (for example,
+`ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.
+
 ```sh
 soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
   run 'Read notes.txt and tell me where release notes belong.'
