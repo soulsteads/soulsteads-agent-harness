@@ -7,6 +7,40 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn capabilities_explains_missing_ca_roots_for_chat_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "http://127.0.0.1:8638/v1");
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let empty_bundle = dir.path().join("empty.pem");
+    let empty_directory = dir.path().join("empty");
+    std::fs::write(&empty_bundle, "").unwrap();
+    std::fs::create_dir(&empty_directory).unwrap();
+    let out = bin()
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("SSL_CERT_FILE", &empty_bundle)
+        .env("SSL_CERT_DIR", &empty_directory)
+        .arg("--config")
+        .arg(config)
+        .arg("--home")
+        .arg(setup.home())
+        .arg("capabilities")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stderr.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["code"], "provider_error");
+    assert_eq!(
+        error["message"],
+        "provider error (client_build): no trusted CA certificates were loaded; install the system CA bundle or set SSL_CERT_FILE to a readable CA bundle"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_cancels_the_run_with_distinct_status_and_exit_code() {
     let d = tempfile::tempdir().unwrap();
