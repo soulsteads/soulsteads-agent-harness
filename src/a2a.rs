@@ -832,7 +832,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .and_then(Value::as_str)
             .ok_or_else(unsupported_part)?;
         if let Some(mt) = po.get("mediaType").and_then(Value::as_str) {
-            if mt != "text/plain" {
+            if !mt.eq_ignore_ascii_case("text/plain") {
                 return Err(unsupported_part());
             }
         }
@@ -876,11 +876,10 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         }
         if let Some(modes) = cfg.get("acceptedOutputModes").and_then(Value::as_array) {
             let ok = modes.is_empty()
-                || modes.iter().any(|m| {
-                    matches!(
-                        m.as_str(),
-                        Some("text/plain") | Some("text/*") | Some("*/*")
-                    )
+                || modes.iter().filter_map(Value::as_str).any(|mode| {
+                    mode.eq_ignore_ascii_case("text/plain")
+                        || mode.eq_ignore_ascii_case("text/*")
+                        || mode == "*/*"
                 });
             if !ok {
                 return Err(rerr(
