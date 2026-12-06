@@ -364,7 +364,14 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     .await;
     let mut s = Setup::new(d.path(), &fake.url);
     let t = start_with(&mut s, "").await;
-    let a = send_text(&t, "first", None).await;
+    let mut numeric_role_message = user_msg("first");
+    numeric_role_message["role"] = json!(1);
+    let (status, response) = t
+        .rpc("SendMessage", json!({"message": numeric_role_message}))
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert!(response["result"]["task"].is_object(), "{response}");
+    let a = response["result"]["task"].clone();
     let ctx_a = a["contextId"].as_str().unwrap().to_string();
     let a2 = send_text(&t, "second", Some(&ctx_a)).await;
     assert_eq!(
@@ -416,6 +423,9 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     assert_eq!(r["totalSize"], 3, "{l}");
     assert_eq!(r["nextPageToken"], "");
     assert_eq!(r["pageSize"], 50);
+
+    let (_, numeric_state) = t.rpc("ListTasks", json!({"status": 4})).await;
+    assert_eq!(numeric_state["result"]["totalSize"], 3, "{numeric_state}");
     assert!(
         r["tasks"][0].get("artifacts").is_none(),
         "artifacts off by default"

@@ -841,8 +841,15 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         }
         text.push_str(t);
     }
-    if m.get("role").and_then(Value::as_str) != Some("ROLE_USER") {
-        return Err(invalid("message.role must be ROLE_USER"));
+    let role_is_user = match m.get("role") {
+        Some(Value::String(role)) => role == "ROLE_USER",
+        Some(Value::Number(role)) => role.as_u64() == Some(1),
+        _ => false,
+    };
+    if !role_is_user {
+        return Err(invalid(
+            "message.role must be ROLE_USER (string or enum value 1)",
+        ));
     }
     if m.get("extensions")
         .and_then(Value::as_array)
@@ -1342,6 +1349,37 @@ const TASK_STATES: [&str; 9] = [
     "TASK_STATE_REJECTED",
 ];
 
+fn task_state_filter(value: &Value) -> Result<Option<&str>, RpcErr> {
+    if let Some(state) = value.as_str() {
+        if state == "TASK_STATE_UNSPECIFIED" {
+            return Ok(None);
+        }
+        return if TASK_STATES.contains(&state) {
+            Ok(Some(state))
+        } else {
+            Err(invalid(format!("invalid status value `{state}`")))
+        };
+    }
+
+    if let Some(number) = value.as_u64() {
+        let state = match number {
+            0 => return Ok(None),
+            1 => "TASK_STATE_SUBMITTED",
+            2 => "TASK_STATE_WORKING",
+            3 => "TASK_STATE_INPUT_REQUIRED",
+            4 => "TASK_STATE_COMPLETED",
+            5 => "TASK_STATE_CANCELED",
+            6 => "TASK_STATE_FAILED",
+            7 => "TASK_STATE_REJECTED",
+            8 => "TASK_STATE_AUTH_REQUIRED",
+            _ => return Err(invalid(format!("invalid numeric status value `{number}`"))),
+        };
+        return Ok(Some(state));
+    }
+
+    Err(invalid("status must be a string or integer enum value"))
+}
+
 fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1415,14 +1453,10 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
     };
     let history = opt_count(params, "historyLength")?;
-    let want_state = match params.get("status").and_then(Value::as_str) {
-        None | Some("TASK_STATE_UNSPECIFIED") => None,
-        Some(s) if TASK_STATES.contains(&s) => Some(s),
-        Some(s) => return Err(invalid(format!("invalid status value `{s}`"))),
+    let want_state = match params.get("status") {
+        None => None,
+        Some(value) => task_state_filter(value)?,
     };
-    if params.get("status").is_some_and(|s| !s.is_string()) {
-        return Err(invalid("status must be a string"));
-    }
     let want_ctx = params
         .get("contextId")
         .and_then(Value::as_str)
