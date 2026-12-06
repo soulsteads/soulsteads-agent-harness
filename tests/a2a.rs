@@ -721,6 +721,50 @@ async fn unadvertised_operations_are_rejected_with_the_specified_errors() {
 }
 
 #[tokio::test]
+async fn send_message_matches_media_types_case_insensitively() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start((0..5).map(|_| ok(text_body("plain reply"))).collect()).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    for (input, output, accepted) in [
+        (Some("text/plain"), Some("text/plain"), true),
+        (Some("TeXt/PlAiN"), None, true),
+        (None, Some("TeXt/PlAiN"), true),
+        (Some("TeXt/PlAiN"), Some("TeXt/*"), true),
+        (None, Some("*/*"), true),
+        (Some("text/*"), None, false),
+        (Some("application/json"), None, false),
+        (None, Some("APPLICATION/JSON"), false),
+    ] {
+        let mut params = json!({"message": user_msg("plain message")});
+        if let Some(input) = input {
+            params["message"]["parts"][0]["mediaType"] = json!(input);
+        }
+        if let Some(output) = output {
+            params["configuration"] = json!({"acceptedOutputModes": [output]});
+        }
+        let (status, body) = t.rpc("SendMessage", params).await;
+        assert_eq!(status, 200, "{body}");
+        if accepted {
+            let task = &body["result"]["task"];
+            assert_eq!(
+                task["status"]["state"], "TASK_STATE_COMPLETED",
+                "{input:?} → {output:?}: {body}"
+            );
+            assert_eq!(task["artifacts"][0]["parts"][0]["mediaType"], "text/plain");
+        } else {
+            assert!(
+                body["error"]["code"].is_number(),
+                "{input:?} → {output:?}: {body}"
+            );
+        }
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), 5);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn unsupported_parts_extensions_and_routing_fields_are_rejected_not_dropped() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![]).await;
