@@ -754,7 +754,7 @@ impl Shared {
     }
 
     fn model_choices(&self) -> Vec<&str> {
-        let Some(default) = self.loaded.config.provider.model.as_deref() else {
+        let Ok(default) = self.loaded.config.provider.resolve_model_id() else {
             return Vec::new();
         };
         let mut choices = vec![default];
