@@ -49,6 +49,8 @@ type Conn = ConnectionTo<Client>;
 
 struct Session {
     workspace: PathBuf,
+    /// Optional selection for this ACP attachment; not stored in the journal.
+    model: Mutex<Option<String>>,
     /// MCP servers the ACP client supplied for this session (stdio only), when
     /// the operator enabled `acp.client_mcp_servers`. Every tool asks.
     client_mcp: Vec<McpServerConfig>,
@@ -751,6 +753,73 @@ impl Shared {
         .map_err(|e| map_harness(&e))
     }
 
+    fn model_choices(&self) -> Vec<&str> {
+        let Some(default) = self.loaded.config.provider.model.as_deref() else {
+            return Vec::new();
+        };
+        let mut choices = vec![default];
+        for model in &self.loaded.config.acp.model_choices {
+            let model = model.as_str();
+            if !model.is_empty() && model.trim() == model && !choices.contains(&model) {
+                choices.push(model);
+            }
+        }
+        choices
+    }
+
+    fn model_options(&self, selected: Option<&str>) -> Option<Vec<s::SessionConfigOption>> {
+        let choices = self.model_choices();
+        let default = *choices.first()?;
+        let options = choices
+            .iter()
+            .map(|&model| s::SessionConfigSelectOption::new(model.to_owned(), model))
+            .collect::<Vec<_>>();
+        let mut option = s::SessionConfigOption::select(
+            "model",
+            "Model",
+            selected.unwrap_or(default).to_owned(),
+            options,
+        );
+        option.category = Some(s::SessionConfigOptionCategory::Model);
+        Some(vec![option])
+    }
+
+    fn set_model_option(
+        &self,
+        req: &s::SetSessionConfigOptionRequest,
+    ) -> Result<s::SetSessionConfigOptionResponse, acp::Error> {
+        self.require_init()?;
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(req.session_id.0.as_ref())
+            .cloned()
+            .ok_or_else(|| invalid_params("Unknown ACP session"))?;
+        if req.config_id.0.as_ref() != "model" {
+            return Err(invalid_params("Unknown ACP configuration option"));
+        }
+        let s::SessionConfigOptionValue::ValueId { value: model } = &req.value else {
+            return Err(invalid_params("The ACP model option requires a model ID"));
+        };
+        let model: &str = model.0.as_ref();
+        let choices = self.model_choices();
+        if !choices.contains(&model) {
+            return Err(invalid_params("Model is not enabled for this ACP agent"));
+        }
+        // Serialize model selection with prompt admission. No switch can land
+        // between turn admission and taking the turn's model snapshot.
+        let active = session.active.lock().unwrap();
+        if active.is_some() {
+            return Err(invalid_params("Cannot change model during an active turn"));
+        }
+        *session.model.lock().unwrap() =
+            (choices.first() != Some(&model)).then(|| model.to_owned());
+        Ok(s::SetSessionConfigOptionResponse::new(
+            self.model_options(Some(model)).unwrap_or_default(),
+        ))
+    }
+
     fn new_session(&self, req: &s::NewSessionRequest) -> Result<s::NewSessionResponse, acp::Error> {
         self.require_init()?;
         let (ws, client) = self.check_session_params(
@@ -763,6 +832,7 @@ impl Shared {
             Arc::new(Session {
                 workspace: ws.clone(),
                 client_mcp: client.clone(),
+                model: Mutex::new(None),
                 active: Mutex::new(None),
             })
         };
@@ -777,7 +847,9 @@ impl Shared {
         sessions.remove(&placeholder);
         let id = created?;
         sessions.insert(id.clone(), session(&ws, &client));
-        Ok(s::NewSessionResponse::new(id))
+        let mut response = s::NewSessionResponse::new(id);
+        response.config_options = self.model_options(None);
+        Ok(response)
     }
 
     /// Read-only inventory of this agent's journals, never session admission.
@@ -909,6 +981,7 @@ impl Shared {
         let session = Arc::new(Session {
             workspace,
             client_mcp,
+            model: Mutex::new(None),
             active: Mutex::new(None),
         });
         let reserved = self.reserve(sid, session.clone())?;
@@ -1069,13 +1142,20 @@ impl Shared {
             ))
         };
         let result = async {
-            let engine = self.engine_for(
+            let mut engine = self.engine_for(
                 &session.workspace,
                 &session.client_mcp,
                 sink,
                 Some(Arc::new(AcpApprover { cx })),
                 host.clone(),
             )?;
+            if let Some(model) = session.model.lock().unwrap().clone() {
+                let mut provider = self.loaded.config.provider.clone();
+                provider.model = Some(model);
+                engine.session_identity_model = Some(engine.provider.model().to_owned());
+                engine.provider =
+                    crate::provider::from_config(&provider).map_err(|e| map_harness(&e))?;
+            }
             let out = engine
                 .run_with_images(
                     RunRequest {
@@ -1266,8 +1346,15 @@ pub async fn serve(
         shared.clone(),
         shared.clone(),
     );
+    let model_control = shared.clone();
     let result = Agent
         .v1()
+        .on_receive_request(
+            async move |req: s::SetSessionConfigOptionRequest, responder, _cx| {
+                responder.respond_with_result(model_control.set_model_option(&req))
+            },
+            acp::on_receive_request!(),
+        )
         .name("soulsteads-harness")
         .on_receive_request(
             async move |req: s::InitializeRequest, responder, _cx| {
@@ -1314,7 +1401,11 @@ pub async fn serve(
                         req.system_prompt.is_some(),
                         Some(&cx),
                     )
-                    .map(|()| s::LoadSessionResponse::new()),
+                    .map(|()| {
+                        let mut response = s::LoadSessionResponse::new();
+                        response.config_options = s4.model_options(None);
+                        response
+                    }),
                 )
             },
             acp::on_receive_request!(),
@@ -1330,7 +1421,11 @@ pub async fn serve(
                         req.system_prompt.is_some(),
                         None,
                     )
-                    .map(|()| s::ResumeSessionResponse::new()),
+                    .map(|()| {
+                        let mut response = s::ResumeSessionResponse::new();
+                        response.config_options = s8.model_options(None);
+                        response
+                    }),
                 )
             },
             acp::on_receive_request!(),

@@ -128,6 +128,9 @@ pub struct Engine {
     pub jobs: Option<Arc<crate::tools::CommandJobs>>,
     pub delegation: Option<delegation::DelegationConfig>,
     pub provider: Arc<dyn Provider>,
+    /// The configured provider model still pins the durable session identity
+    /// when ACP selects another model for turn execution.
+    pub(crate) session_identity_model: Option<String>,
     pub registry: ToolRegistry,
     pub policy: Policy,
     pub store: SessionStore,
@@ -735,11 +738,17 @@ fn truncate_utf8(s: &str, max: usize) -> (String, bool) {
 }
 
 impl Engine {
+    fn identity_model(&self) -> &str {
+        self.session_identity_model
+            .as_deref()
+            .unwrap_or_else(|| self.provider.model())
+    }
+
     fn identity(&self, system_sha: &str) -> SessionIdentity {
         SessionIdentity {
             provider: self.provider.capabilities().provider.to_string(),
             endpoint_sha256: self.provider.endpoint_id(),
-            model: self.provider.model().to_string(),
+            model: self.identity_model().to_string(),
             system_sha256: system_sha.to_string(),
             instructions: self.instruction_provenance.clone(),
             workspace: self.grants.workspace.clone(),
@@ -897,10 +906,10 @@ impl Engine {
                 config: endpoint,
             });
         }
-        if st.model != self.provider.model() {
+        if st.model != self.identity_model() {
             return Err(HarnessError::ModelMismatch {
                 session: st.model.clone(),
-                config: self.provider.model().to_string(),
+                config: self.identity_model().to_string(),
             });
         }
         if st.system_sha256 != system_sha {

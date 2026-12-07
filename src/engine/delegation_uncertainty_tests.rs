@@ -52,6 +52,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
     let mut registry = ToolRegistry::empty();
     registry.register(Arc::new(DiagnosticUncertain));
     Engine {
+        session_identity_model: None,
         jobs: None,
         delegation: None,
         provider: Arc::new(NoRequests),
