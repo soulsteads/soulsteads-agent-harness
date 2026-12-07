@@ -428,6 +428,7 @@ pub(super) async fn read_json_response(
     let status = resp.status();
     let code = status.as_u16();
     let request_id = validated_router_request_id(resp.headers(), credential);
+    let retry_after = local_router_retry_after(status, resp.headers());
     let mut router_error_category = None;
     async {
         let cap = if status.is_success() {
@@ -486,9 +487,41 @@ pub(super) async fn read_json_response(
     .await
     // Once a response line arrived its status is a typed fact.
     .map_err(|e| {
-        e.with_http_status(code)
-            .with_router_diagnostics(request_id, router_error_category)
+        let mut e = e
+            .with_http_status(code)
+            .with_router_diagnostics(request_id, router_error_category);
+        if let HarnessError::Provider {
+            facts: Some(facts), ..
+        } = &mut e
+        {
+            if facts.router_error_category == Some(RouterErrorCategory::RateLimitExceeded) {
+                facts.router_retry_after = retry_after;
+            }
+        }
+        e
     })
+}
+
+fn local_router_retry_after(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<std::time::Duration> {
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let mut marker = headers.get_all("x-soulsteads-admission").iter();
+    if marker.next()?.as_bytes() != b"rate-limit" || marker.next().is_some() {
+        return None;
+    }
+    let mut hints = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let hint = hints.next()?.to_str().ok()?;
+    if hints.next().is_some() || !hint.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u64 = hint.parse().ok()?;
+    (1..=60)
+        .contains(&seconds)
+        .then(|| std::time::Duration::from_secs(seconds))
 }
 
 /// One tool call being assembled from stream fragments (keyed by `index`).

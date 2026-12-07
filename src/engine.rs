@@ -1773,6 +1773,21 @@ impl Engine {
                                     })?;
                                 }
                                 let response = self.provider.complete_streaming(&mreq, &on_text).await;
+                                // This is the same logical model call. The router's marked
+                                // 429 guarantees the first HTTP request did not reach a
+                                // backend, so only resend the model request, never the tools.
+                                let response = match response {
+                                    Err(HarnessError::Provider { ref facts, .. }) => {
+                                        let delay = facts.as_ref().and_then(|f| f.router_retry_after);
+                                        if let Some(delay) = delay.filter(|delay| *delay < deadline.saturating_duration_since(Instant::now())) {
+                                            tokio::time::sleep(delay).await;
+                                            self.provider.complete_streaming(&mreq, &on_text).await
+                                        } else {
+                                            response
+                                        }
+                                    }
+                                    _ => response,
+                                };
                                 if let Some(b) = &budget {
                                     b.append(&Record::ProviderDispatch {
                                         session_id: ctx.session_id.clone(),
