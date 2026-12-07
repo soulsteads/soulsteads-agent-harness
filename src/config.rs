@@ -1515,8 +1515,12 @@ impl ProviderConfig {
     }
 
     pub fn resolve_model(&self) -> Result<String, HarnessError> {
+        self.resolve_model_id().map(str::to_owned)
+    }
+
+    pub(crate) fn resolve_model_id(&self) -> Result<&str, HarnessError> {
         match self.model.as_deref().map(str::trim) {
-            Some(m) if !m.is_empty() => Ok(m.to_string()),
+            Some(m) if !m.is_empty() => Ok(m),
             _ => Err(HarnessError::MissingModel),
         }
     }

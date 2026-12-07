@@ -193,9 +193,12 @@ async fn acp_model_selection_uses_only_configured_choices_and_is_session_local()
         ok(text_body("one")),
         ok(text_body("two")),
         ok(text_body("three")),
+        ok(text_body("four")),
     ])
     .await;
-    let setup = Setup::new(d.path(), &srv.url);
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.model = " default-model ";
+    let default_model = "default-model";
     let cfg = setup.config_path();
     std::fs::write(
         &cfg,
@@ -221,8 +224,7 @@ async fn acp_model_selection_uses_only_configured_choices_and_is_session_local()
             let model = &wire["configOptions"][0];
             assert_eq!(model["id"], "model");
             assert_eq!(model["category"], "model");
-            assert_eq!(model["currentValue"], setup.model);
-            assert_eq!(model["options"][1]["value"], "alternate");
+
             let sid = r.session_id.0.to_string();
             prompt(&cx, &sid, text("first turn")).await?;
             let invalid = cx
@@ -249,15 +251,32 @@ async fn acp_model_selection_uses_only_configured_choices_and_is_session_local()
             prompt(&cx, &sid, text("second turn")).await?;
             let other = new_session(&cx, &setup.workspace()).await?;
             prompt(&cx, &other, text("separate session")).await?;
+            let switched_back = cx
+                .send_request(s::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    default_model,
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                serde_json::to_value(switched_back).unwrap()["configOptions"][0]["currentValue"],
+                default_model
+            );
+            assert_eq!(model["currentValue"], default_model);
+            assert_eq!(model["options"].as_array().unwrap().len(), 2);
+            assert_eq!(model["options"][0]["value"], default_model);
+            assert_eq!(model["options"][1]["value"], "alternate");
+            prompt(&cx, &sid, text("back to the default")).await?;
             Ok(())
         })
         .await
         .unwrap();
     let requests = srv.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap()["model"],
-        setup.model
+        default_model
     );
     let switched = serde_json::from_str::<serde_json::Value>(&requests[1]).unwrap();
     assert_eq!(switched["model"], "alternate");
@@ -267,8 +286,11 @@ async fn acp_model_selection_uses_only_configured_choices_and_is_session_local()
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&requests[2]).unwrap()["model"],
-        setup.model
+        default_model
     );
+    let returned = serde_json::from_str::<serde_json::Value>(&requests[3]).unwrap();
+    assert_eq!(returned["model"], default_model);
+    assert!(requests[3].contains("second turn"));
 }
 
 #[tokio::test]
