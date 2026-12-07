@@ -610,6 +610,7 @@ impl Engine {
                 child_tool_pins.sort();
             }
             let child = Engine {
+                session_identity_model: None,
                 jobs: None,
                 delegation: None,
                 provider: self.provider.clone(),

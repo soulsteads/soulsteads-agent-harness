@@ -28,6 +28,21 @@ does not follow redirects or retry with another provider.
 
 ## ACP editor agent
 
+Sessions advertise the configured `provider.model` as their ACP `model` option.
+By default it is the only choice. To allow switching, add the exact model IDs
+the agent is authorized to use with the same endpoint and credential:
+
+```toml
+[acp]
+model_choices = ["another-approved-model"]
+```
+
+An ACP client (including Soulsteads Messaging via `/model`) can choose one of
+these models between turns. Switching keeps the conversation and changes the
+model for subsequent turns of that attached session only. It does not change
+the endpoint, credential, other sessions, or config file. Loading or resuming the
+session in a new ACP process starts with `provider.model` again.
+
 Configure your client to launch
 `soulsteads-harness --config agent.toml --home STATE_DIR acp`.
 The ACP v1 transport uses stdio. Standard output carries protocol frames.
