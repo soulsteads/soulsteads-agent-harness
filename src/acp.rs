@@ -436,11 +436,13 @@ pub fn prompt_content(
             s::ContentBlock::Audio(_) => {
                 return Err(invalid_params(
                     "audio content is not supported (promptCapabilities.audio=false)",
-                ))
+                ));
             }
-            s::ContentBlock::Resource(_) => return Err(invalid_params(
-                "embedded resources are not supported (promptCapabilities.embeddedContext=false)",
-            )),
+            s::ContentBlock::Resource(_) => {
+                return Err(invalid_params(
+                    "embedded resources are not supported (promptCapabilities.embeddedContext=false)",
+                ));
+            }
             _ => return Err(invalid_params("unsupported content block type")),
         }
     }
@@ -468,6 +470,12 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
     };
     let reason = o.reason.clone().unwrap_or_default();
     let stop = match o.status {
+        RunStatus::Failed
+            if reason.contains("finish_reason=content_filter")
+                || reason.contains("response_refusal") =>
+        {
+            s::StopReason::Refusal
+        }
         RunStatus::Completed if reason.contains("finish_reason=length") => s::StopReason::MaxTokens,
         RunStatus::Completed if reason.contains("finish_reason=content_filter") => {
             s::StopReason::Refusal
@@ -496,7 +504,7 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
                 ),
                 json!({"status": o.status.as_str(), "reason": o.reason, "error": o.error,
                        "run_id": o.run_id}),
-            ))
+            ));
         }
         RunStatus::LimitExceeded if o.reason.as_deref() == Some("max_tokens") => {
             s::StopReason::MaxTokens
@@ -508,7 +516,7 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
                 format!("run {}: {reason}", o.status.as_str()),
                 json!({"status": o.status.as_str(), "reason": o.reason, "error": o.error,
                        "run_id": o.run_id}),
-            ))
+            ));
         }
     };
     Ok(s::PromptResponse::new(stop).meta(meta("")))
@@ -719,7 +727,9 @@ impl Shared {
         if sessions.len() >= max {
             return Err(rpc(
                 acp::Error::invalid_request(),
-                format!("session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); slots are held until the connection closes"),
+                format!(
+                    "session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); slots are held until the connection closes"
+                ),
                 json!({"limit": max}),
             ));
         }

@@ -340,7 +340,7 @@ async fn rpc(AxState(st): AxState<Arc<State>>, req: Request<Body>) -> Response {
                 format!("request body exceeds {limit} bytes"),
             )
             .http(413)
-            .response(&Value::Null)
+            .response(&Value::Null);
         }
         Err(_) => {
             return rerr(
@@ -349,14 +349,14 @@ async fn rpc(AxState(st): AxState<Arc<State>>, req: Request<Body>) -> Response {
                 "request body not received in time",
             )
             .http(408)
-            .response(&Value::Null)
+            .response(&Value::Null);
         }
     };
     // 3. JSON-RPC 2.0 envelope
     let v: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => {
-            return rerr(E_PARSE, "PARSE_ERROR", "Invalid JSON payload").response(&Value::Null)
+            return rerr(E_PARSE, "PARSE_ERROR", "Invalid JSON payload").response(&Value::Null);
         }
     };
     let Some(obj) = v.as_object() else {
@@ -417,7 +417,7 @@ async fn rpc(AxState(st): AxState<Arc<State>>, req: Request<Body>) -> Response {
                 "INVALID_PARAMS",
                 "params must be an object",
             )
-            .response(&id)
+            .response(&id);
         }
     };
     match method.unwrap_or_default() {
@@ -555,9 +555,15 @@ fn build_task(
     let (ts, engine_status, note): (u128, String, Option<String>) = match &fin {
         Some((ts, status, reason)) => {
             let safe = reason.as_deref().filter(|r| {
-                r.starts_with("finish_reason=") || r.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                r.starts_with("finish_reason=")
+                    || r.chars().all(|c| c.is_ascii_lowercase() || c == '_')
             });
             match status.as_str() {
+                "completed" if reason.as_deref().is_some_and(|r| r.starts_with("finish_reason=length")) => (
+                    *ts,
+                    status.clone(),
+                    Some("The provider stopped at its output limit; the answer may be truncated.".into()),
+                ),
                 "completed" => (*ts, status.clone(), None),
                 "cancelled" => (*ts, status.clone(), Some("The task was cancelled.".to_string())),
                 "timed_out" => (*ts, status.clone(), Some("The run exceeded its deadline.".into())),
@@ -586,6 +592,9 @@ fn build_task(
                 ),
                 _ => {
                     let msg = match reason.as_deref() {
+                        Some(r) if r.contains("response_refusal") || r.contains("finish_reason=content_filter") => {
+                            "The provider withheld the response; no answer was produced.".to_string()
+                        }
                         Some(r) if r.starts_with("run interrupted") => "The run was interrupted before it finished; nothing was replayed.".to_string(),
                         // Typed diagnostic (new journals): kind and the HTTP
                         // status from the response line, nothing from prose.
@@ -612,7 +621,11 @@ fn build_task(
             "interrupted".into(),
             Some(format!(
                 "The run did not finish: the server stopped or the run was abandoned. Nothing was replayed or resumed.{}",
-                if in_flight_tool { " A tool call was in flight; its effect is UNKNOWN." } else { "" }
+                if in_flight_tool {
+                    " A tool call was in flight; its effect is UNKNOWN."
+                } else {
+                    ""
+                }
             )),
         ),
     };
@@ -750,7 +763,11 @@ fn refused(e: &HarnessError) -> RpcErr {
             "INTERRUPTED_EFFECT",
             "this context has a tool attempt of unknown effect from an interrupted run; automatic replay is refused and A2A cannot acknowledge it (an operator must, with the CLI)",
         ),
-        HarnessError::SessionLocked(_) => rerr(E_UNSUPPORTED_OPERATION, "CONTEXT_BUSY", "a run is already in flight for this context"),
+        HarnessError::SessionLocked(_) => rerr(
+            E_UNSUPPORTED_OPERATION,
+            "CONTEXT_BUSY",
+            "a run is already in flight for this context",
+        ),
         HarnessError::ProviderMismatch { .. }
         | HarnessError::ModelMismatch { .. }
         | HarnessError::InstructionsChanged { .. }
@@ -762,7 +779,11 @@ fn refused(e: &HarnessError) -> RpcErr {
             "RUN_REFUSED",
             format!("the run was refused: {}", e.code()),
         ),
-        _ => rerr(E_INTERNAL, "INTERNAL", format!("internal error: {}", e.code())),
+        _ => rerr(
+            E_INTERNAL,
+            "INTERNAL",
+            format!("internal error: {}", e.code()),
+        ),
     }
 }
 
@@ -1229,7 +1250,9 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
     }
     if let Some(c) = &ctx {
         if !st.context_ok(c) {
-            return Err(invalid("unknown contextId (contexts are created by this server on a message without contextId)"));
+            return Err(invalid(
+                "unknown contextId (contexts are created by this server on a message without contextId)",
+            ));
         }
     }
     let busy = |r: &Registry| -> Option<RpcErr> {
@@ -1403,7 +1426,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         Some(n) => {
             return Err(invalid(format!(
                 "pageSize must be between 1 and 100 inclusive, got {n}"
-            )))
+            )));
         }
     };
     let offset = match params.get("pageToken").and_then(Value::as_str) {

@@ -188,6 +188,47 @@ async fn native_child_artifact_correlation_and_shared_four_request_limit_survive
     assert_eq!(updates.len(), 1);
 }
 #[tokio::test]
+async fn refused_child_usage_counts_once_as_child_not_worker() {
+    let d = tempfile::tempdir().unwrap();
+    let mut parent: Value = serde_json::from_str(&calls_body(&[(
+        "d",
+        "delegate",
+        r#"{"task":"write result.txt containing verified"}"#,
+    )]))
+    .unwrap();
+    parent["usage"] = json!({"prompt_tokens":4,"completion_tokens":2});
+    let refusal = json!({
+        "model":"child-served",
+        "choices":[{"message":{"role":"assistant","content":null,"refusal":"synthetic child refusal"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":7,"completion_tokens":5}
+    });
+    let srv = start(vec![
+        ok(parent.to_string()),
+        ok(refusal.to_string()),
+        ok(text_body("parent joined")),
+    ])
+    .await;
+    let pol = policy(d.path(), 4, 12);
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["delegate", "write_file"];
+    s.extra_toml = &pol;
+    let (e, _) = s.engine();
+    let out = e
+        .run(request(None), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.status, RunStatus::Completed, "{out:?}");
+    assert_eq!(srv.requests.lock().unwrap().len(), 3);
+    let records = e.store.records(&out.session_id).unwrap();
+    let usage = soulsteads_harness::usage::SessionUsage::from_records(&records);
+    assert_eq!(usage.worker.requests, 2, "{usage:?}");
+    assert_eq!(usage.children.requests, 1, "{usage:?}");
+    assert_eq!(usage.children.prompt_tokens, 7);
+    assert_eq!(usage.children.completion_tokens, 5);
+    assert_eq!(usage.children.unknown_requests, 0);
+}
+
+#[tokio::test]
 async fn rejected_child_response_counts_toward_parent_token_ceiling() {
     for (completion, ceiling_code) in [
         (Some(3), "max_session_tokens"),

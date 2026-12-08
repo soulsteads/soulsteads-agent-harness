@@ -460,7 +460,7 @@ pub(super) async fn read_json_response(
                         "read_body",
                         "transport",
                         transport_detail("reading the response body failed", &e),
-                    ))
+                    ));
                 }
             }
         }
@@ -499,10 +499,10 @@ struct PartialCall {
     arguments: String,
 }
 
-/// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
-/// arrive; the complete message is returned only after choice zero reports a
-/// `finish_reason` and the stream reaches `[DONE]` or clean EOF. Partially
-/// received tool calls are never executed.
+/// Read an SSE chat-completion stream. Text fragments are retained in bounded
+/// response storage and released through `on_text` only after the complete
+/// selected choice reaches an accepted terminal outcome. Partially received
+/// tool calls are never executed.
 async fn read_sse_response(
     resp: reqwest::Response,
     max_response_bytes: usize,
@@ -528,8 +528,12 @@ async fn read_sse_inner(
     let mut pending: Vec<u8> = Vec::new();
     let mut total = 0usize;
     let mut content = String::new();
+    // Retain fragment boundaries without copying streamed text. The SSE parser's
+    // existing response-byte limit bounds the text and these byte ranges.
+    let mut content_fragments: Vec<(usize, usize)> = Vec::new();
     let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
     let mut finish: Option<String> = None;
+    let mut refusal = false;
     let mut served: Option<String> = None;
     let mut usage = Usage::default();
     let mut indexed_choices = None;
@@ -609,13 +613,29 @@ async fn read_sse_inner(
         {
             finish = Some(f.to_string());
         }
+        if let Some(delta) = choice.get("delta") {
+            if let Some(value) = delta.get("refusal") {
+                match value {
+                    Value::String(text) if !text.trim().is_empty() => refusal = true,
+                    Value::Null => {}
+                    _ => {
+                        return Err(HarnessError::provider_at(
+                            "stream_parse",
+                            "malformed_response",
+                            "delta.refusal is not a string",
+                        ));
+                    }
+                }
+            }
+        }
         let Some(delta) = choice.get("delta") else {
             return Ok(false);
         };
         match delta.get("content") {
             Some(Value::String(t)) if !t.is_empty() => {
+                let start = content.len();
                 content.push_str(t);
-                on_text(t);
+                content_fragments.push((start, content.len()));
             }
             None | Some(Value::Null) | Some(Value::String(_)) => {}
             Some(_) => {
@@ -623,7 +643,7 @@ async fn read_sse_inner(
                     "stream_parse",
                     "malformed_response",
                     "delta.content is not a string",
-                ))
+                ));
             }
         }
         if let Some(tcs) = delta.get("tool_calls").filter(|t| !t.is_null()) {
@@ -670,7 +690,7 @@ async fn read_sse_inner(
                     "stream_read",
                     "transport",
                     transport_detail("reading the response stream failed", &e),
-                ))
+                ));
             }
         };
         total += chunk.len();
@@ -707,6 +727,15 @@ async fn read_sse_inner(
             "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
     }
+    if refusal {
+        return Err(HarnessError::provider_at(
+            "response_validation",
+            "response_refusal",
+            "the provider returned a refusal; its content is withheld",
+        )
+        .with_served_model(served)
+        .with_usage(usage.prompt_tokens, usage.completion_tokens));
+    }
     let mut tool_calls = vec![];
     for (i, pc) in calls.into_values().enumerate() {
         if pc.name.is_empty() {
@@ -727,6 +756,14 @@ async fn read_sse_inner(
                 pc.arguments
             },
         });
+    }
+    // Do not publish streamed text until the complete response has passed
+    // framing and validation. Content-filtered output is a refusal outcome,
+    // not an answer, even when the provider sent partial text first.
+    if finish.as_deref() != Some("content_filter") {
+        for (start, end) in content_fragments {
+            on_text(&content[start..end]);
+        }
     }
     Ok(ModelResponse {
         content: (!content.is_empty()).then_some(content),
@@ -840,6 +877,31 @@ mod tests {
     }
 
     #[test]
+    fn chat_refusal_is_a_typed_non_success_without_provider_prose() {
+        let response = json!({"choices":[{"message":{"role":"assistant","content":null,
+            "refusal":"synthetic private refusal"},"finish_reason":"stop"}]});
+        let error = parse_response(&serde_json::to_vec(&response).unwrap())
+            .expect_err("a refusal is not an empty successful answer");
+        match error {
+            HarnessError::Provider { kind, message, .. } => {
+                assert_eq!(kind, "response_refusal");
+                assert!(!message.contains("synthetic private refusal"));
+            }
+            other => panic!("expected typed refusal, got {other:?}"),
+        }
+        let ordinary = json!({"choices":[{"message":{"role":"assistant","content":"ok","refusal":null},
+            "finish_reason":"stop"}]});
+        assert_eq!(
+            parse_response(&serde_json::to_vec(&ordinary).unwrap())
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("ok"),
+            "an explicit null refusal is an ordinary answer"
+        );
+    }
+
+    #[test]
     fn served_model_containing_any_nonempty_configured_key_is_omitted() {
         let cfg: ProviderConfig =
             toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'").unwrap();
@@ -938,6 +1000,14 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             format!("not JSON: {}", json_error_position(&e)),
         )
     })?;
+    let usage = v.get("usage");
+    let prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    let served_model = v.get("model").and_then(Value::as_str).map(str::to_string);
     let choice = v
         .get("choices")
         .and_then(|c| c.get(0))
@@ -948,6 +1018,25 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
         .ok_or_else(|| {
             HarnessError::provider("malformed_response", "missing choices[0].message")
         })?;
+    match msg.get("refusal") {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            return Err(HarnessError::provider_at(
+                "response_validation",
+                "response_refusal",
+                "the provider returned a refusal; its content is withheld",
+            )
+            .with_served_model(served_model.clone())
+            .with_usage(prompt_tokens, completion_tokens));
+        }
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(HarnessError::provider_at(
+                "response_validation",
+                "malformed_response",
+                "message.refusal is not a string",
+            ));
+        }
+    }
     let content = match msg.get("content") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -955,7 +1044,7 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             return Err(HarnessError::provider(
                 "malformed_response",
                 "message.content is not a string",
-            ))
+            ));
         }
     };
     let mut calls = vec![];
@@ -1002,10 +1091,9 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             return Err(HarnessError::provider(
                 "malformed_response",
                 "tool_calls is not an array",
-            ))
+            ));
         }
     }
-    let usage = v.get("usage");
     Ok(ModelResponse {
         content,
         tool_calls: calls,
@@ -1014,13 +1102,9 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             .and_then(Value::as_str)
             .map(str::to_string),
         usage: Usage {
-            prompt_tokens: usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_u64),
-            completion_tokens: usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_u64),
+            prompt_tokens,
+            completion_tokens,
         },
-        served_model: v.get("model").and_then(Value::as_str).map(str::to_string),
+        served_model,
     })
 }

@@ -413,6 +413,49 @@ async fn checker_provider_error_fails_closed() {
 }
 
 #[tokio::test]
+async fn checker_refusal_usage_is_attributed_to_its_check() {
+    let f = fx(
+        "",
+        "",
+        vec![
+            text("done"),
+            (
+                0,
+                Box::new(|_| {
+                    Err(HarnessError::provider_at(
+                        "response_validation",
+                        "response_refusal",
+                        "the provider returned a refusal; its content is withheld",
+                    )
+                    .with_usage(Some(31), Some(9))
+                    .with_served_model(Some("scripted-served".into())))
+                }),
+            ),
+        ],
+    );
+    let out = f.run("t", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(out.final_text.is_none());
+    assert_eq!(f.calls(), 2);
+    let records = f.journal(&out.session_id);
+    let usage: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    assert_eq!(usage.len(), 2, "{records:?}");
+    let checker = usage.iter().find(|r| r["check_id"].is_string()).unwrap();
+    assert_eq!(checker["ordinal"], 2);
+    assert_eq!(checker["prompt_tokens"], 31);
+    assert_eq!(checker["completion_tokens"], 9);
+    assert_eq!(checker["served_model"], "scripted-served");
+    let decision = records
+        .iter()
+        .find(|r| r["kind"] == "before_stop_decision")
+        .unwrap();
+    assert_eq!(decision["decision"], "error");
+}
+
+#[tokio::test]
 async fn checker_tool_call_is_denied_not_executed_no_self_approval() {
     let f = fx(
         "",

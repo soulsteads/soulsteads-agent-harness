@@ -3,7 +3,10 @@
 ## Model providers
 
 Chat Completions is the default. Set the provider base URL and model explicitly.
-Streaming is opt-in and uses the Chat Completions SSE format. For inline PNG,
+Streaming is opt-in and uses the Chat Completions SSE format. Streamed text
+fragments are released to clients only after the complete response is validated
+and its terminal outcome is accepted; this intentionally delays first-token
+updates. Content-filtered and refused text is never published. For inline PNG,
 JPEG, GIF or WebP attachments, declare `provider.vision = true` and use
 `run --image` or ACP inline image blocks. The harness validates the bytes and
 attachment limits before dispatch. It does not fetch image URLs.

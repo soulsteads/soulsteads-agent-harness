@@ -152,6 +152,60 @@ async fn missing_or_wrong_credentials_are_refused_and_no_engine_work_happens() {
 }
 
 #[tokio::test]
+async fn content_filtered_answer_fails_a2a_without_publishing_an_artifact() {
+    let d = tempfile::tempdir().unwrap();
+    let response = json!({"choices":[{"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]});
+    let fake = start(vec![ok(response.to_string())]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let (status, body) = t
+        .rpc("SendMessage", json!({"message": user_msg("status?")}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let task = &body["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED", "{body}");
+    assert!(
+        task["status"]["message"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("withheld"),
+        "{body}"
+    );
+    assert!(
+        task.get("artifacts").is_none(),
+        "filtered output was published: {body}"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_length_answer_has_standard_a2a_warning_and_remains_available() {
+    let d = tempfile::tempdir().unwrap();
+    let response = json!({"choices":[{"message":{"role":"assistant","content":"The sample notebook is"},"finish_reason":"length"}]});
+    let fake = start(vec![ok(response.to_string())]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let (status, body) = t
+        .rpc("SendMessage", json!({"message": user_msg("status?")}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let task = &body["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{body}");
+    assert!(
+        task["status"]["message"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("truncated"),
+        "{body}"
+    );
+    assert_eq!(
+        task["artifacts"][0]["parts"][0]["text"],
+        "The sample notebook is"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn send_message_runs_a_tool_bearing_task_to_completion_with_an_artifact() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
