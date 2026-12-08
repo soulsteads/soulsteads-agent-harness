@@ -128,8 +128,10 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
                 if step.delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms)).await;
                 }
-                // A body that starts with `data:` is served as SSE (streaming).
-                let ctype = if step.body.starts_with("data:") {
+                // SSE bodies may start with either `data:` or the stream BOM.
+                let ctype = if step.body.as_bytes().starts_with(&[0xef, 0xbb, 0xbf])
+                    || step.body.starts_with("data:")
+                {
                     "text/event-stream"
                 } else {
                     "application/json"
