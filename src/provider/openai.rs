@@ -490,12 +490,12 @@ pub(super) async fn read_json_response(
         let mut e = e
             .with_http_status(code)
             .with_router_diagnostics(request_id, router_error_category);
-        if let HarnessError::Provider {
-            facts: Some(facts), ..
-        } = &mut e
+        if let (Some(delay), Some(RouterErrorCategory::RateLimitExceeded)) =
+            (retry_after, router_error_category)
         {
-            if facts.router_error_category == Some(RouterErrorCategory::RateLimitExceeded) {
-                facts.router_retry_after = retry_after;
+            if let HarnessError::Provider { kind, .. } = &mut e {
+                *kind = crate::error::ROUTER_ADMISSION_RATE_LIMIT;
+                let _ = super::ROUTER_ADMISSION_DELAY.try_with(|slot| slot.set(Some(delay)));
             }
         }
         e
