@@ -69,6 +69,8 @@ struct Registry {
     /// task id -> context id for the newest `max_tasks_retained` tasks.
     index: HashMap<String, String>,
     order: VecDeque<String>,
+    /// Number of entries removed from the front; surviving entries keep their sequence.
+    evicted: u128,
 }
 
 struct State {
@@ -85,6 +87,8 @@ struct State {
     store: SessionStore,
     /// Marks the sessions this server created: only those are A2A contexts.
     markers: PathBuf,
+    /// Rebuilding the index can assign different sequences, so old cursors expire at restart.
+    cursor_epoch: uuid::Uuid,
     reg: Mutex<Registry>,
     runs: Mutex<tokio::task::JoinSet<()>>,
     streams: AtomicUsize,
@@ -672,6 +676,7 @@ impl State {
         while reg.order.len() > self.cfg.max_tasks_retained {
             if let Some(old) = reg.order.pop_front() {
                 reg.index.remove(&old);
+                reg.evicted += 1;
             }
         }
     }
@@ -1481,12 +1486,24 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             )))
         }
     };
-    let offset = match params.get("pageToken").and_then(Value::as_str) {
-        None | Some("") => 0,
-        Some(t) => t
-            .strip_prefix('p')
-            .and_then(|n| n.parse::<usize>().ok())
-            .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
+    let cursor = match params.get("pageToken") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => {
+            let bad = || invalid("pageToken is malformed or expired; restart pagination");
+            if t.is_empty() {
+                None
+            } else {
+                let (epoch, rest) = t.split_once(':').ok_or_else(bad)?;
+                if uuid::Uuid::parse_str(epoch).ok() != Some(st.cursor_epoch) {
+                    return Err(bad());
+                }
+                let (ts, seq) = rest.split_once(',').ok_or_else(bad)?;
+                let ts = ts.parse::<i128>().map_err(|_| bad())?;
+                let seq = seq.parse::<u128>().map_err(|_| bad())?;
+                Some((ts, seq))
+            }
+        }
+        Some(_) => return Err(invalid("pageToken must be a string")),
     };
     let history = opt_count(params, "historyLength")?;
     let want_state = match params.get("status").and_then(Value::as_str) {
@@ -1513,9 +1530,17 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // newest first
-    let ids: Vec<String> = st.reg.lock().unwrap().order.iter().rev().cloned().collect();
+    let ids: Vec<_> = {
+        let reg = st.reg.lock().unwrap();
+        reg.order
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(offset, id)| (reg.evicted + offset as u128, id.clone()))
+            .collect()
+    };
     let mut matched = vec![];
-    for id in ids {
+    for (seq, id) in ids {
         let Some(task) = st.task_json(&id, history, artifacts).map_err(internal)? else {
             continue;
         };
@@ -1532,22 +1557,24 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         if after.is_some_and(|a| ts < a) {
             continue;
         }
-        matched.push((ts, task));
+        matched.push((ts, seq, task));
     }
-    // `sort_by` is stable, preserving reverse insertion order for equal status timestamps.
-    matched.sort_by(|a, b| b.0.cmp(&a.0));
+    // Total order: status timestamp descending, insertion sequence descending.
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let total = matched.len();
-    let page: Vec<Value> = matched
-        .into_iter()
-        .skip(offset)
-        .take(page_size)
-        .map(|(_, task)| task)
-        .collect();
-    let next = if offset + page.len() < total {
-        format!("p{}", offset + page.len())
-    } else {
-        String::new()
+    // A cursor resumes strictly after the last item of the previous page in
+    // this total order, so tasks that arrive between pages cannot repeat.
+    if let Some(c) = cursor {
+        matched.retain(|(ts, seq, _)| (*ts, *seq) < c);
+    }
+    let mut page_items: Vec<_> = matched.into_iter().take(page_size + 1).collect();
+    let has_more = page_items.len() > page_size;
+    page_items.truncate(page_size);
+    let next = match (has_more, page_items.last()) {
+        (true, Some((ts, seq, _))) => format!("{}:{ts},{seq}", st.cursor_epoch.simple()),
+        _ => String::new(),
     };
+    let page: Vec<Value> = page_items.into_iter().map(|(_, _, task)| task).collect();
     Ok(json!({"tasks": page, "nextPageToken": next, "pageSize": page_size, "totalSize": total}))
 }
 
@@ -1756,6 +1783,7 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         home,
         store,
         markers,
+        cursor_epoch: uuid::Uuid::new_v4(),
         reg: Mutex::new(Registry::default()),
         runs: Mutex::new(tokio::task::JoinSet::new()),
         streams: AtomicUsize::new(0),
