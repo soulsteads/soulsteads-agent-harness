@@ -527,6 +527,7 @@ async fn read_sse_inner(
 ) -> Result<ModelResponse, HarnessError> {
     let mut pending: Vec<u8> = Vec::new();
     let mut initial_bom = true;
+    let mut skip_initial_lf = false;
     let mut total = 0usize;
     let mut content = String::new();
     let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
@@ -642,19 +643,13 @@ async fn read_sse_inner(
             ));
         }
         pending.extend_from_slice(&chunk);
-        if !strip_initial_bom(&mut pending, &mut initial_bom, false) {
+        if !strip_initial_bom(&mut pending, &mut initial_bom) {
             continue;
         }
-        if dispatch_sse_events(&mut pending, false, &mut handle)? {
+        if dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle)? {
             done = true;
             break 'read;
         }
-    }
-    // A final CR is a complete SSE line ending only once EOF confirms that it
-    // was not the first half of a CRLF split across transport chunks.
-    strip_initial_bom(&mut pending, &mut initial_bom, true);
-    if dispatch_sse_events(&mut pending, true, &mut handle)? {
-        done = true;
     }
     if !done && finish.is_none() {
         return Err(HarnessError::provider_at(
@@ -693,19 +688,17 @@ async fn read_sse_inner(
     })
 }
 
-fn strip_initial_bom(pending: &mut Vec<u8>, initial: &mut bool, eof: bool) -> bool {
+fn strip_initial_bom(pending: &mut Vec<u8>, initial: &mut bool) -> bool {
     if !*initial {
         return true;
     }
     const BOM: &[u8] = b"\xef\xbb\xbf";
     let prefix_len = pending.len().min(BOM.len());
     if pending[..prefix_len] == BOM[..prefix_len] {
-        if pending.len() < BOM.len() && !eof {
+        if pending.len() < BOM.len() {
             return false;
         }
-        if pending.len() >= BOM.len() {
-            pending.drain(..BOM.len());
-        }
+        pending.drain(..BOM.len());
     }
     *initial = false;
     true
@@ -713,11 +706,20 @@ fn strip_initial_bom(pending: &mut Vec<u8>, initial: &mut bool, eof: bool) -> bo
 
 fn dispatch_sse_events(
     pending: &mut Vec<u8>,
-    eof: bool,
+    skip_initial_lf: &mut bool,
     handle: &mut impl FnMut(&str) -> Result<bool, HarnessError>,
 ) -> Result<bool, HarnessError> {
-    while let Some((end, sep)) = find_event_end(pending, eof) {
+    if *skip_initial_lf && !pending.is_empty() {
+        if pending[0] == b'\n' {
+            pending.drain(..1);
+        }
+        *skip_initial_lf = false;
+    }
+    while let Some((end, sep)) = find_event_end(pending) {
         let event: Vec<u8> = pending.drain(..end + sep).collect();
+        // CR completes a blank line immediately, even at a chunk boundary.
+        // Discard the optional LF of a CRLF split across this boundary.
+        *skip_initial_lf = pending.is_empty() && event.last() == Some(&b'\r');
         let text = String::from_utf8_lossy(&event[..end]).into_owned();
         let mut data = String::new();
         for line in text.split(|c| c == char::from(13) || c == char::from(10)) {
@@ -735,7 +737,7 @@ fn dispatch_sse_events(
     Ok(false)
 }
 
-fn find_event_end(buf: &[u8], eof: bool) -> Option<(usize, usize)> {
+fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     let mut line_ends = 0;
     let mut start = 0;
@@ -743,8 +745,7 @@ fn find_event_end(buf: &[u8], eof: bool) -> Option<(usize, usize)> {
         let width = match buf[i] {
             10 => 1,
             13 if i + 1 < buf.len() && buf[i + 1] == 10 => 2,
-            13 if i + 1 < buf.len() || eof => 1,
-            13 => return None,
+            13 => 1,
             _ => {
                 line_ends = 0;
                 i += 1;
@@ -768,23 +769,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sse_framing_waits_for_split_crlf_and_blank_line_boundaries() {
-        let mut pending = b"data: Tea ".to_vec();
-        pending.push(13);
-        assert_eq!(find_event_end(&pending, false), None);
-        pending.extend_from_slice(&[10, 13]);
-        assert_eq!(find_event_end(&pending, false), None);
-        pending.push(10);
-        assert_eq!(find_event_end(&pending, false), Some((10, 4)));
+    fn sse_framing_consumes_split_crlf_without_counting_an_extra_line() {
+        let mut pending = b"data: one\r".to_vec();
+        let mut skip_initial_lf = false;
+        let mut seen = Vec::new();
+        let mut handle = |data: &str| {
+            seen.push(data.to_string());
+            Ok(false)
+        };
+        assert!(!dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle).unwrap());
+        pending.extend_from_slice(b"\n\r");
+        assert!(!dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle).unwrap());
+        assert!(skip_initial_lf);
+        pending.extend_from_slice(b"\ndata: two\r\n\r\n");
+        assert!(!dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle).unwrap());
+        assert!(!skip_initial_lf);
+        assert_eq!(seen, ["one", "two"]);
+    }
+
+    #[test]
+    fn sse_dispatches_cr_only_done_before_reading_another_chunk() {
+        let mut pending = b"data: [DONE]\r\r".to_vec();
+        let mut skip_initial_lf = false;
+        assert!(
+            dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut |data| {
+                assert_eq!(data, "[DONE]");
+                Ok(true)
+            })
+            .unwrap()
+        );
     }
 
     #[test]
     fn sse_bom_stripping_waits_for_split_utf8_prefix() {
         let mut pending = vec![0xef, 0xbb];
         let mut initial = true;
-        assert!(!strip_initial_bom(&mut pending, &mut initial, false));
+        assert!(!strip_initial_bom(&mut pending, &mut initial));
         pending.extend_from_slice(&[0xbf, b'd', b'a', b't', b'a', b':']);
-        assert!(strip_initial_bom(&mut pending, &mut initial, false));
+        assert!(strip_initial_bom(&mut pending, &mut initial));
         assert_eq!(pending, b"data:");
         assert!(!initial);
     }
