@@ -542,6 +542,109 @@ async fn list_tasks_fresh_process_readback_helper() {
 }
 
 #[tokio::test]
+async fn list_tasks_cursor_does_not_repeat_after_new_arrival() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let a = send_text(&t, "a", None).await;
+    let b = send_text(&t, "b", None).await;
+    let (_, p1) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1}),
+        )
+        .await;
+    let tasks = p1["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{p1}");
+    assert_eq!(tasks[0]["id"], b["id"], "newest first: {p1}");
+    let token = p1["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{p1}");
+    let c = send_text(&t, "c", None).await;
+    let (_, p2) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1, "pageToken":token}),
+        )
+        .await;
+    let tasks2 = p2["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 1, "{p2}");
+    assert_eq!(
+        tasks2[0]["id"], a["id"],
+        "page 2 must resume after B, not repeat it: {p2}"
+    );
+    let token2 = p2["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(
+        token2.is_empty(),
+        "page 2 returned the oldest task, so the walk must be exhausted: {p2}"
+    );
+    let (_, fresh) = t
+        .rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED"}))
+        .await;
+    let ids: Vec<&str> = fresh["result"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            c["id"].as_str().unwrap(),
+            b["id"].as_str().unwrap(),
+            a["id"].as_str().unwrap()
+        ],
+        "{fresh}"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_survives_retention_shifting_the_registry_front() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let a = send_text(&t, "first", None).await;
+    let b = send_text(&t, "second", None).await;
+    let (_, first) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(first["result"]["tasks"][0]["id"], b["id"], "{first}");
+    let token = first["result"]["nextPageToken"].as_str().unwrap();
+    assert!(!token.is_empty(), "{first}");
+    let c = send_text(&t, "third", None).await;
+    let (_, gone) = t.rpc("GetTask", json!({"id": a["id"]})).await;
+    assert_eq!(reason(&gone), "TASK_NOT_FOUND", "{gone}");
+    let (_, next) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(next["result"]["tasks"], json!([]), "{next}");
+    assert_eq!(next["result"]["nextPageToken"], "", "{next}");
+    assert_eq!(next["result"]["totalSize"], 2, "{next}");
+    t.srv.shutdown().await;
+
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let (_, stale) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(reason(&stale), "INVALID_PARAMS", "{stale}");
+    let (_, fresh) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(fresh["result"]["tasks"][0]["id"], c["id"], "{fresh}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
@@ -637,6 +740,7 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
         json!({"pageSize": 0}),
         json!({"pageSize": 101}),
         json!({"pageToken": "zz"}),
+        json!({"pageToken": 123}),
         json!({"status": "TASK_STATE_RUNNING"}),
         json!({"historyLength": -1}),
     ] {
