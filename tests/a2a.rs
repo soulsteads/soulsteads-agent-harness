@@ -69,24 +69,49 @@ impl T {
     }
 
     async fn raw(&self, token: Option<&str>, version: Option<&str>, body: String) -> (u16, Value) {
-        let mut r = self
+        let mut request = self
             .http
             .post(format!("{}/a2a", self.base))
             .header("content-type", "application/json")
             .body(body);
-        if let Some(t) = token {
-            r = r.header("authorization", format!("Bearer {t}"));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
         }
-        if let Some(v) = version {
-            r = r.header("a2a-version", v);
+        if let Some(version) = version {
+            request = request.header("a2a-version", version);
         }
-        let resp = r.send().await.unwrap();
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap();
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
         (
             status,
             serde_json::from_str(&text).unwrap_or(Value::String(text)),
         )
+    }
+
+    async fn stream_rpc(&self, method: &str, params: Value) -> (u16, String, String) {
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params});
+        let response = self
+            .http
+            .post(format!("{}/a2a", self.base))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("a2a-version", "1.0")
+            .header("accept", "text/event-stream")
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let text = response.text().await.unwrap();
+        (status, content_type, text)
     }
 }
 
@@ -351,6 +376,228 @@ async fn send_text(t: &T, text: &str, ctx: Option<&str>) -> Value {
     let (st, b) = t.rpc("SendMessage", json!({"message": m})).await;
     assert_eq!(st, 200, "{b}");
     b["result"]["task"].clone()
+}
+
+#[tokio::test]
+async fn history_length_protojson_is_consistent_and_invalid_sends_are_preflighted() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start((0..17).map(|_| ok(text_body("fixture reply"))).collect()).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    let (status, baseline) = t
+        .rpc("SendMessage", json!({"message": user_msg("first prompt")}))
+        .await;
+    assert_eq!(status, 200, "{baseline}");
+    let task = baseline["result"]["task"].clone();
+    let task_id = task["id"].as_str().unwrap();
+    let context_id = task["contextId"].as_str().unwrap();
+    assert_eq!(task["history"].as_array().unwrap().len(), 2);
+
+    // Omitted and null retain the default; number and quoted decimal use one limit.
+    for (method, params, expected_len) in [
+        ("GetTask", json!({"id": task_id}), 2),
+        ("GetTask", json!({"id": task_id, "historyLength": null}), 2),
+        ("GetTask", json!({"id": task_id, "historyLength": 0}), 0),
+        ("GetTask", json!({"id": task_id, "historyLength": "0"}), 0),
+        ("GetTask", json!({"id": task_id, "historyLength": 1}), 1),
+        ("GetTask", json!({"id": task_id, "historyLength": "1"}), 1),
+        (
+            "GetTask",
+            json!({"id": task_id, "historyLength": 2147483647}),
+            2,
+        ),
+        (
+            "GetTask",
+            json!({"id": task_id, "historyLength": "2147483647"}),
+            2,
+        ),
+        ("ListTasks", json!({"contextId": context_id}), 2),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": null}),
+            2,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": 0}),
+            0,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": "0"}),
+            0,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": 1}),
+            1,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": "1"}),
+            1,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": 2147483647}),
+            2,
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": context_id, "historyLength": "2147483647"}),
+            2,
+        ),
+    ] {
+        let (status, body) = t.rpc(method, params).await;
+        assert_eq!(status, 200, "{method}: {body}");
+        let result = if method == "GetTask" {
+            &body["result"]
+        } else {
+            &body["result"]["tasks"][0]
+        };
+        let history = result["history"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{method}: {body}"));
+        assert_eq!(history.len(), expected_len, "{method}: {body}");
+    }
+
+    // Both blocking and streaming sends honor omission, null, numeric/quoted
+    // zero and one, and the signed-int32 upper bound.
+    let send_limits = [
+        (None, 2),
+        (Some(json!(null)), 2),
+        (Some(json!(0)), 0),
+        (Some(json!("0")), 0),
+        (Some(json!(1)), 1),
+        (Some(json!("1")), 1),
+        (Some(json!(2147483647)), 2),
+        (Some(json!("2147483647")), 2),
+    ];
+    for method in ["SendMessage", "SendStreamingMessage"] {
+        for (limit, expected_len) in send_limits.clone() {
+            let mut configuration = json!({"returnImmediately": false});
+            if let Some(limit) = limit {
+                configuration["historyLength"] = limit;
+            }
+            let params = json!({
+                "message": user_msg("valid history length"),
+                "configuration": configuration
+            });
+            let (status, task) = if method == "SendMessage" {
+                let (status, body) = t.rpc(method, params).await;
+                assert_eq!(status, 200, "{method}: {body}");
+                (status, body["result"]["task"].clone())
+            } else {
+                let (status, content_type, stream) = t.stream_rpc(method, params).await;
+                assert_eq!(status, 200, "{stream}");
+                assert!(
+                    content_type.starts_with("text/event-stream"),
+                    "{content_type}"
+                );
+                let event = stream
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let event: Value = serde_json::from_str(event).unwrap();
+                (status, event["result"]["task"].clone())
+            };
+            assert_eq!(status, 200);
+            let expected_len = if method == "SendStreamingMessage" {
+                expected_len.min(1)
+            } else {
+                expected_len
+            };
+            assert_eq!(
+                task["history"].as_array().unwrap().len(),
+                expected_len,
+                "{method}: {task}"
+            );
+            if method == "SendMessage" {
+                assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{task}");
+            }
+        }
+    }
+
+    // Invalid representations and values fail before either send path admits work.
+    let invalid = [
+        json!(true),
+        json!(0.5),
+        json!([0]),
+        json!({"value": 0}),
+        json!(-1),
+        json!(2147483648u64),
+        json!("-1"),
+        json!("2147483648"),
+        json!("1.0"),
+        json!("nope"),
+    ];
+    let tasks_before = t.rpc("ListTasks", json!({})).await.1["result"]["totalSize"]
+        .as_u64()
+        .unwrap();
+    let calls_before = fake.requests.lock().unwrap().len();
+    assert_eq!(
+        calls_before, 17,
+        "the successful controls must reach the loopback provider"
+    );
+    for value in invalid {
+        for method in ["SendMessage", "SendStreamingMessage"] {
+            let params = json!({
+                "message": user_msg("must not be admitted"),
+                "configuration": {"returnImmediately": false, "historyLength": value}
+            });
+            let (status, content_type, body) = if method == "SendMessage" {
+                let (status, body) = t.rpc(method, params).await;
+                (status, "application/json".to_string(), body.to_string())
+            } else {
+                t.stream_rpc(method, params).await
+            };
+            assert_eq!(status, 200, "{method}: {body}");
+            assert!(
+                !content_type.starts_with("text/event-stream"),
+                "{method}: {body}"
+            );
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["code"], -32602, "{method}: {body}");
+        }
+    }
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        calls_before,
+        "invalid sends called the provider"
+    );
+    let after = t.rpc("ListTasks", json!({})).await.1;
+    assert_eq!(
+        after["result"]["totalSize"], tasks_before,
+        "invalid sends admitted tasks: {after}"
+    );
+
+    for value in [
+        json!(true),
+        json!(0.5),
+        json!([0]),
+        json!({"value": 0}),
+        json!(-1),
+        json!(2147483648u64),
+        json!("-1"),
+        json!("2147483648"),
+        json!("1.0"),
+        json!("nope"),
+    ] {
+        for (method, params) in [
+            ("GetTask", json!({"id": task_id, "historyLength": value})),
+            (
+                "ListTasks",
+                json!({"contextId": context_id, "historyLength": value}),
+            ),
+        ] {
+            let (status, body) = t.rpc(method, params).await;
+            assert_eq!(status, 200, "{method}: {body}");
+            assert_eq!(body["error"]["code"], -32602, "{method}: {body}");
+        }
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), calls_before);
+    t.srv.shutdown().await;
 }
 
 #[tokio::test]
