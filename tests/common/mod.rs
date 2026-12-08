@@ -70,6 +70,34 @@ pub fn sse(chunks: &[serde_json::Value]) -> String {
 }
 
 pub async fn start(steps: Vec<Step>) -> FakeServer {
+    start_inner(steps, None).await.0
+}
+
+/// Start the fake server with one scripted response held until the test releases it.
+/// The request-received signal is sent only after the scripted provider request is
+/// recorded, making it a deterministic coordination point for concurrency tests.
+pub async fn start_with_response_gate(
+    steps: Vec<Step>,
+    gated_step: usize,
+) -> (
+    FakeServer,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (server, _) = start_inner(steps, Some((gated_step, received_tx, release_rx))).await;
+    (server, received_rx, release_tx)
+}
+
+async fn start_inner(
+    steps: Vec<Step>,
+    gate: Option<(
+        usize,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) -> (FakeServer, ()) {
     // Tests build their own `reqwest::Client`s; the product installs the TLS
     // provider itself before it builds one (see `soulsteads_harness::tls`).
     soulsteads_harness::tls::ensure_provider();
@@ -78,6 +106,9 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
     let requests = Arc::new(Mutex::new(vec![]));
     let reqs = requests.clone();
     let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+    let gate = gate.map(|(index, received, release)| {
+        std::sync::Arc::new(tokio::sync::Mutex::new(Some((index, received, release))))
+    });
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -85,6 +116,7 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
             };
             let reqs = reqs.clone();
             let steps = steps.clone();
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -113,18 +145,36 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                let step = {
+                let (step, request_index) = {
                     // Observers use the request log as a cutpoint. Reserve the
                     // response and publish the request in the same order.
                     let mut log = reqs.lock().unwrap();
+                    let request_index = log.len();
                     let step = steps.lock().unwrap().pop_front().unwrap_or(Step {
                         delay_ms: 0,
                         status: 500,
                         body: "no scripted step".into(),
                     });
                     log.push(String::from_utf8_lossy(&buf[head_end..]).into_owned());
-                    step
+                    (step, request_index)
                 };
+                if let Some(gate) = &gate {
+                    let held = {
+                        let mut gate = gate.lock().await;
+                        if gate
+                            .as_ref()
+                            .is_some_and(|(index, _, _)| *index == request_index)
+                        {
+                            gate.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, received, release)) = held {
+                        let _ = received.send(());
+                        let _ = release.await;
+                    }
+                }
                 if step.delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms)).await;
                 }
@@ -145,7 +195,7 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
             });
         }
     });
-    FakeServer { url, requests }
+    (FakeServer { url, requests }, ())
 }
 
 pub struct Setup<'a> {

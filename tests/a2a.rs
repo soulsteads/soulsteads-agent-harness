@@ -1105,6 +1105,143 @@ async fn contexts_are_isolated_and_only_a2a_created_contexts_are_addressable() {
 }
 
 #[tokio::test]
+async fn open_streams_receive_terminal_events_after_task_ages_out_of_retention() {
+    let d = tempfile::tempdir().unwrap();
+    // Hold A's provider response until both A streams have sent their working
+    // snapshots and B has completed and evicted A from the one-entry index.
+    let (fake, a_received, release_a) = start_with_response_gate(
+        vec![
+            ok(text_body("task A artifact")),
+            ok(text_body("task B artifact")),
+        ],
+        0,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_concurrent_tasks = 2\nmax_tasks_retained = 1").await;
+
+    let send_body = json!({
+        "jsonrpc":"2.0", "id":91, "method":"SendStreamingMessage",
+        "params":{"message": user_msg("task A")}
+    });
+    let mut send = t
+        .http
+        .post(format!("{}/a2a", t.base))
+        .header("authorization", format!("Bearer {}", t.token))
+        .header("a2a-version", "1.0")
+        .body(send_body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), send.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first = String::from_utf8(first.to_vec()).unwrap();
+    let first_event = sse_events(&first)
+        .into_iter()
+        .next()
+        .expect("working snapshot");
+    assert_eq!(
+        first_event["result"]["task"]["status"]["state"], "TASK_STATE_WORKING",
+        "{first}"
+    );
+    let task_a = first_event["result"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sub_body = json!({
+        "jsonrpc":"2.0", "id":92, "method":"SubscribeToTask",
+        "params":{"id":task_a}
+    });
+    let mut sub = t
+        .http
+        .post(format!("{}/a2a", t.base))
+        .header("authorization", format!("Bearer {}", t.token))
+        .header("a2a-version", "1.0")
+        .body(sub_body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let first_sub = tokio::time::timeout(Duration::from_secs(5), sub.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_sub = String::from_utf8(first_sub.to_vec()).unwrap();
+    assert!(first_sub.contains("TASK_STATE_WORKING"), "{first_sub}");
+    tokio::time::timeout(Duration::from_secs(10), a_received)
+        .await
+        .expect("A provider request reaches the gated fake")
+        .expect("A receipt signal");
+
+    let (_, task_b) = tokio::time::timeout(
+        Duration::from_secs(10),
+        t.rpc("SendMessage", json!({"message": user_msg("task B")})),
+    )
+    .await
+    .expect("B completes while A is held");
+    assert_eq!(
+        task_b["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{task_b}"
+    );
+    assert_eq!(
+        task_b["result"]["task"]["artifacts"][0]["parts"][0]["text"],
+        "task B artifact"
+    );
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        2,
+        "exactly A and B were dispatched before releasing A"
+    );
+    release_a.send(()).expect("release A provider response");
+    async fn remainder(response: &mut reqwest::Response) -> String {
+        let mut text = String::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(8), response.chunk())
+                .await
+                .unwrap()
+            {
+                Ok(Some(chunk)) => text.push_str(&String::from_utf8(chunk.to_vec()).unwrap()),
+                Ok(None) => break,
+                Err(e) => panic!("stream read: {e}"),
+            }
+        }
+        text
+    }
+    let (send_tail, sub_tail) = tokio::join!(remainder(&mut send), remainder(&mut sub));
+    for text in [&send_tail, &sub_tail] {
+        let events = sse_events(text);
+        assert!(
+            events.iter().any(
+                |e| e["result"]["artifactUpdate"]["artifact"]["parts"][0]["text"]
+                    == "task A artifact"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            events.last().unwrap()["result"]["statusUpdate"]["status"]["state"],
+            "TASK_STATE_COMPLETED",
+            "{text}"
+        );
+    }
+    let (_, aged_out) = t.rpc("GetTask", json!({"id":task_a})).await;
+    assert_eq!(
+        code(&aged_out),
+        -32001,
+        "task A remains evicted from normal polling"
+    );
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        2,
+        "stream completion did not dispatch either task again"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn limits_yield_protocol_errors_and_old_tasks_age_out_of_the_index() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
