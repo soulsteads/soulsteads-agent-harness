@@ -26,6 +26,35 @@ pub struct Step {
 pub struct FakeServer {
     pub url: String,
     pub requests: Arc<Mutex<Vec<String>>>,
+    gates: Arc<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                (
+                    tokio::sync::oneshot::Sender<()>,
+                    Option<tokio::sync::oneshot::Receiver<()>>,
+                ),
+            >,
+        >,
+    >,
+}
+
+impl FakeServer {
+    /// Creates a release point that a `GATE:<name>\n` body prefix will wait on.
+    pub fn arm(&self, name: &str) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.gates
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), (tx, Some(rx)));
+    }
+
+    /// Releases a gate; safe to call before or after the held response arrives.
+    pub fn release(&self, name: &str) {
+        if let Some((tx, _)) = self.gates.lock().unwrap().remove(name) {
+            let _ = tx.send(());
+        }
+    }
 }
 
 /// One raw journal record: `{"ts_ms":1,"kind":kind, ...fields}`.
@@ -77,6 +106,18 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(vec![]));
     let reqs = requests.clone();
+    let gates: Arc<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                (
+                    tokio::sync::oneshot::Sender<()>,
+                    Option<tokio::sync::oneshot::Receiver<()>>,
+                ),
+            >,
+        >,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let held = gates.clone();
     let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
     tokio::spawn(async move {
         loop {
@@ -84,6 +125,7 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
                 return;
             };
             let reqs = reqs.clone();
+            let held = held.clone();
             let steps = steps.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -113,7 +155,7 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                let step = {
+                let mut step = {
                     // Observers use the request log as a cutpoint. Reserve the
                     // response and publish the request in the same order.
                     let mut log = reqs.lock().unwrap();
@@ -125,6 +167,20 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
                     log.push(String::from_utf8_lossy(&buf[head_end..]).into_owned());
                     step
                 };
+                // A `GATE:<name>\n` prefix holds the response until release().
+                if let Some(rest) = step.body.strip_prefix("GATE:") {
+                    let (name, body) = rest.split_once('\n').unwrap_or((rest, ""));
+                    let (name, body) = (name.to_string(), body.to_string());
+                    step.body = body;
+                    let rx = held
+                        .lock()
+                        .unwrap()
+                        .get_mut(&name)
+                        .and_then(|(_, rx)| rx.take());
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
                 if step.delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms)).await;
                 }
@@ -145,7 +201,11 @@ pub async fn start(steps: Vec<Step>) -> FakeServer {
             });
         }
     });
-    FakeServer { url, requests }
+    FakeServer {
+        url,
+        requests,
+        gates,
+    }
 }
 
 pub struct Setup<'a> {

@@ -1351,9 +1351,8 @@ fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
     }
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` (UTC) into epoch milliseconds.
-fn parse_iso(s: &str) -> Option<u128> {
-    let s = s.strip_suffix('Z')?;
+/// Parse a ProtoJSON/RFC 3339 timestamp into epoch nanoseconds.
+fn parse_iso(s: &str) -> Option<i128> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-');
     let (y, m, dd): (i64, i64, i64) = (
@@ -1361,25 +1360,101 @@ fn parse_iso(s: &str) -> Option<u128> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     );
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = hms.split(':');
-    let (h, mi, se): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-    );
-    let ms: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) || h > 23 || mi > 59 || se > 60 {
+    if date.len() != 10
+        || date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+        || !date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+        || d.next().is_some()
+        || y > 9999
+        || !(1..=12).contains(&m)
+    {
         return None;
     }
-    let y2 = if m <= 2 { y - 1 } else { y };
+    let (clock, offset_seconds) = if let Some(clock) = time.strip_suffix('Z') {
+        (clock, 0_i64)
+    } else {
+        let split = time.char_indices().find(|(_, c)| *c == '+' || *c == '-')?;
+        let (clock, offset) = time.split_at(split.0);
+        let sign = if split.1 == '+' { 1_i64 } else { -1_i64 };
+        let offset = &offset[1..];
+        let (oh, om) = offset.split_once(':')?;
+        if oh.len() != 2
+            || om.len() != 2
+            || !oh.bytes().all(|b| b.is_ascii_digit())
+            || !om.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (oh, om): (i64, i64) = (oh.parse().ok()?, om.parse().ok()?);
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (clock, sign * (oh * 3600 + om * 60))
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (clock, None),
+    };
+    let fraction_nanos: i128 = match fraction {
+        None => 0,
+        Some("") => return None,
+        Some(fraction) => {
+            if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("{fraction:0<9}").parse().ok()?
+        }
+    };
+    let mut t = clock.split(':');
+    let (hs, mis, ses) = (t.next()?, t.next()?, t.next()?);
+    if hs.len() != 2 || mis.len() != 2 || ses.len() != 2 || t.next().is_some() {
+        return None;
+    }
+    let (h, mi, se): (i64, i64, i64) = (hs.parse().ok()?, mis.parse().ok()?, ses.parse().ok()?);
+    if !hs.bytes().all(|b| b.is_ascii_digit())
+        || !mis.bytes().all(|b| b.is_ascii_digit())
+        || !ses.bytes().all(|b| b.is_ascii_digit())
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=59).contains(&se)
+    {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if dd < 1 || dd > month_days[(m - 1) as usize] {
+        return None;
+    }
+    // Gregorian calendar date to days since 1970-01-01.
+    let y2 = y - i64::from(m <= 2);
     let era = y2.div_euclid(400);
     let yoe = y2.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dd - 1;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + dd - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let total = ((days * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms) as i128;
-    u128::try_from(total).ok()
+    let seconds = days * 86_400 + h * 3600 + mi * 60 + se - offset_seconds;
+    // google.protobuf.Timestamp spans 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z
+    // after the offset is applied.
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds) {
+        return None;
+    }
+    Some(i128::from(seconds) * 1_000_000_000 + fraction_nanos)
 }
 
 fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
@@ -1450,19 +1525,24 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         if want_state.is_some_and(|s| task["status"]["state"] != s) {
             continue;
         }
-        if let Some(a) = after {
-            let ts = task["status"]["timestamp"]
-                .as_str()
-                .and_then(parse_iso)
-                .unwrap_or(0);
-            if ts < a {
-                continue;
-            }
+        let ts = task["status"]["timestamp"]
+            .as_str()
+            .and_then(parse_iso)
+            .unwrap_or(0);
+        if after.is_some_and(|a| ts < a) {
+            continue;
         }
-        matched.push(task);
+        matched.push((ts, task));
     }
+    // `sort_by` is stable, preserving reverse insertion order for equal status timestamps.
+    matched.sort_by(|a, b| b.0.cmp(&a.0));
     let total = matched.len();
-    let page: Vec<Value> = matched.into_iter().skip(offset).take(page_size).collect();
+    let page: Vec<Value> = matched
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
+        .map(|(_, task)| task)
+        .collect();
     let next = if offset + page.len() < total {
         format!("p{}", offset + page.len())
     } else {
@@ -1703,4 +1783,39 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         root,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::parse_iso;
+
+    #[test]
+    fn parses_offsets_and_fractional_seconds_as_exact_instants() {
+        let utc = parse_iso("2026-12-08T03:07:04.123456789Z").unwrap();
+        assert_eq!(parse_iso("2026-12-08T08:37:04.123456789+05:30"), Some(utc));
+        assert_eq!(parse_iso("2026-12-07T20:07:04.123456789-07:00"), Some(utc));
+        assert_eq!(parse_iso("2026-12-08T03:07:04.123456790Z"), Some(utc + 1));
+        assert_eq!(parse_iso("2026-02-29T03:07:04Z"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04.1234567890Z"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04.Z"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04+01:+1"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04+01:-1"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04+1:00"), None);
+        assert_eq!(parse_iso("2026-12-08T03:07:04-+1:00"), None);
+        assert_eq!(
+            parse_iso("0001-01-01T00:00:00Z"),
+            Some(-62_135_596_800i128 * 1_000_000_000)
+        );
+        assert_eq!(
+            parse_iso("9999-12-31T23:59:59Z"),
+            Some(253_402_300_799i128 * 1_000_000_000)
+        );
+        assert_eq!(parse_iso("0001-01-01T00:00:00+00:01"), None);
+        assert_eq!(parse_iso("9999-12-31T23:59:59-00:01"), None);
+        assert_eq!(
+            parse_iso("0000-12-31T23:59:00-00:01"),
+            Some(-62_135_596_800i128 * 1_000_000_000)
+        );
+        assert_eq!(parse_iso("0000-12-31T23:59:00Z"), None);
+    }
 }
