@@ -364,7 +364,14 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     .await;
     let mut s = Setup::new(d.path(), &fake.url);
     let t = start_with(&mut s, "").await;
-    let a = send_text(&t, "first", None).await;
+    let mut numeric_role_message = user_msg("first");
+    numeric_role_message["role"] = json!(1);
+    let (status, response) = t
+        .rpc("SendMessage", json!({"message": numeric_role_message}))
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert!(response["result"]["task"].is_object(), "{response}");
+    let a = response["result"]["task"].clone();
     let ctx_a = a["contextId"].as_str().unwrap().to_string();
     let a2 = send_text(&t, "second", Some(&ctx_a)).await;
     assert_eq!(
@@ -416,6 +423,9 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     assert_eq!(r["totalSize"], 3, "{l}");
     assert_eq!(r["nextPageToken"], "");
     assert_eq!(r["pageSize"], 50);
+
+    let (_, numeric_state) = t.rpc("ListTasks", json!({"status": 3})).await;
+    assert_eq!(numeric_state["result"]["totalSize"], 3, "{numeric_state}");
     assert!(
         r["tasks"][0].get("artifacts").is_none(),
         "artifacts off by default"
@@ -455,6 +465,91 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
         let (_, e) = t.rpc("ListTasks", bad.clone()).await;
         assert_eq!(code(&e), -32602, "{bad}: {e}");
     }
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn numeric_list_task_states_match_named_completed_and_failed_filters() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("completed"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    s.limits = "max_context_bytes = 2000";
+    let t = start_with(&mut s, "").await;
+
+    let completed = send_text(&t, "complete this", None).await;
+    assert_eq!(completed["status"]["state"], "TASK_STATE_COMPLETED");
+    let (status, failed_response) = t
+        .rpc(
+            "SendMessage",
+            json!({"message": user_msg(&"x".repeat(5000))}),
+        )
+        .await;
+    assert_eq!(status, 200, "{failed_response}");
+    let failed = failed_response["result"]["task"].clone();
+    assert_eq!(
+        failed["status"]["state"], "TASK_STATE_FAILED",
+        "{failed_response}"
+    );
+
+    for (number, name, expected_id) in [
+        (3, "TASK_STATE_COMPLETED", completed["id"].clone()),
+        (4, "TASK_STATE_FAILED", failed["id"].clone()),
+    ] {
+        let (_, numeric) = t.rpc("ListTasks", json!({"status": number})).await;
+        let (_, named) = t.rpc("ListTasks", json!({"status": name})).await;
+        assert_eq!(
+            numeric["result"]["tasks"][0]["id"], expected_id,
+            "{numeric}"
+        );
+        assert_eq!(
+            numeric["result"]["tasks"], named["result"]["tasks"],
+            "{name}"
+        );
+    }
+
+    for (number, name) in [
+        (0, "TASK_STATE_UNSPECIFIED"),
+        (1, "TASK_STATE_SUBMITTED"),
+        (2, "TASK_STATE_WORKING"),
+        (5, "TASK_STATE_CANCELED"),
+        (6, "TASK_STATE_INPUT_REQUIRED"),
+        (7, "TASK_STATE_REJECTED"),
+        (8, "TASK_STATE_AUTH_REQUIRED"),
+    ] {
+        let (_, numeric) = t.rpc("ListTasks", json!({"status": number})).await;
+        let (_, named) = t.rpc("ListTasks", json!({"status": name})).await;
+        if number == 0 {
+            assert_eq!(
+                numeric["result"]["tasks"], named["result"]["tasks"],
+                "{name}"
+            );
+        } else {
+            assert_eq!(numeric["result"]["tasks"], json!([]), "{number}: {numeric}");
+            assert_eq!(
+                numeric["result"]["tasks"], named["result"]["tasks"],
+                "{name}"
+            );
+        }
+    }
+    let (_, null_status) = t.rpc("ListTasks", json!({"status": null})).await;
+    let (_, no_status) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(null_status["result"]["tasks"], no_status["result"]["tasks"]);
+
+    let (_, invalid_status) = t.rpc("ListTasks", json!({"status": 9})).await;
+    assert_eq!(
+        invalid_status["error"],
+        json!({
+            "code": -32602,
+            "message": "invalid numeric status value `9`",
+            "data": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "INVALID_PARAMS",
+                "domain": "a2a-protocol.org",
+                "metadata": {}
+            }]
+        }),
+        "{invalid_status}"
+    );
     t.srv.shutdown().await;
 }
 
