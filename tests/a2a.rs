@@ -354,6 +354,194 @@ async fn send_text(t: &T, text: &str, ctx: Option<&str>) -> Value {
 }
 
 #[tokio::test]
+async fn list_tasks_timestamp_filter_accepts_offsets_and_compares_full_precision() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("done"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let task = send_text(&t, "timestamp filter", None).await;
+    let stamp = task["status"]["timestamp"].as_str().unwrap();
+    let offset = format!("{}+00:00", stamp.trim_end_matches('Z'));
+    let minus_zero = format!("{}-00:00", stamp.trim_end_matches('Z'));
+    for threshold in [stamp.to_string(), offset, minus_zero] {
+        let (_, listed) = t
+            .rpc(
+                "ListTasks",
+                json!({"status":"TASK_STATE_COMPLETED", "statusTimestampAfter":threshold}),
+            )
+            .await;
+        assert_eq!(listed["result"]["totalSize"], 1, "{threshold}: {listed}");
+        assert_eq!(listed["result"]["tasks"][0]["id"], task["id"]);
+    }
+    let (_, later) = t.rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED", "statusTimestampAfter":format!("{}001Z", stamp.trim_end_matches('Z'))})).await;
+    assert_eq!(later["result"]["totalSize"], 0, "{later}");
+    let (_, empty_fraction) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "statusTimestampAfter":format!("{}.Z", stamp.trim_end_matches('Z'))}),
+        )
+        .await;
+    assert_eq!(
+        reason(&empty_fraction),
+        "INVALID_PARAMS",
+        "{empty_fraction}"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_orders_by_latest_status_timestamp_not_start_order() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(format!("GATE:a\n{}", text_body("A done later"))),
+        ok(text_body("B done first")),
+    ])
+    .await;
+    fake.arm("a");
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let (st, response) = t
+        .rpc(
+            "SendMessage",
+            json!({"message":user_msg("task A"), "configuration":{"returnImmediately":true}}),
+        )
+        .await;
+    assert_eq!(st, 200, "{response}");
+    let a = response["result"]["task"].clone();
+    assert_eq!(a["status"]["state"], "TASK_STATE_WORKING", "{response}");
+    // The fake logs A's request in the same step that reserves A's held reply,
+    // so one logged request proves A (not B) took the gated step.
+    for _ in 0..100 {
+        if !fake.requests.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !fake.requests.lock().unwrap().is_empty(),
+        "A's provider request must reach the fake before B is sent"
+    );
+    let b = send_text(&t, "task B", None).await;
+    assert_eq!(b["status"]["state"], "TASK_STATE_COMPLETED");
+    let (_, b_readback) = t.rpc("GetTask", json!({"id":b["id"]})).await;
+    let b = b_readback["result"].clone();
+    assert_eq!(b["status"]["state"], "TASK_STATE_COMPLETED", "{b_readback}");
+    // B is complete; releasing A's held reply makes A's status strictly later.
+    // Status timestamps have millisecond granularity, so wait past one
+    // millisecond boundary before releasing A (a floor, not a race budget).
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fake.release("a");
+    let mut final_a = Value::Null;
+    for _ in 0..50 {
+        let (_, read) = t.rpc("GetTask", json!({"id":a["id"]})).await;
+        final_a = read["result"].clone();
+        if final_a["status"]["state"] == "TASK_STATE_COMPLETED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        final_a["status"]["state"], "TASK_STATE_COMPLETED",
+        "{final_a}"
+    );
+    assert!(
+        final_a["status"]["timestamp"].as_str() > b["status"]["timestamp"].as_str(),
+        "A must finish later: A={final_a}, B={b}"
+    );
+    let (_, listed) = t
+        .rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED"}))
+        .await;
+    assert_eq!(listed["result"]["tasks"][0]["id"], a["id"], "{listed}");
+    assert_eq!(listed["result"]["tasks"][1]["id"], b["id"], "{listed}");
+    assert_eq!(listed["result"]["totalSize"], 2);
+    let (_, page1) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1}),
+        )
+        .await;
+    assert_eq!(page1["result"]["tasks"][0]["id"], a["id"], "{page1}");
+    let token = page1["result"]["nextPageToken"].as_str().unwrap();
+    let (_, page2) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1, "pageToken":token}),
+        )
+        .await;
+    assert_eq!(page2["result"]["tasks"][0]["id"], b["id"], "{page2}");
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        2,
+        "reads must not dispatch provider calls"
+    );
+    t.srv.shutdown().await;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "list_tasks_fresh_process_readback_helper",
+            "--nocapture",
+        ])
+        .envs(std::env::vars())
+        .env("A2A_LISTTASKS_CHILD_CONFIG", s.config_path())
+        .env("A2A_LISTTASKS_CHILD_HOME", s.home())
+        .env("A2A_LISTTASKS_CHILD_TOKEN", &t.token)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fresh-process helper failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let marker = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("A2A_CHILD_LIST="))
+        .expect("fresh process did not return its ListTasks response");
+    let reread: Value = serde_json::from_str(marker).unwrap();
+    assert_eq!(
+        reread["result"]["tasks"][0]["id"], a["id"],
+        "fresh server state: {reread}"
+    );
+    assert_eq!(
+        reread["result"]["tasks"][1]["id"], b["id"],
+        "fresh server state: {reread}"
+    );
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        2,
+        "fresh-process list must not dispatch provider calls"
+    );
+}
+
+#[tokio::test]
+async fn list_tasks_fresh_process_readback_helper() {
+    let Ok(config_path) = std::env::var("A2A_LISTTASKS_CHILD_CONFIG") else {
+        return;
+    };
+    let loaded =
+        soulsteads_harness::config::Config::load(std::path::Path::new(&config_path)).unwrap();
+    let home = std::path::PathBuf::from(std::env::var("A2A_LISTTASKS_CHILD_HOME").unwrap());
+    let token = std::env::var("A2A_LISTTASKS_CHILD_TOKEN").unwrap();
+    let srv = a2a::start(loaded, home).await.unwrap();
+    let body = json!({"jsonrpc":"2.0", "id":1, "method":"ListTasks", "params":{"status":"TASK_STATE_COMPLETED"}});
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/a2a", srv.local_addr()))
+        .header("content-type", "application/json")
+        .header("a2a-version", "1.0")
+        .header("authorization", format!("Bearer {token}"))
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    println!("A2A_CHILD_LIST={response}");
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
