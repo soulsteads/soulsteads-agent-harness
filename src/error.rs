@@ -146,6 +146,8 @@ pub enum HarnessError {
     },
 }
 
+pub(crate) const ROUTER_ADMISSION_RATE_LIMIT: &str = "router_admission_rate_limit";
+
 impl HarnessError {
     pub fn code(&self) -> &'static str {
         match self {
@@ -190,6 +192,15 @@ impl HarnessError {
     }
 
     pub fn to_json(&self) -> Value {
+        if matches!(
+            self,
+            Self::Provider {
+                kind: ROUTER_ADMISSION_RATE_LIMIT,
+                ..
+            }
+        ) {
+            return json!({"type": "error", "code": "provider_rate_limited", "message": "The model router rate limit was reached. Please try again shortly."});
+        }
         json!({"type": "error", "code": self.code(), "message": self.to_string()})
     }
 

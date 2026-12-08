@@ -112,6 +112,23 @@ pub struct Capabilities {
 /// keeps it higher-ranked over the fragment's lifetime).
 pub type OnText<'a> = dyn Fn(&str) + Send + Sync + 'a;
 
+// The engine scopes this to a single provider future. No retry metadata escapes
+// into public diagnostics or another in-flight request.
+tokio::task_local! {
+    static ROUTER_ADMISSION_DELAY: std::cell::Cell<Option<std::time::Duration>>;
+}
+
+pub(crate) async fn capture_router_admission_delay<T>(
+    attempt: impl std::future::Future<Output = T>,
+) -> (T, Option<std::time::Duration>) {
+    ROUTER_ADMISSION_DELAY
+        .scope(std::cell::Cell::new(None), async {
+            let result = attempt.await;
+            (result, ROUTER_ADMISSION_DELAY.with(std::cell::Cell::take))
+        })
+        .await
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;

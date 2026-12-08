@@ -326,7 +326,101 @@ async fn initialize_reports_honest_capabilities_and_no_auth() {
 }
 
 #[tokio::test]
-async fn prompt_with_tool_call_streams_updates_and_permission_allow() {
+async fn router_rate_limit_retries_same_model_request_after_tool() {
+    let d = tempfile::tempdir().unwrap();
+    let limited = common::Step {
+        delay_ms: 0,
+        status: 429,
+        body: json!({"error":{"code":"rate_limit_exceeded"}}).to_string(),
+    };
+    let srv = common::start_with_reply_headers(vec![
+        (ok(calls_body(&[("c1", "write_file", WRITE)])), ""),
+        (
+            limited,
+            "Retry-After: 1\r\nx-soulsteads-admission: rate-limit\r\n",
+        ),
+        (ok(text_body("all done")), ""),
+    ])
+    .await;
+    let s = setup_ask(d.path(), &srv.url);
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            let r = prompt(&cx, &sid, text("write a.txt")).await?;
+            assert_eq!(r.stop_reason, s::StopReason::EndTurn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], requests[2]);
+    assert!(requests[1].contains("\"role\":\"tool\""));
+}
+
+#[tokio::test]
+async fn router_rate_limit_without_reserved_marker_is_not_retried() {
+    let d = tempfile::tempdir().unwrap();
+    let limited = common::Step {
+        delay_ms: 0,
+        status: 429,
+        body: json!({"error":{"code":"rate_limit_exceeded"}}).to_string(),
+    };
+    let srv = common::start_with_reply_headers(vec![
+        (limited, "Retry-After: 1\r\n"),
+        (ok(text_body("unexpected retry")), ""),
+    ])
+    .await;
+    let s = setup_ask(d.path(), &srv.url);
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            assert!(prompt(&cx, &sid, text("say hello")).await.is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn router_rate_limit_beyond_turn_deadline_is_actionable() {
+    let d = tempfile::tempdir().unwrap();
+    let limited = common::Step {
+        delay_ms: 0,
+        status: 429,
+        body: json!({"error":{"code":"rate_limit_exceeded"}}).to_string(),
+    };
+    let srv = common::start_with_reply_headers(vec![(
+        limited,
+        "Retry-After: 5\r\nx-soulsteads-admission: rate-limit\r\n",
+    )])
+    .await;
+    let mut s = setup_ask(d.path(), &srv.url);
+    s.limits = "deadline_secs = 2";
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            let error = prompt(&cx, &sid, text("say hello")).await.unwrap_err();
+            assert_eq!(
+                error.data.as_ref().unwrap()["error"]["code"],
+                "provider_rate_limited"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn prompt_with_tool_call_streams_updates_and_permission_allows_write() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
         ok(calls_body(&[("c1", "write_file", WRITE)])),

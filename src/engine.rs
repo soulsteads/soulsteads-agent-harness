@@ -1772,7 +1772,19 @@ impl Engine {
                                         status: "started".into(),
                                     })?;
                                 }
-                                let response = self.provider.complete_streaming(&mreq, &on_text).await;
+                                let (response, delay) = crate::provider::capture_router_admission_delay(
+                                    self.provider.complete_streaming(&mreq, &on_text),
+                                ).await;
+                                // The marked 429 rejected admission before dispatch. Retry only
+                                // the same model request, never the tools.
+                                let response = match (response, delay) {
+                                    (Err(HarnessError::Provider { kind: crate::error::ROUTER_ADMISSION_RATE_LIMIT, .. }), Some(delay))
+                                        if delay < deadline.saturating_duration_since(Instant::now()) => {
+                                            tokio::time::sleep(delay).await;
+                                            self.provider.complete_streaming(&mreq, &on_text).await
+                                        }
+                                    (response, _) => response,
+                                };
                                 if let Some(b) = &budget {
                                     b.append(&Record::ProviderDispatch {
                                         session_id: ctx.session_id.clone(),
