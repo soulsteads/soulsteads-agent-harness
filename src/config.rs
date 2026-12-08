@@ -709,6 +709,9 @@ impl Default for SkillsConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AcpConfig {
+    /// Additional model IDs the ACP client may select on the configured provider.
+    #[serde(default)]
+    pub model_choices: Vec<String>,
     /// Whether an ACP client may supply MCP servers on `session/new` /
     /// `session/load`. Default `deny`: ACP v1 says agents MUST support stdio MCP
     /// servers, but accepting them lets the client make this process run
@@ -1512,8 +1515,12 @@ impl ProviderConfig {
     }
 
     pub fn resolve_model(&self) -> Result<String, HarnessError> {
+        self.resolve_model_id().map(str::to_owned)
+    }
+
+    pub(crate) fn resolve_model_id(&self) -> Result<&str, HarnessError> {
         match self.model.as_deref().map(str::trim) {
-            Some(m) if !m.is_empty() => Ok(m.to_string()),
+            Some(m) if !m.is_empty() => Ok(m),
             _ => Err(HarnessError::MissingModel),
         }
     }

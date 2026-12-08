@@ -187,6 +187,113 @@ fn tool_statuses(ups: &[s::SessionUpdate]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn acp_model_selection_uses_only_configured_choices_and_is_session_local() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(text_body("one")),
+        ok(text_body("two")),
+        ok(text_body("three")),
+        ok(text_body("four")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.model = " default-model ";
+    let default_model = "default-model";
+    let cfg = setup.config_path();
+    std::fs::write(
+        &cfg,
+        format!("{}\n[acp]\nmodel_choices = [\"alternate\"]\n", setup.toml()),
+    )
+    .unwrap();
+    let transport = AcpAgent::new(AcpAgentConfig::new(BIN).args([
+        "--config".to_string(),
+        cfg.display().to_string(),
+        "--home".to_string(),
+        setup.home().display().to_string(),
+        "acp".to_string(),
+    ]));
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport, async |cx| {
+            init(&cx).await;
+            let r = cx
+                .send_request(s::NewSessionRequest::new(setup.workspace()))
+                .block_task()
+                .await?;
+            let wire = serde_json::to_value(&r).unwrap();
+            let model = &wire["configOptions"][0];
+            assert_eq!(model["id"], "model");
+            assert_eq!(model["category"], "model");
+
+            let sid = r.session_id.0.to_string();
+            prompt(&cx, &sid, text("first turn")).await?;
+            let invalid = cx
+                .send_request(s::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "not-allowed",
+                ))
+                .block_task()
+                .await;
+            assert!(invalid.is_err());
+            let selected = cx
+                .send_request(s::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "alternate",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                serde_json::to_value(selected).unwrap()["configOptions"][0]["currentValue"],
+                "alternate"
+            );
+            prompt(&cx, &sid, text("second turn")).await?;
+            let other = new_session(&cx, &setup.workspace()).await?;
+            prompt(&cx, &other, text("separate session")).await?;
+            let switched_back = cx
+                .send_request(s::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    default_model,
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                serde_json::to_value(switched_back).unwrap()["configOptions"][0]["currentValue"],
+                default_model
+            );
+            assert_eq!(model["currentValue"], default_model);
+            assert_eq!(model["options"].as_array().unwrap().len(), 2);
+            assert_eq!(model["options"][0]["value"], default_model);
+            assert_eq!(model["options"][1]["value"], "alternate");
+            prompt(&cx, &sid, text("back to the default")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap()["model"],
+        default_model
+    );
+    let switched = serde_json::from_str::<serde_json::Value>(&requests[1]).unwrap();
+    assert_eq!(switched["model"], "alternate");
+    assert!(
+        requests[1].contains("first turn"),
+        "switching must keep session history"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[2]).unwrap()["model"],
+        default_model
+    );
+    let returned = serde_json::from_str::<serde_json::Value>(&requests[3]).unwrap();
+    assert_eq!(returned["model"], default_model);
+    assert!(requests[3].contains("second turn"));
+}
+
+#[tokio::test]
 async fn initialize_reports_honest_capabilities_and_no_auth() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![]).await;
@@ -1196,7 +1303,11 @@ async fn client_mcp_switch_off_refuses_and_on_still_refuses_non_stdio_relative_a
             json!({"sessionId": sid, "cwd": s.workspace(), "mcpServers": ok_servers}),
         )
         .await;
-    assert_eq!(v["result"], json!({}), "same server set must resume: {v}");
+    assert!(v.get("error").is_none(), "same server set must resume: {v}");
+    let config = &v["result"]["configOptions"][0];
+    assert_eq!(config["id"], "model");
+    assert_eq!(config["currentValue"], s.model);
+    assert_eq!(config["options"].as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read_dir(notes).unwrap().count(), 0);
     assert!(srv.requests.lock().unwrap().is_empty());
 }

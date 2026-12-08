@@ -832,7 +832,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .and_then(Value::as_str)
             .ok_or_else(unsupported_part)?;
         if let Some(mt) = po.get("mediaType").and_then(Value::as_str) {
-            if mt != "text/plain" {
+            if !mt.eq_ignore_ascii_case("text/plain") {
                 return Err(unsupported_part());
             }
         }
@@ -883,11 +883,10 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         }
         if let Some(modes) = cfg.get("acceptedOutputModes").and_then(Value::as_array) {
             let ok = modes.is_empty()
-                || modes.iter().any(|m| {
-                    matches!(
-                        m.as_str(),
-                        Some("text/plain") | Some("text/*") | Some("*/*")
-                    )
+                || modes.iter().filter_map(Value::as_str).any(|mode| {
+                    mode.eq_ignore_ascii_case("text/plain")
+                        || mode.eq_ignore_ascii_case("text/*")
+                        || mode == "*/*"
                 });
             if !ok {
                 return Err(rerr(
@@ -1366,10 +1365,10 @@ fn task_state_filter(value: &Value) -> Result<Option<&str>, RpcErr> {
             0 => return Ok(None),
             1 => "TASK_STATE_SUBMITTED",
             2 => "TASK_STATE_WORKING",
-            3 => "TASK_STATE_INPUT_REQUIRED",
-            4 => "TASK_STATE_COMPLETED",
+            3 => "TASK_STATE_COMPLETED",
+            4 => "TASK_STATE_FAILED",
             5 => "TASK_STATE_CANCELED",
-            6 => "TASK_STATE_FAILED",
+            6 => "TASK_STATE_INPUT_REQUIRED",
             7 => "TASK_STATE_REJECTED",
             8 => "TASK_STATE_AUTH_REQUIRED",
             _ => return Err(invalid(format!("invalid numeric status value `{number}`"))),
@@ -1454,7 +1453,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
     };
     let history = opt_count(params, "historyLength")?;
     let want_state = match params.get("status") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => task_state_filter(value)?,
     };
     let want_ctx = params

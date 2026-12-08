@@ -392,6 +392,7 @@ fn build_engine_from(
         }
     }
     Ok(Engine {
+        session_identity_model: None,
         jobs: job_runner,
         delegation,
         provider,
