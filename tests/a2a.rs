@@ -1315,6 +1315,14 @@ async fn a_task_that_was_mid_run_at_restart_is_failed_never_completed_or_replaye
     let (_, g) = t.rpc("GetTask", json!({"id": run})).await;
     let st = &g["result"]["status"];
     assert_eq!(st["state"], "TASK_STATE_FAILED", "never COMPLETED: {g}");
+    assert_eq!(
+        g["result"]["history"][0]["messageId"],
+        format!("{run}-user")
+    );
+    assert_eq!(
+        g["result"]["history"][0]["parts"],
+        json!([{"text":"was working"}])
+    );
     let note = st["message"]["parts"][0]["text"].as_str().unwrap();
     assert!(
         note.contains("UNKNOWN") && note.contains("Nothing was replayed"),
@@ -2001,4 +2009,249 @@ async fn interrupted_agent_task_reads_do_not_block_resume() {
             assert_eq!(resumed.final_text.as_deref(), Some("Resumed."));
         }
     }
+}
+
+#[tokio::test]
+async fn sender_id_and_text_part_boundaries_survive_task_history() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("done")),
+        ok(text_body("continued")),
+        ok(text_body("control")),
+        ok(text_body("compat appended")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut setup, "").await;
+    let message_id = "sender-assigned-id-48-53";
+    let first = "Shelf Café: two notebooks.";
+    let second = "Shelf B: one notebook.";
+    let message = json!({"messageId":message_id,"role":"ROLE_USER","parts":[
+        {"text":first,"mediaType":"text/plain"},{"text":second,"mediaType":"text/plain"}
+    ]});
+    let (_, sent) = t.rpc("SendMessage", json!({"message":message})).await;
+    let task_id = sent["result"]["task"]["id"].as_str().unwrap().to_string();
+    let context = sent["result"]["task"]["contextId"].as_str().unwrap();
+    let journal_lines = std::fs::read_to_string(setup.session_path(context)).unwrap();
+    let user_record: Value = journal_lines
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|record: &Value| record["kind"] == "user_message")
+        .unwrap();
+    assert_eq!(user_record["a2a"]["message_id"], message_id);
+    assert_eq!(
+        user_record["a2a"]["text_part_boundaries"],
+        json!([{"start":0,"end":first.len()},{"start":first.len()+1,"end":first.len()+1+second.len()}])
+    );
+    assert_eq!(
+        user_record["a2a"].as_object().unwrap().len(),
+        2,
+        "only the approved A2A projection is persisted"
+    );
+    let expected = json!([{"text":first},{"text":second}]);
+    assert_eq!(
+        sent["result"]["task"]["history"][0]["messageId"],
+        message_id
+    );
+    assert_eq!(sent["result"]["task"]["history"][0]["parts"], expected);
+    let (_, got) = t
+        .rpc("GetTask", json!({"id":task_id,"historyLength":2}))
+        .await;
+    assert_eq!(got["result"]["history"][0]["messageId"], message_id);
+    assert_eq!(got["result"]["history"][0]["parts"], expected);
+    let (_, listed) = t
+        .rpc(
+            "ListTasks",
+            json!({"includeArtifacts":true,"historyLength":2}),
+        )
+        .await;
+    assert_eq!(
+        listed["result"]["tasks"][0]["history"][0]["messageId"],
+        message_id
+    );
+    assert_eq!(
+        listed["result"]["tasks"][0]["history"][0]["parts"],
+        expected
+    );
+    let followup_id = "sender-followup-id";
+    let mut followup = json!({"messageId":followup_id,"role":"ROLE_USER","parts":[{"text":"continue the same context"}]});
+    followup["contextId"] = json!(context);
+    let (_, followed) = t.rpc("SendMessage", json!({"message":followup})).await;
+    let followup_task = followed["result"]["task"]["id"].as_str().unwrap();
+    assert_eq!(
+        followed["result"]["task"]["history"][0]["messageId"],
+        followup_id
+    );
+    assert_eq!(
+        followed["result"]["task"]["history"][0]["parts"],
+        json!([{"text":"continue the same context"}])
+    );
+    let (_, follow_get) = t
+        .rpc("GetTask", json!({"id":followup_task,"historyLength":2}))
+        .await;
+    assert_eq!(follow_get["result"]["history"][0]["messageId"], followup_id);
+    let (_, follow_list) = t
+        .rpc(
+            "ListTasks",
+            json!({"contextId":context,"includeArtifacts":true,"historyLength":2}),
+        )
+        .await;
+    assert_eq!(
+        follow_list["result"]["tasks"][0]["history"][0]["messageId"],
+        followup_id
+    );
+    // When supplied by the compatibility qualification, exercise the exact
+    // unmodified-base CLI as a real reader and appender of the new record.
+    let mut compat_run_id = None;
+    if let Some(old_bin) = std::env::var_os("A2A_COMPAT_OLD_BIN") {
+        use std::process::Command;
+        let context = sent["result"]["task"]["contextId"].as_str().unwrap();
+        let journal = setup.session_path(context);
+        let before = std::fs::read(&journal).unwrap();
+        let config = d.path().join("compat.toml");
+        std::fs::write(&config, setup.toml()).unwrap();
+        let bin = std::path::PathBuf::from(old_bin);
+        let config_arg = config.to_string_lossy().into_owned();
+        let home_arg = setup.home().to_string_lossy().into_owned();
+        let context_arg = context.to_string();
+        let read_bin = bin.clone();
+        let read_args = vec![
+            "--config".to_string(),
+            config_arg.clone(),
+            "--home".to_string(),
+            home_arg.clone(),
+            "show".to_string(),
+            context_arg.clone(),
+        ];
+        let read =
+            tokio::task::spawn_blocking(move || Command::new(read_bin).args(read_args).output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            read.status.success(),
+            "old CLI read failed: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        let readback: Value = serde_json::from_slice(&read.stdout).unwrap();
+        assert_eq!(
+            readback["status"], "completed",
+            "old CLI did not admit the new journal: {readback}"
+        );
+        assert!(
+            readback["records"].as_u64().unwrap() >= 7,
+            "old CLI readback omitted the journal records: {readback}"
+        );
+        let append_bin = bin;
+        let append_args = vec![
+            "--config".to_string(),
+            config_arg,
+            "--home".to_string(),
+            home_arg,
+            "run".to_string(),
+            "--session".to_string(),
+            context_arg,
+            "compatibility append".to_string(),
+        ];
+        let append = tokio::task::spawn_blocking(move || {
+            Command::new(append_bin).args(append_args).output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            append.status.success(),
+            "old CLI append failed: {}",
+            String::from_utf8_lossy(&append.stderr)
+        );
+        compat_run_id = String::from_utf8_lossy(&append.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|event| event["run_id"].as_str().map(str::to_owned));
+        assert!(
+            compat_run_id.is_some(),
+            "old CLI did not report its appended run: {}",
+            String::from_utf8_lossy(&append.stdout)
+        );
+        let after = std::fs::read(&journal).unwrap();
+        assert!(
+            after.starts_with(&before),
+            "old reader/writer rewrote bytes already present"
+        );
+        assert!(
+            after.len() > before.len(),
+            "old CLI did not append a record"
+        );
+    }
+    let control = send_text(&t, &format!("{first}\n{second}"), None).await;
+    assert_ne!(control["id"], task_id);
+    let expected_calls = if std::env::var_os("A2A_COMPAT_OLD_BIN").is_some() {
+        4
+    } else {
+        3
+    };
+    assert_eq!(fake.requests.lock().unwrap().len(), expected_calls);
+    t.srv.shutdown().await;
+    let restarted = start_with(&mut setup, "").await;
+    let (_, reopened) = restarted
+        .rpc("GetTask", json!({"id": task_id, "historyLength": 2}))
+        .await;
+    assert_eq!(reopened["result"]["history"][0]["messageId"], message_id);
+    assert_eq!(reopened["result"]["history"][0]["parts"], expected);
+    if let Some(run_id) = compat_run_id {
+        let (_, old_appended) = restarted
+            .rpc("GetTask", json!({"id":run_id,"historyLength":2}))
+            .await;
+        assert_eq!(
+            old_appended["result"]["history"][0]["messageId"],
+            format!("{run_id}-user")
+        );
+        assert_eq!(
+            old_appended["result"]["history"][0]["parts"],
+            json!([{"text":"compatibility append"}])
+        );
+    }
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        expected_calls,
+        "restart/readback made no provider calls"
+    );
+    restarted.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2a_history_distinguishes_two_parts_from_newline_equivalent_text() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("done")), ok(text_body("done"))]).await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut setup, "").await;
+    let first = "Shelf Café: two notebooks.";
+    let second = "Shelf B: one notebook.";
+    let message = |id: &str, parts: Value| json!({"message":{"messageId":id,"role":"ROLE_USER","parts":parts}});
+    let (_, two) = t
+        .rpc(
+            "SendMessage",
+            message("two-parts", json!([{"text":first},{"text":second}])),
+        )
+        .await;
+    let (_, one) = t
+        .rpc(
+            "SendMessage",
+            message("one-part", json!([{"text":format!("{first}\n{second}")}])),
+        )
+        .await;
+    assert_eq!(
+        two["result"]["task"]["history"][0]["parts"],
+        json!([{"text":first},{"text":second}])
+    );
+    assert_eq!(
+        one["result"]["task"]["history"][0]["parts"],
+        json!([{"text":format!("{first}\n{second}")} ])
+    );
+    assert_ne!(
+        two["result"]["task"]["history"][0]["parts"],
+        one["result"]["task"]["history"][0]["parts"]
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    t.srv.shutdown().await;
 }

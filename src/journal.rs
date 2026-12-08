@@ -74,6 +74,23 @@ pub struct ContextLimit {
     pub remedy: String,
 }
 
+/// A2A-only information needed to reconstruct the submitted user message.
+/// Byte ranges refer to the existing journaled `content`; no request JSON or
+/// duplicate message text is retained.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aUserMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_part_boundaries: Vec<A2aTextPartBoundary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aTextPartBoundary {
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
@@ -302,6 +319,10 @@ pub enum Record {
     UserMessage {
         run_id: String,
         content: String,
+        /// Minimal A2A history projection; absent for ordinary CLI/ACP runs and
+        /// legacy records. Contains no raw request envelope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        a2a: Option<A2aUserMessage>,
         /// Attached images (references only; the bytes are in the session's image
         /// sidecar). Omitted when empty so records written before images existed
         /// re-serialize byte-identically.

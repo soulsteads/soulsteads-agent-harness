@@ -497,7 +497,7 @@ fn build_task(
     with_artifacts: bool,
 ) -> Option<Value> {
     let mut started = None;
-    let mut user = None;
+    let mut user: Option<(String, Option<crate::journal::A2aUserMessage>)> = None;
     let mut final_text: Option<String> = None;
     let mut fin: Option<(u128, String, Option<String>)> = None;
     let mut diag: Option<crate::provider::ProviderDiagnostic> = None;
@@ -507,8 +507,11 @@ fn build_task(
         match r {
             Record::RunStarted { run_id, .. } if run_id == task_id => started = Some(*ts),
             Record::UserMessage {
-                run_id, content, ..
-            } if run_id == task_id => user = Some(content.clone()),
+                run_id,
+                content,
+                a2a,
+                ..
+            } if run_id == task_id => user = Some((content.clone(), a2a.clone())),
             Record::AssistantMessage {
                 run_id,
                 content,
@@ -639,10 +642,36 @@ fn build_task(
         }
     }
     let mut hist = vec![];
-    if let Some(u) = user {
+    if let Some((u, a2a)) = user {
+        let parts = a2a
+            .as_ref()
+            .and_then(|m| {
+                let spans = &m.text_part_boundaries;
+                if spans.is_empty()
+                    || spans.iter().any(|span| {
+                        span.start > span.end
+                            || span.end > u.len()
+                            || !u.is_char_boundary(span.start)
+                            || !u.is_char_boundary(span.end)
+                    })
+                {
+                    return None;
+                }
+                Some(Value::Array(
+                    spans
+                        .iter()
+                        .map(|span| json!({"text": &u[span.start..span.end]}))
+                        .collect(),
+                ))
+            })
+            .unwrap_or_else(|| json!([{"text": u}]));
+        let message_id = a2a
+            .as_ref()
+            .and_then(|m| m.message_id.clone())
+            .unwrap_or_else(|| format!("{task_id}-user"));
         hist.push(
-            json!({"messageId": format!("{task_id}-user"), "contextId": ctx, "taskId": task_id,
-            "role": "ROLE_USER", "parts": [{"text": u}]}),
+            json!({"messageId": message_id, "contextId": ctx, "taskId": task_id,
+            "role": "ROLE_USER", "parts": parts}),
         );
     }
     if let Some(t) = &final_text {
@@ -770,6 +799,7 @@ fn refused(e: &HarnessError) -> RpcErr {
 
 struct SendReq {
     text: String,
+    a2a_user_message: crate::journal::A2aUserMessage,
     context_id: Option<String>,
     task_id: Option<String>,
     return_immediately: bool,
@@ -817,6 +847,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         )
     };
     let mut text = String::new();
+    let mut text_part_boundaries = Vec::with_capacity(parts.len());
     for p in parts {
         let po = p
             .as_object()
@@ -839,7 +870,12 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         if !text.is_empty() {
             text.push('\n');
         }
+        let start = text.len();
         text.push_str(t);
+        text_part_boundaries.push(crate::journal::A2aTextPartBoundary {
+            start,
+            end: text.len(),
+        });
     }
     let role_is_user = match m.get("role") {
         Some(Value::String(role)) => role == "ROLE_USER",
@@ -912,6 +948,13 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
     let cfg = params.get("configuration");
     Ok(SendReq {
         text,
+        a2a_user_message: crate::journal::A2aUserMessage {
+            message_id: m
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            text_part_boundaries,
+        },
         context_id: opt("contextId"),
         task_id: opt("taskId"),
         return_immediately: cfg
@@ -1116,6 +1159,7 @@ async fn execute(
     st: Arc<State>,
     entry: Arc<Entry>,
     text: String,
+    a2a_user_message: crate::journal::A2aUserMessage,
     started: oneshot::Sender<String>,
 ) -> Result<RunOutcome, HarnessError> {
     let sink = Arc::new(EntrySink {
@@ -1157,12 +1201,18 @@ async fn execute(
         if entry.fresh {
             engine.policy.limits.auto_compact_bytes = 0;
             engine
-                .run_new_session(entry.context_id.clone(), mk(None), entry.cancel.clone())
+                .run_a2a_new_session(
+                    entry.context_id.clone(),
+                    mk(None),
+                    a2a_user_message,
+                    entry.cancel.clone(),
+                )
                 .await
         } else {
             engine
-                .run_without_auto_compaction(
+                .run_a2a_without_auto_compaction(
                     mk(Some(entry.context_id.clone())),
+                    a2a_user_message,
                     entry.cancel.clone(),
                 )
                 .await
@@ -1301,11 +1351,16 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
         r.active_by_context.insert(ctx.clone(), entry.clone());
     }
     {
-        let (st2, e2, text) = (st.clone(), entry.clone(), req.text.clone());
+        let (st2, e2, text, a2a_user_message) = (
+            st.clone(),
+            entry.clone(),
+            req.text.clone(),
+            req.a2a_user_message.clone(),
+        );
         let mut runs = st.runs.lock().unwrap();
         while runs.try_join_next().is_some() {}
         runs.spawn(async move {
-            let r = execute(st2.clone(), e2.clone(), text, started_tx).await;
+            let r = execute(st2.clone(), e2.clone(), text, a2a_user_message, started_tx).await;
             let task = {
                 // the task id is whatever the sink registered for this entry
                 let reg = st2.reg.lock().unwrap();
