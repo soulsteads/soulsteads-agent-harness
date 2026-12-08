@@ -152,6 +152,8 @@ async fn streaming_uses_only_choice_zero_even_when_choices_are_interleaved() {
         json!({"model":"fake-served","choices":[{"index":1,"delta":{"content":"is brewing."},"finish_reason":null}]}),
         json!({"model":"fake-served","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
         json!({"model":"fake-served","choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"","tool_calls":[]},"finish_reason":"stop"}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":""}]}),
         json!({"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":5}}),
     ])), ok(sse(&[chunk(json!({"content":"Read back."}), Some("stop"))]))]).await;
     let s = streaming_setup(d.path(), &srv.url);
@@ -171,6 +173,14 @@ async fn streaming_uses_only_choice_zero_even_when_choices_are_interleaved() {
         })
         .collect();
     assert_eq!(deltas, vec!["Tea ", "is ready."]);
+    assert!(sink.events().iter().any(|e| matches!(
+        e.event,
+        Event::ModelResponse {
+            prompt_tokens: Some(11),
+            completion_tokens: Some(5),
+            ..
+        }
+    )));
     let saved = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
     let assistant: Vec<_> = saved
         .lines()
@@ -237,6 +247,70 @@ async fn mixed_choice_indices_in_a_chunk_fail_before_emitting_text() {
     let o = run(&e, "give a status", None).await;
     assert_eq!(o.status, RunStatus::Completed);
     assert_eq!(o.final_text.as_deref(), Some("Unindexed."));
+}
+
+#[tokio::test]
+async fn duplicate_choice_indices_fail_before_emitting_text() {
+    for duplicate in [0, 1] {
+        assert_invalid_choice_stream(
+            &[
+                json!({"choices":[
+                    {"index":duplicate,"delta":{"content":"Ambiguous."},"finish_reason":"stop"},
+                    {"index":duplicate,"delta":{}},
+                ]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ],
+            &[],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn selected_choice_cannot_change_after_its_finish_reason() {
+    for next in [
+        json!({"index":0,"delta":{},"finish_reason":"stop"}),
+        json!({"index":0,"delta":{"content":"Trailing text."}}),
+        json!({"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","function":{"name":"unregistered_tool","arguments":"{}"}}]}}),
+    ] {
+        assert_invalid_choice_stream(&[
+            json!({"choices":[{"index":0,"delta":{"content":"Initial text."},"finish_reason":"length"}]}),
+            json!({"choices":[next]}),
+        ], &["Initial text."]).await;
+    }
+}
+
+async fn assert_invalid_choice_stream(chunks: &[serde_json::Value], expected_deltas: &[&str]) {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(sse(chunks))]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, sink) = engine_from(&p, &s);
+    let o = run(&e, "status", None).await;
+    assert_eq!(o.status, RunStatus::Failed, "{o:?}");
+    assert!(o.final_text.is_none());
+    let deltas: Vec<_> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match &event.event {
+            Event::AssistantDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, expected_deltas);
+    let raw = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!records.iter().any(|r| r["kind"] == "assistant_message"));
+    let dg = &records
+        .iter()
+        .find(|r| r["kind"] == "run_finished")
+        .unwrap()["provider_failure"];
+    assert_eq!(dg["stage"], "stream_parse");
+    assert_eq!(dg["kind"], "malformed_response");
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

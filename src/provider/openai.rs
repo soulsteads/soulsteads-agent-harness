@@ -575,17 +575,32 @@ async fn read_sse_inner(
         let unindexed_singleton =
             choices.len() == 1 && choices[0].is_object() && choices[0].get("index").is_none();
         let indexed = !unindexed_singleton;
-        if indexed
-            && !choices
-                .iter()
-                .all(|choice| choice.get("index").and_then(Value::as_u64).is_some())
-        {
-            return Err(HarnessError::provider_at(
-                "stream_parse",
-                "malformed_response",
-                "expected an unsigned index for each choice in an indexed stream chunk",
-            ));
-        }
+        let choice = if indexed {
+            let mut seen = std::collections::HashSet::new();
+            let mut selected = None;
+            for choice in choices {
+                let index = choice.get("index").and_then(Value::as_u64).ok_or_else(|| {
+                    HarnessError::provider_at(
+                        "stream_parse",
+                        "malformed_response",
+                        "expected an unsigned index for each choice in an indexed stream chunk",
+                    )
+                })?;
+                if !seen.insert(index) {
+                    return Err(HarnessError::provider_at(
+                        "stream_parse",
+                        "malformed_response",
+                        "duplicate choice index in stream chunk",
+                    ));
+                }
+                if index == 0 {
+                    selected = Some(choice);
+                }
+            }
+            selected
+        } else {
+            choices.first()
+        };
         if indexed_choices.is_some_and(|previous| previous != indexed) {
             return Err(HarnessError::provider_at(
                 "stream_parse",
@@ -594,16 +609,47 @@ async fn read_sse_inner(
             ));
         }
         indexed_choices = Some(indexed);
-        let choice = if indexed {
-            choices
-                .iter()
-                .find(|c| c.get("index").and_then(Value::as_u64) == Some(0))
-        } else {
-            choices.first()
-        };
         let Some(choice) = choice else {
             return Ok(false);
         };
+        if let Some(previous) = finish.as_deref() {
+            if choice.get("finish_reason").is_some_and(|reason| {
+                !reason.is_null()
+                    && reason
+                        .as_str()
+                        .is_none_or(|s| !s.is_empty() && s != previous)
+            }) {
+                return Err(HarnessError::provider_at(
+                    "stream_parse",
+                    "malformed_response",
+                    "selected choice changed its finish reason",
+                ));
+            }
+            // Some peers send an empty delta or repeat the same finish reason.
+            // Ignore those no-ops, but never add to a finished choice.
+            let has_delta = choice.get("delta").is_some_and(|delta| match delta {
+                Value::Null => false,
+                Value::Object(fields) => {
+                    fields
+                        .iter()
+                        .any(|(key, value)| match (key.as_str(), value) {
+                            (_, Value::Null) => false,
+                            ("content", Value::String(text)) => !text.is_empty(),
+                            ("tool_calls", Value::Array(calls)) => !calls.is_empty(),
+                            _ => true,
+                        })
+                }
+                _ => true,
+            });
+            if has_delta {
+                return Err(HarnessError::provider_at(
+                    "stream_parse",
+                    "malformed_response",
+                    "selected choice sent a delta after its finish reason",
+                ));
+            }
+            return Ok(false);
+        }
         if let Some(f) = choice
             .get("finish_reason")
             .and_then(Value::as_str)
