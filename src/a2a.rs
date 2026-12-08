@@ -903,6 +903,10 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .map(str::to_string)
     };
     let cfg = params.get("configuration");
+    let history = history_length(
+        cfg.and_then(|configuration| configuration.get("historyLength")),
+        "configuration.historyLength",
+    )?;
     Ok(SendReq {
         text,
         context_id: opt("contextId"),
@@ -911,10 +915,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .and_then(|c| c.get("returnImmediately"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        history: cfg
-            .and_then(|c| c.get("historyLength"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize),
+        history,
     })
 }
 
@@ -1341,6 +1342,36 @@ const TASK_STATES: [&str; 9] = [
     "TASK_STATE_REJECTED",
 ];
 
+fn history_length(value: Option<&Value>, field: &str) -> Result<Option<usize>, RpcErr> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let integer = match value {
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_u64()
+                .and_then(|number| i64::try_from(number).ok())
+        }),
+        Value::String(decimal)
+            if decimal
+                .strip_prefix('-')
+                .unwrap_or(decimal)
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                && !decimal.is_empty()
+                && decimal != "-" =>
+        {
+            decimal.parse::<i64>().ok()
+        }
+        Value::String(_) => None,
+        _ => None,
+    };
+    match integer.filter(|number| (0..=i64::from(i32::MAX)).contains(number)) {
+        Some(number) => Ok(Some(number as usize)),
+        None => Err(invalid(format!("{field} must be a non-negative int32"))),
+    }
+}
+
 fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1388,7 +1419,7 @@ fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("id is required"))?;
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params.get("historyLength"), "historyLength")?;
     st.task_json(id, history, true)
         .map_err(internal)?
         .ok_or_else(|| {
@@ -1413,7 +1444,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             .and_then(|n| n.parse::<usize>().ok())
             .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
     };
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params.get("historyLength"), "historyLength")?;
     let want_state = match params.get("status").and_then(Value::as_str) {
         None | Some("TASK_STATE_UNSPECIFIED") => None,
         Some(s) if TASK_STATES.contains(&s) => Some(s),
