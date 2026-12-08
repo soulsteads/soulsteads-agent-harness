@@ -243,6 +243,106 @@ async fn a_server_that_ignores_stream_true_still_works() {
 }
 
 #[tokio::test]
+async fn sse_accepts_valid_line_endings_and_a_leading_utf8_bom_without_losing_text() {
+    let variants = [
+        ("lf", "\n", "\n", false),
+        ("crlf", "\r\n", "\r\n", false),
+        ("cr", "\r", "\r", false),
+        ("mixed", "\n", "\r\n", false),
+        ("bom", "\n", "\n", true),
+        ("bom_crlf", "\r\n", "\r\n", true),
+    ];
+    let frames = [
+        chunk(json!({"role":"assistant","content":"Tea "}), None).to_string(),
+        chunk(json!({"content":"is ready."}), None).to_string(),
+        chunk(json!({}), Some("stop")).to_string(),
+        "[DONE]".to_string(),
+    ];
+
+    for (name, line_end, blank_end, bom) in variants {
+        let d = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for frame in &frames {
+            body.push_str("data: ");
+            body.push_str(frame);
+            body.push_str(line_end);
+            body.push_str(blank_end);
+        }
+        if bom {
+            body.insert(0, '\u{feff}');
+        }
+        let srv = start(vec![ok(body)]).await;
+        let s = streaming_setup(d.path(), &srv.url);
+        let p = enable_stream(&s);
+        let (e, sink) = engine_from(&p, &s);
+        let o = run(&e, "status", None).await;
+        assert_eq!(o.status, RunStatus::Completed, "{name}: {o:?}");
+        assert_eq!(o.final_text.as_deref(), Some("Tea is ready."), "{name}");
+        let deltas: Vec<String> = sink
+            .events()
+            .iter()
+            .filter_map(|event| match &event.event {
+                Event::AssistantDelta { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["Tea ", "is ready."], "{name}");
+        let journal = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
+        let assistant: Vec<serde_json::Value> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["kind"] == "assistant_message")
+            .collect();
+        assert_eq!(assistant.len(), 1, "{name}");
+        assert_eq!(assistant[0]["content"], "Tea is ready.", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn sse_ignores_a_trailing_frame_after_done() {
+    let d = tempfile::tempdir().unwrap();
+    let mut body = sse(&[chunk(json!({"content":"Done."}), Some("stop"))]);
+    body.push_str(&format!(
+        "data: {}\n\n",
+        chunk(json!({"content":"Trailing text."}), None)
+    ));
+    let srv = start(vec![ok(body)]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, sink) = engine_from(&p, &s);
+
+    let o = run(&e, "status", None).await;
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(o.final_text.as_deref(), Some("Done."));
+    let deltas: Vec<_> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match &event.event {
+            Event::AssistantDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Done."]);
+}
+
+#[tokio::test]
+async fn sse_dispatches_a_final_cr_delimited_event_at_eof() {
+    let d = tempfile::tempdir().unwrap();
+    let body = format!(
+        "data: {}\r\r",
+        chunk(json!({"content":"Done."}), Some("stop"))
+    );
+    let srv = start(vec![ok(body)]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, _) = engine_from(&p, &s);
+
+    let o = run(&e, "status", None).await;
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(o.final_text.as_deref(), Some("Done."));
+}
+
+#[tokio::test]
 async fn non_streaming_default_is_unchanged() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("x"))]).await;
