@@ -64,7 +64,7 @@ Version: $version
 Section: utils
 Priority: optional
 Architecture: amd64
-Maintainer: Soulsteads <maintainers@project.invalid>
+Maintainer: Soulsteads <soulsteads@gmail.com>
 Homepage: https://github.com/soulsteads/soulsteads-agent-harness
 Bugs: https://github.com/soulsteads/soulsteads-agent-harness/issues
 Depends: libc6 (>= 2.39), libgcc-s1, ca-certificates
