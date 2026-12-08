@@ -346,11 +346,48 @@ async fn malformed_oversize_and_unknown_requests_get_protocol_errors() {
 async fn send_text(t: &T, text: &str, ctx: Option<&str>) -> Value {
     let mut m = user_msg(text);
     if let Some(c) = ctx {
-        m["contextId"] = json!(c);
+        m["context_id"] = json!(c);
     }
     let (st, b) = t.rpc("SendMessage", json!({"message": m})).await;
     assert_eq!(st, 200, "{b}");
     b["result"]["task"].clone()
+}
+
+#[tokio::test]
+async fn task_requests_reject_duplicate_protojson_spellings() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let mut message = user_msg("sample prompt");
+    message["contextId"] = json!("example-context");
+    message["context_id"] = json!("example-context");
+    for (method, params) in [
+        (
+            "ListTasks",
+            json!({"includeArtifacts": false, "include_artifacts": false}),
+        ),
+        (
+            "ListTasks",
+            json!({"contextId": "example-context", "context_id": "example-context"}),
+        ),
+        ("SendMessage", json!({"message": message})),
+        (
+            "SendMessage",
+            json!({
+                "message": user_msg("sample prompt"),
+                "configuration": {"returnImmediately": null, "return_immediately": true}
+            }),
+        ),
+    ] {
+        let (_, response) = t.rpc(method, params).await;
+        assert_eq!(code(&response), -32602, "{method}: {response}");
+        assert_eq!(reason(&response), "INVALID_PARAMS", "{method}: {response}");
+    }
+    let (_, listed) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(listed["result"]["totalSize"], 0, "{listed}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+    t.srv.shutdown().await;
 }
 
 #[tokio::test]
@@ -423,7 +460,7 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
     let (_, l) = t
         .rpc(
             "ListTasks",
-            json!({"contextId": ctx_a, "includeArtifacts": true}),
+            json!({"context_id": ctx_a, "include_artifacts": true}),
         )
         .await;
     let tasks = l["result"]["tasks"].as_array().unwrap();
@@ -455,6 +492,85 @@ async fn get_and_list_tasks_read_completed_tasks_from_the_journal() {
         let (_, e) = t.rpc("ListTasks", bad.clone()).await;
         assert_eq!(code(&e), -32602, "{bad}: {e}");
     }
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn protojson_return_immediately_snake_case_returns_working_task() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![slow(text_body("held reply"), 5_000)]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "request_timeout_secs = 6").await;
+    let params = json!({
+        "message": user_msg("Count the staged notebooks."),
+        "configuration": {"return_immediately": true}
+    });
+    let http = t.http.clone();
+    let url = format!("{}/a2a", t.base);
+    let token = t.token.clone();
+    let pending = tokio::spawn(async move {
+        http.post(url)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header("a2a-version", "1.0")
+            .json(&json!({"jsonrpc":"2.0","id":7,"method":"SendMessage","params":params}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if !fake.requests.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider receives the request while SendMessage is pending");
+    let receipt = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("SendMessage returns before provider release")
+        .unwrap();
+    assert_eq!(
+        receipt["result"]["task"]["status"]["state"], "TASK_STATE_WORKING",
+        "{receipt}"
+    );
+    assert!(
+        receipt["result"]["task"].get("artifacts").is_none(),
+        "{receipt}"
+    );
+    let (_, tasks) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(tasks["result"]["totalSize"], 1, "{tasks}");
+    assert_eq!(
+        tasks["result"]["tasks"][0]["status"]["state"], "TASK_STATE_WORKING",
+        "{tasks}"
+    );
+    let completed = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let (_, snapshot) = t
+                .rpc("GetTask", json!({"id": receipt["result"]["task"]["id"]}))
+                .await;
+            if snapshot["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        completed["result"]["status"]["state"], "TASK_STATE_COMPLETED",
+        "{completed}"
+    );
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        1,
+        "one synthetic provider request"
+    );
     t.srv.shutdown().await;
 }
 

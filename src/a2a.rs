@@ -780,6 +780,20 @@ fn invalid(msg: impl Into<String>) -> RpcErr {
     rerr(E_INVALID_PARAMS, "INVALID_PARAMS", msg)
 }
 
+fn protojson_field<'a>(
+    object: &'a Value,
+    json_name: &str,
+    proto_name: &str,
+) -> Result<Option<&'a Value>, RpcErr> {
+    // Once parsed into Value, input field order is not available to break a tie.
+    match (object.get(json_name), object.get(proto_name)) {
+        (Some(_), Some(_)) => Err(invalid(format!(
+            "use only one of {json_name} or {proto_name}"
+        ))),
+        (json, proto) => Ok(json.or(proto)),
+    }
+}
+
 fn push_unsupported() -> RpcErr {
     rerr(
         E_PUSH_UNSUPPORTED,
@@ -800,9 +814,11 @@ fn unsupported_extension() -> RpcErr {
 }
 
 fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
-    let m = params
+    let message = params
         .get("message")
-        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("message is required"))?;
+    let m = message
+        .as_object()
         .ok_or_else(|| invalid("message is required"))?;
     let parts = m
         .get("parts")
@@ -902,17 +918,19 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let cfg = params.get("configuration");
+    let cfg = params.get("configuration").unwrap_or(&Value::Null);
     Ok(SendReq {
         text,
-        context_id: opt("contextId"),
+        context_id: protojson_field(message, "contextId", "context_id")?
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         task_id: opt("taskId"),
-        return_immediately: cfg
-            .and_then(|c| c.get("returnImmediately"))
+        return_immediately: protojson_field(cfg, "returnImmediately", "return_immediately")?
             .and_then(Value::as_bool)
             .unwrap_or(false),
         history: cfg
-            .and_then(|c| c.get("historyLength"))
+            .get("historyLength")
             .and_then(Value::as_u64)
             .map(|n| n as usize),
     })
@@ -1422,8 +1440,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
     if params.get("status").is_some_and(|s| !s.is_string()) {
         return Err(invalid("status must be a string"));
     }
-    let want_ctx = params
-        .get("contextId")
+    let want_ctx = protojson_field(params, "contextId", "context_id")?
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
     let after = match params.get("statusTimestampAfter").and_then(Value::as_str) {
@@ -1433,8 +1450,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
                 .ok_or_else(|| invalid("statusTimestampAfter must be an ISO 8601 UTC timestamp"))?,
         ),
     };
-    let artifacts = params
-        .get("includeArtifacts")
+    let artifacts = protojson_field(params, "includeArtifacts", "include_artifacts")?
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // newest first
