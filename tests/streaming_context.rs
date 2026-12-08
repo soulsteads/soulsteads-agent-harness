@@ -143,6 +143,128 @@ async fn a_stream_that_ends_early_fails_the_run_without_executing_partial_tool_c
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn streaming_uses_only_choice_zero_even_when_choices_are_interleaved() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(sse(&[
+        json!({"model":"fake-served","choices":[{"index":0,"delta":{"content":"Tea "},"finish_reason":null}]}),
+        json!({"model":"fake-served","choices":[{"index":1,"delta":{"content":"Coffee "},"finish_reason":null},{"index":0,"delta":{"content":"is ready."},"finish_reason":null}]}),
+        json!({"model":"fake-served","choices":[{"index":1,"delta":{"content":"is brewing."},"finish_reason":null}]}),
+        json!({"model":"fake-served","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"model":"fake-served","choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":5}}),
+    ])), ok(sse(&[chunk(json!({"content":"Read back."}), Some("stop"))]))]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, sink) = engine_from(&p, &s);
+
+    let o = run(&e, "give a status", None).await;
+
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(o.final_text.as_deref(), Some("Tea is ready."));
+    let deltas: Vec<String> = sink
+        .events()
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::AssistantDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, vec!["Tea ", "is ready."]);
+    let saved = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
+    let assistant: Vec<_> = saved
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["kind"] == "assistant_message")
+        .collect();
+    assert_eq!(assistant.len(), 1);
+    assert_eq!(assistant[0]["content"], "Tea is ready.");
+
+    drop(e);
+    let (resumed, _) = engine_from(&p, &s);
+    let next = run(&resumed, "read it back", Some(&o.session_id)).await;
+    assert_eq!(next.status, RunStatus::Completed);
+    assert_eq!(next.final_text.as_deref(), Some("Read back."));
+    let sent = srv.requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let next_request: serde_json::Value = serde_json::from_str(&sent[1]).unwrap();
+    let replayed: Vec<_> = next_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(replayed, ["Tea is ready."]);
+}
+
+#[tokio::test]
+async fn mixed_choice_indices_in_a_chunk_fail_before_emitting_text() {
+    let d = tempfile::tempdir().unwrap();
+    let indexed = json!({"index":0,"delta":{"content":"Indexed."},"finish_reason":"stop"});
+    let unindexed = json!({"delta":{"content":"Unindexed."},"finish_reason":"stop"});
+    let mixed = |a, b| ok(sse(&[json!({"choices":[a,b]})]));
+    let srv = start(vec![
+        mixed(indexed.clone(), unindexed.clone()),
+        mixed(unindexed.clone(), indexed),
+        ok(sse(&[json!({"choices":[unindexed]})])),
+    ])
+    .await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    for _ in 0..2 {
+        let (e, sink) = engine_from(&p, &s);
+        let o = run(&e, "give a status", None).await;
+        assert_eq!(o.status, RunStatus::Failed, "{o:?}");
+        assert!(o.final_text.is_none());
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e.event, Event::AssistantDelta { .. })));
+        let raw = std::fs::read_to_string(s.session_path(&o.session_id)).unwrap();
+        let records: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!records.iter().any(|r| r["kind"] == "assistant_message"));
+        let dg = &records
+            .iter()
+            .find(|r| r["kind"] == "run_finished")
+            .unwrap()["provider_failure"];
+        assert_eq!(dg["stage"], "stream_parse");
+    }
+    let (e, _) = engine_from(&p, &s);
+    let o = run(&e, "give a status", None).await;
+    assert_eq!(o.status, RunStatus::Completed);
+    assert_eq!(o.final_text.as_deref(), Some("Unindexed."));
+}
+
+#[tokio::test]
+async fn done_without_a_choice_finish_reason_fails_the_run() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(sse(&[
+        json!({"model":"fake-served","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}),
+        json!({"model":"fake-served","choices":[{"index":0,"delta":{"content":"partial answer"},"finish_reason":null}]}),
+    ]))]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, _) = engine_from(&p, &s);
+
+    let o = run(&e, "give a status", None).await;
+
+    assert_eq!(o.status, RunStatus::Failed, "{o:?}");
+    assert!(o.final_text.is_none());
+    let j: Vec<serde_json::Value> = std::fs::read_to_string(s.session_path(&o.session_id))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(!j.iter().any(|r| r["kind"] == "assistant_message"));
+    let dg = &j.iter().find(|r| r["kind"] == "run_finished").unwrap()["provider_failure"];
+    assert_eq!(dg["stage"], "stream_incomplete");
+    assert_eq!(dg["http_status"], 200);
+}
+
 /// F2: a served model carrying the configured credential (or any non-plain
 /// id) is omitted, never persisted; the stream error object is withheld.
 #[tokio::test]
