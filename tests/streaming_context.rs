@@ -54,6 +54,321 @@ fn engine_from(
 }
 
 #[tokio::test]
+async fn filtered_tool_completions_are_not_published_or_dispatched() {
+    let filtered_message = |content: &str, id: &str, args: &str| {
+        json!({
+            "model":"fake-served",
+            "choices":[{"index":0,"finish_reason":"content_filter","message":{
+                "role":"assistant","content":content,
+                "tool_calls":[{"id":id,"type":"function","function":{
+                    "name":"write_file","arguments":args
+                }}]
+            }}],
+            "usage":{"prompt_tokens":13,"completion_tokens":5}
+        })
+    };
+
+    for (stream, label) in [(false, "json"), (true, "sse")] {
+        let d = tempfile::tempdir().unwrap();
+        let private = format!("filtered-{label}-private");
+        let payload = format!("filtered-{label}-payload");
+        let args = json!({"path":format!("{label}.txt"),"content":payload}).to_string();
+        let response = filtered_message(&private, &format!("filtered-{label}-call"), &args);
+        let body = if stream {
+            sse(&[
+                chunk(
+                    json!({"content":private,"tool_calls":[{"index":0,"id":format!("filtered-{label}-call"),"type":"function","function":{"name":"write_file","arguments":args}}]}),
+                    Some("content_filter"),
+                ),
+                json!({"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":6}}),
+            ])
+        } else {
+            response.to_string()
+        };
+        let srv = start(vec![ok(body)]).await;
+        let s = streaming_setup(d.path(), &srv.url);
+        let ws = s.workspace();
+        let p = if stream {
+            enable_stream(&s)
+        } else {
+            s.config_path()
+        };
+        let (e, sink) = engine_from(&p, &s);
+
+        let out = run(&e, &format!("{label}-filter"), None).await;
+        assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+        assert_eq!(
+            out.turns, 1,
+            "filtered response must terminate before another provider turn: {out:?}"
+        );
+        assert_eq!(
+            out.tool_calls, 0,
+            "filtered tool calls must not be admitted: {out:?}"
+        );
+        assert!(out.final_text.is_none(), "{out:?}");
+        assert!(
+            out.reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("content_filter"),
+            "{out:?}"
+        );
+        assert!(
+            !ws.join(format!("{label}.txt")).exists(),
+            "filtered tool was dispatched"
+        );
+        let raw = std::fs::read_to_string(s.session_path(&out.session_id)).unwrap();
+        let records: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!records.iter().any(|r| r["kind"] == "assistant_message"));
+        assert!(!raw.contains(&private), "filtered content persisted: {raw}");
+        assert!(
+            !raw.contains(&payload),
+            "filtered call payload persisted: {raw}"
+        );
+        assert_eq!(
+            srv.requests.lock().unwrap().len(),
+            1,
+            "provider must be called once"
+        );
+        let events = sink.events();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.event, Event::AssistantMessage { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.event, Event::AssistantDelta { .. })),
+            "filtered text deltas escaped"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.event, Event::ModelResponse { .. })),
+            "safe response metadata should remain observable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_refusal_records_provider_usage_without_publishing_refusal() {
+    let d = tempfile::tempdir().unwrap();
+    let private = "synthetic JSON refusal prose";
+    let private_text = "synthetic JSON partial answer";
+    let tool_payload = "synthetic JSON tool payload";
+    let tool_args = json!({"path":"refused-json.txt","content":tool_payload}).to_string();
+    let response = json!({
+        "model":"fake-served",
+        "choices":[{"message":{"role":"assistant","content":private_text,"refusal":private,
+            "tool_calls":[{"id":"refused-json-call","type":"function","function":{"name":"write_file","arguments":tool_args}}]},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":23,"completion_tokens":7}
+    });
+    let srv = start(vec![ok(response.to_string())]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let ws = s.workspace();
+    let (e, sink) = engine_from(&s.config_path(), &s);
+    let out = run(&e, "decline safely", None).await;
+
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(out.final_text.is_none(), "{out:?}");
+    assert!(!ws.join("refused-json.txt").exists());
+    assert!(out
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("response_refusal"));
+    let events = sink.events();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::AssistantMessage { .. })));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::AssistantDelta { .. })));
+    assert!(events.iter().all(|e| {
+        let diagnostic = format!("{:?}", e.event);
+        !diagnostic.contains(private)
+            && !diagnostic.contains(private_text)
+            && !diagnostic.contains(tool_payload)
+    }));
+    let raw = std::fs::read_to_string(s.session_path(&out.session_id)).unwrap();
+    assert!(!raw.contains(private), "refusal prose persisted: {raw}");
+    assert!(
+        !raw.contains(private_text),
+        "partial answer persisted: {raw}"
+    );
+    assert!(!raw.contains(tool_payload), "tool payload persisted: {raw}");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !records.iter().any(|r| r["kind"] == "tool_attempt"),
+        "{records:?}"
+    );
+    let usage: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    assert_eq!(usage.len(), 1, "{records:?}");
+    assert_eq!(usage[0]["ordinal"], 1);
+    assert!(usage[0]["check_id"].is_null());
+    assert_eq!(usage[0]["prompt_tokens"], 23);
+    assert_eq!(usage[0]["completion_tokens"], 7);
+    assert_eq!(usage[0]["served_model"], "fake-served");
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sse_refusal_records_usage_only_chunk_without_publishing_refusal() {
+    let d = tempfile::tempdir().unwrap();
+    let private = "synthetic SSE refusal prose";
+    let private_text = "synthetic SSE partial answer";
+    let tool_payload = "synthetic SSE tool payload";
+    let tool_args = json!({"path":"refused-sse.txt","content":tool_payload}).to_string();
+    let body = sse(&[
+        chunk(
+            json!({"content":private_text,"refusal":private,"tool_calls":[{"index":0,"id":"refused-sse-call","type":"function","function":{"name":"write_file","arguments":tool_args}}]}),
+            None,
+        ),
+        chunk(json!({}), Some("stop")),
+        json!({"choices":[],"usage":{"prompt_tokens":29,"completion_tokens":11}}),
+    ]);
+    let srv = start(vec![ok(body)]).await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let ws = s.workspace();
+    let p = enable_stream(&s);
+    let (e, sink) = engine_from(&p, &s);
+    let out = run(&e, "decline safely", None).await;
+
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(out.final_text.is_none(), "{out:?}");
+    assert!(!ws.join("refused-sse.txt").exists());
+    assert!(out
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("response_refusal"));
+    let events = sink.events();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::AssistantMessage { .. })));
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::AssistantDelta { .. })));
+    assert!(events.iter().all(|e| {
+        let diagnostic = format!("{:?}", e.event);
+        !diagnostic.contains(private)
+            && !diagnostic.contains(private_text)
+            && !diagnostic.contains(tool_payload)
+    }));
+    let raw = std::fs::read_to_string(s.session_path(&out.session_id)).unwrap();
+    assert!(!raw.contains(private), "refusal prose persisted: {raw}");
+    assert!(
+        !raw.contains(private_text),
+        "partial answer persisted: {raw}"
+    );
+    assert!(!raw.contains(tool_payload), "tool payload persisted: {raw}");
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !records.iter().any(|r| r["kind"] == "tool_attempt"),
+        "{records:?}"
+    );
+    let usage: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    assert_eq!(usage.len(), 1, "{records:?}");
+    assert_eq!(usage[0]["ordinal"], 1);
+    assert!(usage[0]["check_id"].is_null());
+    assert_eq!(usage[0]["prompt_tokens"], 29);
+    assert_eq!(usage[0]["completion_tokens"], 11);
+    assert_eq!(usage[0]["served_model"], "fake-served");
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn content_filter_is_failed_and_never_returns_partial_or_empty_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(sse(&[
+            chunk(json!({"content":"The partial answer"}), None),
+            chunk(json!({}), Some("content_filter")),
+        ])),
+        ok(sse(&[chunk(json!({}), Some("content_filter"))])),
+        ok(sse(&[
+            chunk(json!({"content":"withheld partial text"}), None),
+            chunk(json!({"refusal":"synthetic "}), None),
+            chunk(json!({"refusal":"private prose"}), None),
+            chunk(json!({}), Some("stop")),
+        ])),
+    ])
+    .await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let p = enable_stream(&s);
+    let (e, sink) = engine_from(&p, &s);
+
+    let partial = run(&e, "partial", None).await;
+    assert_eq!(partial.status, RunStatus::Failed, "{partial:?}");
+    assert!(
+        partial.final_text.is_none(),
+        "filtered partial text escaped: {partial:?}"
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|e| matches!(e.event, Event::AssistantDelta { .. })),
+        "filtered deltas escaped before the terminal content_filter outcome"
+    );
+    assert!(partial
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("content_filter"));
+
+    let empty = run(&e, "empty", None).await;
+    assert_eq!(empty.status, RunStatus::Failed, "{empty:?}");
+    assert!(
+        empty.final_text.is_none(),
+        "empty filtered answer became success: {empty:?}"
+    );
+    assert!(empty
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("content_filter"));
+
+    let refusal = run(&e, "refusal", None).await;
+    assert_eq!(refusal.status, RunStatus::Failed, "{refusal:?}");
+    assert!(
+        refusal.final_text.is_none(),
+        "refusal became an answer: {refusal:?}"
+    );
+    assert!(refusal
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("response_refusal"));
+    assert!(!refusal
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("private prose"));
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|e| matches!(e.event, Event::AssistantDelta { .. })),
+        "refusal or preceding content deltas escaped"
+    );
+}
+
+#[tokio::test]
 async fn streamed_text_and_tool_call_fragments_are_assembled_and_deltas_emitted() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

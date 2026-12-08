@@ -29,6 +29,34 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+fn failed_usage_record(
+    error: &HarnessError,
+    run_id: &str,
+    ordinal: u32,
+    check_id: Option<&str>,
+) -> Option<Record> {
+    let usage = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts.usage.as_ref()?,
+        _ => return None,
+    };
+    let served_model = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts.served_model.clone(),
+        _ => None,
+    };
+    Some(Record::ModelUsage {
+        run_id: run_id.to_string(),
+        ordinal,
+        check_id: check_id.map(str::to_string),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        served_model,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -389,7 +417,9 @@ fn images_elided(content: &str, images: &[crate::image::ImageRef]) -> String {
 }
 
 fn elided_marker(n: usize) -> String {
-    format!("[elided from this model request to bound its size: {n} bytes; the full content is kept in the session journal]")
+    format!(
+        "[elided from this model request to bound its size: {n} bytes; the full content is kept in the session journal]"
+    )
 }
 
 /// Bound one model REQUEST to `max` bytes of message content by replacing
@@ -1450,7 +1480,10 @@ impl Engine {
                     "run interrupted with an owned background command job of unknown outcome",
                 )
             } else if state.dangling.is_empty() {
-                ("failed", "run interrupted before completion; no tool attempt with unknown effect recorded")
+                (
+                    "failed",
+                    "run interrupted before completion; no tool attempt with unknown effect recorded",
+                )
             } else {
                 (
                     "uncertain",
@@ -1802,6 +1835,41 @@ impl Engine {
                                 ).await?
                             }
                             Ok(Err(e)) => {
+                                if let Some(usage_record) = failed_usage_record(&e, &run_id, ordinal, None) {
+                                    if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                                        if owned_child {
+                                            let response = Event::ModelResponse {
+                                                turn: turns,
+                                                content_bytes: 0,
+                                                tool_calls: 0,
+                                                finish_reason: None,
+                                                served_model: match &usage_record {
+                                                    Record::ModelUsage { served_model, .. } => served_model.clone(),
+                                                    _ => None,
+                                                },
+                                                prompt_tokens: match &usage_record {
+                                                    Record::ModelUsage { prompt_tokens, .. } => *prompt_tokens,
+                                                    _ => None,
+                                                },
+                                                completion_tokens: match &usage_record {
+                                                    Record::ModelUsage { completion_tokens, .. } => *completion_tokens,
+                                                    _ => None,
+                                                },
+                                            };
+                                            budget.append_response(slot, &Record::ChildModelResponse {
+                                                session_id: ctx.session_id.clone(),
+                                                response: serde_json::to_value(&response)
+                                                    .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                            })?;
+                                            ctx.journal.append(&usage_record)?;
+                                        } else {
+                                            budget.append_response(slot, &usage_record)?;
+                                        }
+                                    } else {
+                                        ctx.journal.append(&usage_record)?;
+                                    }
+                                    ctx.usage.record_response(&usage_record);
+                                }
                                 drop(slot);
                                 ctx.emit(Event::Error {
                                     code: e.code().into(),
@@ -1888,6 +1956,19 @@ impl Engine {
                             ).await?;
                         }
                         ctx.emit(response_event);
+                        if resp.finish_reason.as_deref() == Some("content_filter") {
+                            break 'run self.finish(
+                                &mut ctx,
+                                &run_id,
+                                RunStatus::Failed,
+                                Some("finish_reason=content_filter: the provider withheld output".into()),
+                                None,
+                                turns,
+                                used,
+                                None,
+                            )
+                            .await?;
+                        }
                         // Harness-unique ids; the provider's call ids may repeat across turns.
                         let attempt_ids: Vec<String> = resp
                             .tool_calls
@@ -1947,11 +2028,9 @@ impl Engine {
                                 Some("length") => {
                                     Some("finish_reason=length: output may be truncated".to_string())
                                 }
-                                Some("content_filter") => {
-                                    Some("finish_reason=content_filter: the provider withheld output".into())
-                                }
                                 _ => None,
                             };
+
                             let Some(hook) = &self.before_stop else {
                                 driver.finish_model(resp.clone()).await?;
                                 break 'run self.finish(
@@ -2936,7 +3015,7 @@ impl Engine {
                         "{}: {}",
                         c.code(),
                         c.message()
-                    )))
+                    )));
                 }
             };
             let ordinal = ctx.next_request();
@@ -2969,6 +3048,16 @@ impl Engine {
                 Err(s) => return Ok(Investigated::Stopped(s)),
                 Ok(Err(e)) => {
                     let check = ctx.check_id.clone();
+                    if let Some(usage_record) =
+                        failed_usage_record(&e, run_id, ordinal, Some(check_id))
+                    {
+                        if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                            budget.append_response(slot, &usage_record)?;
+                        } else {
+                            ctx.journal.append(&usage_record)?;
+                        }
+                        ctx.usage.record_response(&usage_record);
+                    }
                     self.record_provider_failure_req(ctx, &e, ordinal, check.as_deref(), false);
                     return Ok(Investigated::ModelError(e));
                 }
@@ -3120,7 +3209,9 @@ impl Engine {
             let tail = if left == 0 {
                 "No investigation calls remain: reply now with the decision.".to_string()
             } else if cfg.command_allow.is_empty() {
-                format!("Otherwise call another allowed read-only tool ({left} investigation call(s) remain).")
+                format!(
+                    "Otherwise call another allowed read-only tool ({left} investigation call(s) remain)."
+                )
             } else {
                 format!(
                     "Otherwise call another allowed tool ({left} investigation call(s) remain)."
@@ -3735,7 +3826,10 @@ impl Engine {
                 }
                 return Ok(Some((
                     stop_status(s),
-                    format!("{why}: tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id})", call.name),
+                    format!(
+                        "{why}: tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id})",
+                        call.name
+                    ),
                 )));
             }
         };
