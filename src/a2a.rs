@@ -1188,7 +1188,16 @@ fn finish(st: &Arc<State>, entry: &Arc<Entry>, task_id: Option<&str>) {
         }
     }
     if let Some(t) = task_id {
-        if let Ok(Some(task)) = st.task_json(t, None, true) {
+        // A stream subscribed while this run was active remains entitled to
+        // its terminal projection even if admission-order retention evicted
+        // the task from the polling index. Read this run's own journal rather
+        // than pinning it in the historical registry.
+        let task = st
+            .store
+            .records_with_ts(&entry.context_id)
+            .ok()
+            .and_then(|recs| build_task(t, &entry.context_id, &recs, false, None, true));
+        if let Some(task) = task {
             let ctx = &entry.context_id;
             if let Some(a) = task["artifacts"].get(0) {
                 let _ = entry
