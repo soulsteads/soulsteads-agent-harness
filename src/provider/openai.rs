@@ -500,9 +500,9 @@ struct PartialCall {
 }
 
 /// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
-/// arrive; the complete message is returned only after the stream finished
-/// properly (`[DONE]` or a `finish_reason`). Anything else is an error, so
-/// partially received tool calls are never executed.
+/// arrive; the complete message is returned only after choice zero reports a
+/// `finish_reason` and the stream reaches `[DONE]` or clean EOF. Partially
+/// received tool calls are never executed.
 async fn read_sse_response(
     resp: reqwest::Response,
     max_response_bytes: usize,
@@ -532,7 +532,7 @@ async fn read_sse_inner(
     let mut finish: Option<String> = None;
     let mut served: Option<String> = None;
     let mut usage = Usage::default();
-    let mut done = false;
+    let mut indexed_choices = None;
     let mut handle = |data: &str| -> Result<bool, HarnessError> {
         let data = data.trim();
         if data == "[DONE]" {
@@ -562,10 +562,51 @@ async fn read_sse_inner(
             usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
             usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
         }
-        let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+        let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return Ok(false);
         };
-        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+        if choices.is_empty() {
+            return Ok(false);
+        }
+        // Some single-choice peers omit index. Keep that compatibility only
+        // for streams that consistently send one unindexed choice per chunk.
+        let unindexed_singleton =
+            choices.len() == 1 && choices[0].is_object() && choices[0].get("index").is_none();
+        let indexed = !unindexed_singleton;
+        if indexed
+            && !choices
+                .iter()
+                .all(|choice| choice.get("index").and_then(Value::as_u64).is_some())
+        {
+            return Err(HarnessError::provider_at(
+                "stream_parse",
+                "malformed_response",
+                "expected an unsigned index for each choice in an indexed stream chunk",
+            ));
+        }
+        if indexed_choices.is_some_and(|previous| previous != indexed) {
+            return Err(HarnessError::provider_at(
+                "stream_parse",
+                "malformed_response",
+                "stream mixed indexed and unindexed choices",
+            ));
+        }
+        indexed_choices = Some(indexed);
+        let choice = if indexed {
+            choices
+                .iter()
+                .find(|c| c.get("index").and_then(Value::as_u64) == Some(0))
+        } else {
+            choices.first()
+        };
+        let Some(choice) = choice else {
+            return Ok(false);
+        };
+        if let Some(f) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+        {
             finish = Some(f.to_string());
         }
         let Some(delta) = choice.get("delta") else {
@@ -655,16 +696,15 @@ async fn read_sse_inner(
                 }
             }
             if !data.is_empty() && handle(&data)? {
-                done = true;
                 break 'read;
             }
         }
     }
-    if !done && finish.is_none() {
+    if finish.is_none() {
         return Err(HarnessError::provider_at(
             "stream_incomplete",
             "transport",
-            "the response stream ended before the message was complete (no finish_reason or [DONE]); nothing from it was executed",
+            "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
     }
     let mut tool_calls = vec![];
