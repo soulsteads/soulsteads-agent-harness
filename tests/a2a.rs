@@ -467,6 +467,80 @@ fn slow(body: String, ms: u64) -> Step {
 }
 
 #[tokio::test]
+async fn blocking_send_timeout_returns_a_pollable_task_id_without_redispatch() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        slow(text_body("explicit reply"), 3000),
+        slow(text_body("default reply"), 3000),
+        slow(text_body("async reply"), 3000),
+        ok(text_body("prompt reply")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "request_timeout_secs = 1").await;
+    let mut finished = vec![];
+    for (setting, reply) in [
+        (Some(false), "explicit reply"),
+        (None, "default reply"),
+        (Some(true), "async reply"),
+    ] {
+        let mut params = json!({"message": user_msg("sample prompt")});
+        if let Some(value) = setting {
+            params["configuration"] = json!({"returnImmediately": value});
+        }
+        let (http, body) = t.rpc("SendMessage", params).await;
+        assert_eq!(http, 200);
+        let id = if setting == Some(true) {
+            assert_eq!(
+                body["result"]["task"]["status"]["state"],
+                "TASK_STATE_WORKING"
+            );
+            body["result"]["task"]["id"].as_str().unwrap()
+        } else {
+            assert!(
+                body.get("result").is_none(),
+                "unexpected blocking result: {body}"
+            );
+            assert_eq!(reason(&body), "BLOCKING_WAIT_TIMEOUT");
+            assert_eq!(code(&body), -32000);
+            body["error"]["data"][0]["metadata"]["taskId"]
+                .as_str()
+                .unwrap()
+        };
+        let (_, working) = t.rpc("GetTask", json!({"id": id})).await;
+        assert_eq!(working["result"]["status"]["state"], "TASK_STATE_WORKING");
+        let task = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (_, read) = t.rpc("GetTask", json!({"id": id})).await;
+                let task = &read["result"];
+                if task["status"]["state"] == "TASK_STATE_COMPLETED" {
+                    break task.clone();
+                }
+                assert_eq!(task["status"]["state"], "TASK_STATE_WORKING", "{read}");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("already admitted task completes");
+        assert_eq!(task["artifacts"][0]["parts"][0]["text"], reply);
+        finished.push(task);
+        assert_eq!(fake.requests.lock().unwrap().len(), finished.len());
+    }
+    let prompt = send_text(&t, "fast control", None).await;
+    assert_eq!(prompt["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(prompt["artifacts"][0]["parts"][0]["text"], "prompt reply");
+    t.srv.shutdown().await;
+    let restarted = start_with(&mut s, "request_timeout_secs = 1").await;
+    for task in finished {
+        let (_, read) = restarted.rpc("GetTask", json!({"id": task["id"]})).await;
+        assert_eq!(read["result"]["artifacts"], task["artifacts"]);
+        assert_eq!(read["result"]["id"], task["id"]);
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), 4);
+    restarted.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancel_task_really_cancels_the_engine_run() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![slow(text_body("too late"), 30_000)]).await;

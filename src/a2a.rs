@@ -1518,11 +1518,20 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
     let adm = admit(st, &req).await?;
     if !req.return_immediately {
         let mut done = adm.entry.done.subscribe();
-        let _ = tokio::time::timeout(
+        if tokio::time::timeout(
             Duration::from_secs(st.cfg.request_timeout_secs),
             done.wait_for(|d| *d),
         )
-        .await;
+        .await
+        .is_err()
+        {
+            return Err(rerr(
+                E_SERVER,
+                "BLOCKING_WAIT_TIMEOUT",
+                "Blocking wait expired after task admission; use GetTask with taskId instead of resubmitting",
+            )
+            .meta("taskId", adm.task_id));
+        }
     }
     let task = st
         .task_json(&adm.task_id, req.history, true)
