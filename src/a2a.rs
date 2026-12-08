@@ -1416,6 +1416,36 @@ fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
     }
 }
 
+/// Read a non-negative count under either the JSON name or the ProtoJSON
+/// snake_case name. Supplying both spellings is ambiguous and rejected.
+/// A decimal string is equivalent to the number, per the A2A JSON schema.
+fn protojson_count(
+    params: &Value,
+    json_name: &str,
+    proto_name: &str,
+) -> Result<Option<u64>, RpcErr> {
+    let raw = match (params.get(json_name), params.get(proto_name)) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(format!(
+                "use only one of {json_name} or {proto_name}"
+            )))
+        }
+        (a, b) => a.or(b),
+    };
+    let bad = || invalid(format!("{json_name} must be a non-negative integer"));
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(_)) => raw.and_then(Value::as_u64).map(Some).ok_or_else(bad),
+        Some(Value::String(s)) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            s.parse::<u64>().map(Some).map_err(|_| bad())
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` (UTC) into epoch milliseconds.
 fn parse_iso(s: &str) -> Option<u128> {
     let s = s.strip_suffix('Z')?;
@@ -1462,9 +1492,9 @@ fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
 }
 
 fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
-    let page_size = match opt_count(params, "pageSize")? {
+    let page_size = match protojson_count(params, "pageSize", "page_size")? {
         None => 50,
-        Some(n) if (1..=100).contains(&n) => n,
+        Some(n) if (1..=100).contains(&n) => n as usize,
         Some(n) => {
             return Err(invalid(format!(
                 "pageSize must be between 1 and 100 inclusive, got {n}"

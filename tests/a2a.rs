@@ -669,6 +669,79 @@ async fn protojson_return_immediately_snake_case_returns_working_task() {
     t.srv.shutdown().await;
 }
 
+#[tokio::test]
+async fn list_tasks_accepts_quoted_and_snake_case_page_size() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("one")),
+        ok(text_body("two")),
+        ok(text_body("three")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    for prompt in ["one", "two", "three"] {
+        let task = send_text(&t, prompt, None).await;
+        assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{task}");
+    }
+    let mut first_ids: Vec<String> = vec![];
+    let mut second_ids: Vec<String> = vec![];
+    for params in [
+        json!({"pageSize": 1}),
+        json!({"pageSize": "1"}),
+        json!({"page_size": 1}),
+        json!({"page_size": "1"}),
+    ] {
+        let (_, l) = t.rpc("ListTasks", params.clone()).await;
+        assert_eq!(l["result"]["pageSize"], 1, "{params}: {l}");
+        assert_eq!(l["result"]["totalSize"], 3, "{params}: {l}");
+        let tasks = l["result"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{params}: {l}");
+        first_ids.push(tasks[0]["id"].as_str().unwrap().to_string());
+        let tok = l["result"]["nextPageToken"].as_str().unwrap().to_string();
+        assert!(!tok.is_empty(), "{params}: {l}");
+        let mut params2 = params.as_object().unwrap().clone();
+        params2.insert("pageToken".into(), json!(tok));
+        let (_, l2) = t.rpc("ListTasks", Value::Object(params2)).await;
+        assert_eq!(l2["result"]["pageSize"], 1, "{params}: {l2}");
+        let tasks2 = l2["result"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks2.len(), 1, "{params}: {l2}");
+        second_ids.push(tasks2[0]["id"].as_str().unwrap().to_string());
+    }
+    assert!(first_ids.windows(2).all(|w| w[0] == w[1]), "{first_ids:?}");
+    assert!(
+        second_ids.windows(2).all(|w| w[0] == w[1]),
+        "{second_ids:?}"
+    );
+    assert_ne!(
+        first_ids[0], second_ids[0],
+        "the continuation token must advance past the first task"
+    );
+    for bad in [
+        json!({"pageSize": 0}),
+        json!({"pageSize": 101}),
+        json!({"pageSize": 4294967297u64}),
+        json!({"page_size": 4294967297u64}),
+        json!({"pageSize": 1, "page_size": 1}),
+        json!({"pageSize": "1", "page_size": "1"}),
+        json!({"pageSize": "0.5"}),
+        json!({"pageSize": "1x"}),
+        json!({"pageSize": "+1"}),
+        json!({"page_size": "+1"}),
+        json!({"page_size": true}),
+        json!({"page_size": "0"}),
+        json!({"page_size": "101"}),
+    ] {
+        let (_, e) = t.rpc("ListTasks", bad.clone()).await;
+        assert_eq!(code(&e), -32602, "{bad}: {e}");
+        assert_eq!(reason(&e), "INVALID_PARAMS", "{bad}: {e}");
+    }
+    let (_, ok0) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(ok0["result"]["totalSize"], 3, "{ok0}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
 fn slow(body: String, ms: u64) -> Step {
     Step {
         delay_ms: ms,
