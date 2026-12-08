@@ -566,7 +566,8 @@ pub struct A2aConfig {
     /// Open SSE streams at once.
     pub max_streams: usize,
     /// Seconds a request may take to arrive, and a blocking `SendMessage` may
-    /// wait before it answers with the still-working task.
+    /// wait for completion. A blocking wait timeout returns the admitted task ID
+    /// for polling; it does not cancel the task.
     pub request_timeout_secs: u64,
 }
 

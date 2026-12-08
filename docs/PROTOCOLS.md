@@ -210,6 +210,13 @@ a server-owned context. Lost working runs can be reported as failed after
 restart. They do not resume automatically. TLS, public listening, push
 notifications, extended cards and other protocol bindings are unsupported.
 
+`SendMessage` waits for the admitted task by default. If the blocking wait
+reaches `[a2a].request_timeout_secs`, the server returns a JSON-RPC error with
+reason `BLOCKING_WAIT_TIMEOUT` and the admitted `taskId` in its ErrorInfo
+metadata. The task keeps running: use `GetTask` with that ID instead of
+resubmitting the message. `configuration.returnImmediately: true` still
+returns the admitted task without waiting for completion.
+
 ## Installable MCP plugins
 
 A schema-1 plugin is a local TOML manifest for an already-running
