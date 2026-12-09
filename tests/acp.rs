@@ -789,6 +789,16 @@ async fn result_identity_and_truncation_match_live_and_after_load() {
     let mut s = Setup::new(d.path(), &srv.url);
     s.limits = "tool_output_max_bytes = 600";
     std::fs::write(s.workspace().join("big.txt"), "z".repeat(2000)).unwrap();
+    // The read tool now paginates within its budget. Use a large directory
+    // listing to exercise the separate engine-level output truncation path.
+    for i in 0..32 {
+        std::fs::write(
+            s.workspace()
+                .join(format!("fixture-entry-{i:02}-long-name.txt")),
+            "",
+        )
+        .unwrap();
+    }
     let sid_out = Arc::new(Mutex::new(String::new()));
     let so = sid_out.clone();
     let rec1 = Rec::new(Perm::Allow);
@@ -812,17 +822,36 @@ async fn result_identity_and_truncation_match_live_and_after_load() {
     );
     assert_eq!(
         (m["status"].as_str(), m["truncated"].as_bool()),
-        (Some("ok"), Some(true))
+        (Some("ok"), Some(false))
     );
     assert_eq!(m["attempt_id"], live[0]["id"]);
-    assert_eq!(live[1]["meta"]["soulsteads"]["truncated"], false);
+    let listing = &live[1]["meta"]["soulsteads"];
+    assert_eq!(
+        (listing["call_id"].as_str(), listing["tool"].as_str()),
+        (Some("c2"), Some("list_dir"))
+    );
+    assert_eq!(
+        (listing["status"].as_str(), listing["truncated"].as_bool()),
+        (Some("ok"), Some(true))
+    );
+    assert_eq!(listing["attempt_id"], live[1]["id"]);
     // compatibility fields are unchanged
     assert_eq!(live[0]["raw"]["status"], "ok");
-    assert!(live[0]["raw"]["output"].as_str().unwrap().len() < 700);
+    let page = live[0]["raw"]["output"].as_str().unwrap();
+    assert!(page.contains("try byte_offset=0"), "{page}");
+    assert!(page.len() <= 600);
+    let listing_output = live[1]["raw"]["output"].as_str().unwrap();
+    let prefix = listing_output
+        .strip_suffix("\n[output truncated at 600 bytes]")
+        .unwrap();
+    assert_eq!(prefix.len(), 600);
+    assert!(prefix.contains("fixture-entry-00-long-name.txt"));
     let j = journal(&s, &sid);
     let tr: Vec<&Value> = j.iter().filter(|r| r["kind"] == "tool_result").collect();
     assert_eq!(tr[0]["attempt_id"], m["attempt_id"]);
-    assert_eq!(tr[0]["truncated"], true);
+    assert_eq!(tr[0]["truncated"], false);
+    assert_eq!(tr[1]["attempt_id"], listing["attempt_id"]);
+    assert_eq!(tr[1]["truncated"], true);
 
     // A NEW process loads it: same projector, same metadata, nothing re-run.
     let before = srv.requests.lock().unwrap().len();
