@@ -209,6 +209,12 @@ local-model runs and their limits.
 
 ## Context, checkpoints and usage
 
+`limits.max_turns = 0` opts out of the per-run model turn ceiling; the
+default remains 16. This does not change the run deadline, tool-call limit,
+session token admission threshold, or completion checks. Delegated work
+still requires a positive child request limit. For long-running coding work,
+set a context ceiling and enable automatic compaction below it.
+
 `context preview --session SESSION_ID` inspects the next request locally; see
 `context preview --help` for task input. `limits.max_context_bytes` is an
 opt-in hard bound on message-content bytes, with older tool results eligible
@@ -221,6 +227,21 @@ checkpoints leave original journal records intact. A failed or interrupted
 attempt leaves the last usable checkpoint in place. `limits.auto_compact_bytes`
 opts into automatic attempts on supported resumed and active-run checkpoints.
 The value must be at least 4096 and below a configured nonzero context ceiling.
+Active-run summaries organize the goal, changed files, verified results,
+open failures and next action. The original user messages and recent tool
+exchanges remain available verbatim. If a checkpoint leaves less than a
+quarter of the configured trigger in free space, the next active checkpoint
+waits for that much growth, bounded by the hard context ceiling. This avoids
+re-summarizing near-identical context on successive small tool rounds.
+
+Large `read_file` results use numbered pages at ordinary tool-output budgets.
+When a page supplies `next_start_line`, pass that value as `start_line` to
+continue at the first unread line. Pages are not snapshots: edits between
+reads can shift line numbers. For an over-budget line or a scan-limit result,
+use the suggested `byte_offset` instead of line bounds. The byte excerpt is
+lossy text, does not claim line numbers, and can be continued with
+`next_byte_offset`. Pagination requires an output budget of at least 256 bytes.
+
 Automatic attempts are bounded, skip ineligible histories, and suspend after
 two consecutive unusable results until explicit compaction succeeds. No
 automatic A2A or delegated compaction is provided.

@@ -562,6 +562,34 @@ async fn max_turns_and_max_tool_calls_are_enforced_and_history_stays_valid() {
 }
 
 #[tokio::test]
+async fn zero_turn_cap_allows_the_worker_to_finish_past_the_default_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_cap = soulsteads_harness::config::Limits::default().max_turns;
+    let mut steps: Vec<_> = (0..default_cap)
+        .map(|i| {
+            ok(calls_body(&[(
+                &format!("list-{i}"),
+                "list_dir",
+                r#"{"path":"."}"#,
+            )]))
+        })
+        .collect();
+    steps.push(ok(text_body("Finished naturally.")));
+    let srv = start(steps).await;
+    let mut setup = Setup::new(dir.path(), &srv.url);
+    setup.limits = "max_turns = 0\nmax_tool_calls = 32";
+    let (engine, _) = setup.engine();
+    let outcome = run(&engine, "List then finish", None).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(outcome.turns, default_cap + 1);
+    assert_eq!(outcome.tool_calls, default_cap);
+    assert_eq!(
+        srv.requests.lock().unwrap().len(),
+        (default_cap + 1) as usize
+    );
+}
+
+#[tokio::test]
 async fn tool_output_and_write_limits_are_enforced() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

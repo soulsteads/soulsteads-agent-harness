@@ -934,8 +934,17 @@ const CHK_TOOLS: &str = "tools = [\"read_file\"]";
 
 #[tokio::test]
 async fn checker_reads_a_file_and_its_decision_cites_its_own_attributed_result() {
+    assert_checker_reads_file_and_cites_result("").await;
+}
+
+#[tokio::test]
+async fn no_turn_cap_preserves_checker_investigation_and_completion() {
+    assert_checker_reads_file_and_cites_result("max_turns = 0").await;
+}
+
+async fn assert_checker_reads_file_and_cites_result(limits: &'static str) {
     let f = fx(
-        "",
+        limits,
         CHK_TOOLS,
         vec![
             tool("write_file", WRITE),

@@ -275,7 +275,7 @@ async fn read_file_window_preserves_lines_and_distinguishes_eof() {
     .unwrap();
     std::fs::write(d.path().join("empty"), "").unwrap();
     std::fs::write(d.path().join("many"), "x\n".repeat(202)).unwrap();
-    let tool = read_file_tool(d.path(), 1024);
+    let tool = read_file_tool(d.path(), 2048);
     let cases = [
         (
             json!({"path": "source", "end_line": 2}),
@@ -306,12 +306,77 @@ async fn read_file_window_preserves_lines_and_distinguishes_eof() {
         text.push_str(&format!("\n{number}: x"));
         text
     });
-    for args in [
-        json!({"path": "many", "start_line": 2}),
-        json!({"path": "many", "start_line": 2, "end_line": 201}),
-    ] {
-        assert_eq!(read_file(tool.as_ref(), args).await.unwrap(), expected);
-    }
+    assert_eq!(
+        read_file(
+            tool.as_ref(),
+            json!({"path": "many", "start_line": 2, "end_line": 201})
+        )
+        .await
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        read_file(tool.as_ref(), json!({"path": "many", "start_line": 2}))
+            .await
+            .unwrap(),
+        expected.replacen(
+            "[range complete]",
+            "[page complete; next_start_line=202]",
+            1
+        )
+    );
+}
+
+#[tokio::test]
+async fn read_file_pages_with_a_cursor_inside_the_output_budget() {
+    let d = tempfile::tempdir().unwrap();
+    let source = (1..=40)
+        .map(|n| format!("source {n:02} {}\n", "é".repeat(20)))
+        .collect::<String>();
+    std::fs::write(d.path().join("source"), source).unwrap();
+    let tool = read_file_tool(d.path(), 512);
+    let page = read_file(tool.as_ref(), json!({"path": "source"}))
+        .await
+        .unwrap();
+    assert!(page.len() <= 512);
+    let (header, lines) = page.split_once('\n').unwrap();
+    let next: u64 = header
+        .split_once("next_start_line=")
+        .unwrap()
+        .1
+        .trim_end_matches(']')
+        .parse()
+        .unwrap();
+    assert_eq!(lines.lines().count() as u64 + 1, next);
+    assert!(lines
+        .lines()
+        .last()
+        .unwrap()
+        .starts_with(&format!("{}: ", next - 1)));
+    let second = read_file(tool.as_ref(), json!({"path": "source", "start_line": next}))
+        .await
+        .unwrap();
+    assert!(second.len() <= 512);
+    assert!(second
+        .lines()
+        .nth(1)
+        .unwrap()
+        .starts_with(&format!("{next}: ")));
+
+    std::fs::write(
+        d.path().join("long"),
+        format!("{}\nnext\n", "a".repeat(600)),
+    )
+    .unwrap();
+    let large = read_file(tool.as_ref(), json!({"path": "long", "start_line": 1}))
+        .await
+        .unwrap();
+    assert!(large.contains("line 1 exceeds"));
+    assert!(
+        !large.contains("next_start_line=1"),
+        "do not offer a cursor that cannot advance"
+    );
+    assert!(large.len() <= 512);
 }
 
 #[tokio::test]
@@ -365,7 +430,7 @@ async fn read_file_window_distinguishes_scan_boundary_from_eof() {
     file.write_all(b"next\n").unwrap();
     assert_eq!(
         read_file(tool.as_ref(), wider).await.unwrap(),
-        "[scan limit reached]\n2: ready"
+        "[scan limit reached; try byte_offset=8388608]\n2: ready"
     );
 
     // With no LF in the selected line, the byte after the cap decides whether
@@ -380,8 +445,54 @@ async fn read_file_window_distinguishes_scan_boundary_from_eof() {
     file.write_all(b"\n").unwrap();
     assert_eq!(
         read_file(tool.as_ref(), exact).await.unwrap(),
-        "[scan limit reached]"
+        "[scan limit reached; try byte_offset=8388602]"
     );
+}
+
+#[tokio::test]
+async fn read_file_can_recover_beyond_the_line_scan_cap_and_inside_an_overlong_line() {
+    const CAP: u64 = 8 * 1024 * 1024;
+    let d = tempfile::tempdir().unwrap();
+    let mut f = std::fs::File::create(d.path().join("source")).unwrap();
+    f.seek(SeekFrom::Start(CAP)).unwrap();
+    f.write_all(b"end of long line\nrequested line\n").unwrap();
+    let tool = read_file_tool(d.path(), 512);
+    let line = read_file(tool.as_ref(), json!({"path":"source","start_line":2}))
+        .await
+        .unwrap();
+    assert!(line.contains(&format!("byte_offset={CAP}")), "{line}");
+    let large = read_file(tool.as_ref(), json!({"path":"source","start_line":1}))
+        .await
+        .unwrap();
+    assert!(large.contains("byte_offset=0"), "{large}");
+    let recovered = read_file(tool.as_ref(), json!({"path":"source","byte_offset":CAP}))
+        .await
+        .unwrap();
+    assert!(
+        recovered.ends_with("end of long line\nrequested line\n"),
+        "{recovered}"
+    );
+    assert!(recovered.len() <= 512);
+    let first = read_file(tool.as_ref(), json!({"path":"source","byte_offset":0}))
+        .await
+        .unwrap();
+    assert!(first.len() <= 512);
+    let (header, data) = first.split_once('\n').unwrap();
+    let next: u64 = header
+        .split_once("next_byte_offset=")
+        .unwrap()
+        .1
+        .trim_end_matches(']')
+        .parse()
+        .unwrap();
+    assert!(next > 0);
+    assert_eq!(next, data.len() as u64);
+    assert!(read_file(
+        tool.as_ref(),
+        json!({"path":"source","byte_offset":CAP,"start_line":2})
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]

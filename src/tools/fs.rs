@@ -2,7 +2,7 @@ use super::*;
 use crate::beneath::{Dir, Kind};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// A granted workspace. The root is canonicalised once at grant time (the
@@ -20,6 +20,8 @@ pub struct Workspace {
 const MAX_LIST: usize = 1000;
 const MAX_READ_LINES: u64 = 200;
 const MAX_READ_SCAN_BYTES: usize = 8 * 1024 * 1024;
+const MIN_READ_PAGE_BYTES: usize = 256;
+const READ_PAGE_HEADER_BYTES: usize = 96;
 
 impl Workspace {
     pub fn new(root: &Path, max_read: usize, max_write: usize) -> std::io::Result<Self> {
@@ -136,7 +138,7 @@ impl Tool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &'static str {
-        "Read a UTF-8 workspace file. Omit line bounds for a byte-limited prefix, or use start_line and/or end_line for up to 200 numbered lines. Set cargo_diagnostics=true with a workspace-relative Cargo JSONL file and no line bounds for admitted primary Rust source locations."
+        "Read a UTF-8 workspace file. Large files return numbered pages; pass next_start_line as start_line to continue. Use start_line and/or end_line for up to 200 numbered lines. Use byte_offset instead of line bounds for an overlong line or scan limit. Set cargo_diagnostics=true with a workspace-relative Cargo JSONL file and no line or byte bounds for admitted primary Rust source locations."
     }
     fn parameters(&self) -> Value {
         path_schema(json!({
@@ -144,6 +146,7 @@ impl Tool for ReadFile {
                 "description":"First line to read (defaults to 1 when end_line is given)"},
             "end_line": {"type":"integer", "minimum":1, "maximum":u64::MAX,
                 "description":"Last line to read (defaults to a window of up to 200 lines from start_line)"},
+            "byte_offset":{"type":"integer","minimum":0,"maximum":u64::MAX,"description":"Read a bounded text excerpt from a zero-based byte offset. Pass next_byte_offset to continue. Mutually exclusive with line bounds and cargo_diagnostics."},
             "cargo_diagnostics":{"type":"boolean","description":"Return primary Rust locations from a Cargo JSONL file within the workspace. Mutually exclusive with line bounds."}
         }))
     }
@@ -176,9 +179,12 @@ impl ReadFile {
                 ))
             }
         }
-        if args.get("start_line").is_some() || args.get("end_line").is_some() {
+        if ["start_line", "end_line", "byte_offset"]
+            .iter()
+            .any(|n| args.get(n).is_some())
+        {
             return Err(ToolError::Failed(
-                "cargo_diagnostics cannot be combined with line bounds".into(),
+                "cargo_diagnostics cannot be combined with line or byte bounds".into(),
             ));
         }
         let path = str_arg(args, "path")?;
@@ -206,6 +212,21 @@ impl ReadFile {
         }
         let start = line_bound(args, "start_line")?;
         let end = line_bound(args, "end_line")?;
+        let offset = args
+            .get("byte_offset")
+            .map(|v| {
+                v.as_u64().ok_or_else(|| {
+                    ToolError::Failed(
+                        "byte_offset must be a nonnegative integer (up to u64::MAX)".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        if offset.is_some() && (start.is_some() || end.is_some()) {
+            return Err(ToolError::Failed(
+                "byte_offset cannot be combined with line bounds".into(),
+            ));
+        }
         let range = if start.is_some() || end.is_some() {
             let start = start.unwrap_or(1);
             let end = end.unwrap_or_else(|| start.saturating_add(MAX_READ_LINES - 1));
@@ -221,7 +242,7 @@ impl ReadFile {
         } else {
             None
         };
-        let f = ws
+        let mut f = ws
             .base
             .open_file(&rel, libc::O_RDONLY, 0, None)
             .map_err(map_io)?;
@@ -229,16 +250,31 @@ impl ReadFile {
             return Err(ToolError::Failed("not a regular file (directory)".into()));
         }
         require_regular(&f)?;
+        if let Some(offset) = offset {
+            return read_byte_page(f, offset, ws.max_read, cancel);
+        }
         if let Some((start, end)) = range {
-            return read_window(f, start, end, ws.max_read, cancel);
+            return read_window(
+                f,
+                start,
+                end,
+                ws.max_read,
+                end == start.saturating_add(MAX_READ_LINES - 1) && args.get("end_line").is_none(),
+                cancel,
+            );
         }
         let mut buf = Vec::new();
-        f.take(ws.max_read as u64 + 1)
+        (&mut f)
+            .take(ws.max_read as u64 + 1)
             .read_to_end(&mut buf)
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let truncated = buf.len() > ws.max_read;
         buf.truncate(ws.max_read);
         let mut text = String::from_utf8_lossy(&buf).into_owned();
+        if ws.max_read >= MIN_READ_PAGE_BYTES && (truncated || text.len() > ws.max_read) {
+            f.seek(SeekFrom::Start(0)).map_err(map_io)?;
+            return read_window(f, 1, MAX_READ_LINES, ws.max_read, true, cancel);
+        }
         if truncated {
             text.push_str("\n[truncated at read limit]");
         }
@@ -258,19 +294,87 @@ fn line_bound(args: &Value, name: &str) -> Result<Option<u64>, ToolError> {
         .transpose()
 }
 
+fn read_byte_page(
+    mut file: fs::File,
+    offset: u64,
+    max_read: usize,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    if max_read < MIN_READ_PAGE_BYTES {
+        return Err(ToolError::Failed(
+            "byte_offset requires a tool output budget of at least 256 bytes".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(ToolError::Failed("read cancelled".into()));
+    }
+    if offset >= file.metadata().map_err(map_io)?.len() {
+        return Ok(ToolOutput {
+            text: "[end of file: no bytes at offset]".into(),
+        });
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(map_io)?;
+    // Invalid UTF-8 may expand to three output bytes for each input byte.
+    let limit = ((max_read - READ_PAGE_HEADER_BYTES) / 3).min(MAX_READ_SCAN_BYTES);
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(map_io)?;
+    if cancel.is_cancelled() {
+        return Err(ToolError::Failed("read cancelled".into()));
+    }
+    let more = bytes.len() > limit;
+    if more {
+        bytes.truncate(limit);
+        if let Some(e) = std::str::from_utf8(&bytes)
+            .err()
+            .filter(|e| e.error_len().is_none())
+        {
+            bytes.truncate(e.valid_up_to());
+        }
+    }
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| ToolError::Failed("byte range overflow".into()))?;
+    let status = if more {
+        format!("next_byte_offset={end}")
+    } else {
+        "end of file".into()
+    };
+    Ok(ToolOutput {
+        text: format!(
+            "[bytes {offset}..{end}; {status}]\n{}",
+            String::from_utf8_lossy(&bytes)
+        ),
+    })
+}
+
 fn read_window(
     mut file: fs::File,
     start: u64,
     end: u64,
     max_read: usize,
+    implicit_end: bool,
     cancel: &CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
     let mut scan_left = MAX_READ_SCAN_BYTES;
     let mut selected_left = max_read;
+    let page_limit = (max_read >= MIN_READ_PAGE_BYTES).then(|| max_read - READ_PAGE_HEADER_BYTES);
     let mut chunk = [0; 8192];
     let mut number = 1;
+    let mut offset = 0;
+    let mut line_offset = 0;
     let mut line = Vec::new();
     let mut text = String::new();
+    let page_end = |text: &str, number, line_offset| {
+        if page_limit.is_none() {
+            "[selected byte limit reached]".to_owned()
+        } else if text.is_empty() {
+            format!("[line {number} exceeds page budget; try byte_offset={line_offset}]")
+        } else {
+            format!("[selected byte limit reached; next_start_line={number}]")
+        }
+    };
     let outcome = 'scan: loop {
         if cancel.is_cancelled() {
             return Err(ToolError::Failed("read cancelled".into()));
@@ -284,17 +388,21 @@ fn read_window(
             Err(err) => return Err(ToolError::Failed(err.to_string())),
         };
         if count == 0 {
-            if !line.is_empty() {
-                append_numbered_line(&mut text, number, &line);
+            if !line.is_empty() && !append_numbered_line(&mut text, number, &line, page_limit) {
+                break page_end(&text, number, line_offset);
             }
             break if text.is_empty() {
-                "[end of file: no lines in range]"
+                "[end of file: no lines in range]".to_owned()
             } else {
-                "[end of file]"
+                "[end of file]".to_owned()
             };
         }
         if scan_left == 0 {
-            break "[scan limit reached]";
+            if page_limit.is_some() {
+                let resume = if line.is_empty() { offset } else { line_offset };
+                break format!("[scan limit reached; try byte_offset={resume}]");
+            }
+            break "[scan limit reached]".to_owned();
         }
         scan_left -= count;
 
@@ -302,33 +410,46 @@ fn read_window(
             let complete = bytes.ends_with(b"\n");
             if number >= start {
                 if bytes.len() > selected_left {
-                    break 'scan "[selected byte limit reached]";
+                    break 'scan page_end(&text, number, line_offset);
                 }
                 selected_left -= bytes.len();
                 line.extend_from_slice(bytes);
                 if complete {
-                    append_numbered_line(&mut text, number, &line);
+                    if !append_numbered_line(&mut text, number, &line, page_limit) {
+                        break 'scan page_end(&text, number, line_offset);
+                    }
                     line.clear();
                 }
             }
+            offset += bytes.len();
             if complete {
+                line_offset = offset;
                 if number == end {
-                    break 'scan "[range complete]";
+                    if implicit_end && page_limit.is_some() && number < u64::MAX {
+                        break 'scan format!("[page complete; next_start_line={}]", number + 1);
+                    }
+                    break 'scan "[range complete]".to_owned();
                 }
                 number += 1;
             }
         }
     };
-    text.insert_str(0, outcome);
+    text.insert_str(0, &outcome);
     Ok(ToolOutput { text })
 }
 
-fn append_numbered_line(text: &mut String, number: u64, line: &[u8]) {
+fn append_numbered_line(text: &mut String, number: u64, line: &[u8], limit: Option<usize>) -> bool {
     let content = line
         .strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))
         .unwrap_or(line);
+    let start = text.len();
     write!(text, "\n{number}: {}", String::from_utf8_lossy(content)).unwrap();
+    if limit.is_some_and(|limit| text.len() > limit) {
+        text.truncate(start);
+        return false;
+    }
+    true
 }
 
 #[async_trait]
