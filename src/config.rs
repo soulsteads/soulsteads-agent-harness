@@ -1112,6 +1112,8 @@ impl ProviderKind {
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     pub max_turns: u32,
+    /// Allow one retry of an interrupted model stream per uncapped standalone run.
+    pub retry_interrupted_stream: bool,
     pub max_tool_calls: u32,
     pub max_model_response_bytes: usize,
     pub tool_output_max_bytes: usize,
@@ -1186,6 +1188,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_turns: 16,
+            retry_interrupted_stream: false,
             max_tool_calls: 64,
             max_model_response_bytes: 1 << 20,
             tool_output_max_bytes: 32 * 1024,

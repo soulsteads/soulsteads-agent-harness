@@ -81,6 +81,10 @@ pub enum Event {
     RunStarted {
         system_sha256: String,
     },
+    ProviderStreamRetry {
+        failed_request_ordinal: u32,
+        stage: String,
+    },
     ModelRequest {
         turn: u32,
         messages: usize,

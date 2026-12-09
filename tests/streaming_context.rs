@@ -144,6 +144,87 @@ async fn a_stream_that_ends_early_fails_the_run_without_executing_partial_tool_c
 }
 
 #[tokio::test]
+async fn opted_in_stream_recovery_retries_the_model_not_its_partial_tools() {
+    let d = tempfile::tempdir().unwrap();
+    let partial = chunk(
+        json!({"content":"discard this","tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"partial.txt\",\"content\":\"x\"}"}}]}),
+        None,
+    );
+    let srv = start(vec![
+        ok(format!("data: {partial}\n\n")),
+        ok(sse(&[chunk(json!({"content":"Recovered"}), Some("stop"))])),
+    ])
+    .await;
+    let s = streaming_setup(d.path(), &srv.url);
+    let ws = s.workspace();
+    let p = enable_stream(&s);
+    let text = std::fs::read_to_string(&p).unwrap().replacen(
+        "[limits]\n",
+        "[limits]\nretry_interrupted_stream = true\n",
+        1,
+    );
+    std::fs::write(&p, text).unwrap();
+    let (e, sink) = engine_from(&p, &s);
+    let o = run(&e, "write", None).await;
+    assert_eq!(o.status, RunStatus::Completed, "{o:?}");
+    assert_eq!(o.final_text.as_deref(), Some("Recovered"));
+    assert_eq!(o.turns, 2);
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert!(!ws.join("partial.txt").exists());
+    let events = sink.events();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, Event::ToolAttempt { .. })));
+    let visible: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::AssistantDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, ["Recovered"]);
+    assert!(events.iter().any(|e| matches!(&e.event,
+        Event::ProviderStreamRetry { failed_request_ordinal: 1, stage } if stage == "stream_incomplete")));
+}
+
+#[tokio::test]
+async fn opted_in_recovery_is_bounded_and_does_not_retry_http_errors() {
+    let interrupted = || {
+        ok(format!(
+            "data: {}\n\n",
+            chunk(json!({"content":"partial"}), None)
+        ))
+    };
+    for (first, second, max_turns, max_session_tokens, expected) in [
+        (interrupted(), interrupted(), 3, 0, 2),
+        (interrupted(), interrupted(), 1, 0, 1),
+        (interrupted(), interrupted(), 3, 99999, 1),
+        (
+            Step {
+                status: 400,
+                ..ok("{}".into())
+            },
+            interrupted(),
+            3,
+            0,
+            1,
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let srv = start(vec![first, second]).await;
+        let mut s = streaming_setup(d.path(), &srv.url);
+        let limits = format!("max_turns = {max_turns}\nmax_session_tokens = {max_session_tokens}\nretry_interrupted_stream = true\n");
+        s.limits = &limits;
+        let p = enable_stream(&s);
+        let (e, _) = engine_from(&p, &s);
+        assert_eq!(run(&e, "write", None).await.status, RunStatus::Failed);
+        assert_eq!(srv.requests.lock().unwrap().len(), expected);
+    }
+}
+
+#[tokio::test]
 async fn streaming_uses_only_choice_zero_even_when_choices_are_interleaved() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(sse(&[
