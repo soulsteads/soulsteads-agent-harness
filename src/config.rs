@@ -1111,6 +1111,7 @@ impl ProviderKind {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
+    /// Maximum model turns per run; 0 disables only this limit.
     pub max_turns: u32,
     /// Allow one retry of an interrupted model stream per uncapped standalone run.
     pub retry_interrupted_stream: bool,
@@ -1182,6 +1183,12 @@ pub struct Limits {
     pub max_image_bytes: usize,
     /// Most images attached to one user message.
     pub max_images_per_message: usize,
+}
+
+impl Limits {
+    pub(crate) fn turn_limit_reached(&self, turns: u32) -> bool {
+        self.max_turns != 0 && turns >= self.max_turns
+    }
 }
 
 impl Default for Limits {
@@ -1372,11 +1379,7 @@ impl Config {
         {
             return Err(HarnessError::Config("mcp limits must be non-zero".into()));
         }
-        if l.max_turns == 0
-            || l.max_tool_calls == 0
-            || l.deadline_secs == 0
-            || l.max_acp_sessions == 0
-        {
+        if l.max_tool_calls == 0 || l.deadline_secs == 0 || l.max_acp_sessions == 0 {
             return Err(HarnessError::Config("limits must be non-zero".into()));
         }
         if l.auto_compact_bytes != 0

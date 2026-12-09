@@ -122,7 +122,7 @@ pub fn validate_config(c: &Config) -> Result<(), HarnessError> {
         return Err(bad("child instructions must contain 1..16384 bytes"));
     }
     if d.max_requests == 0
-        || d.max_requests > c.limits.max_turns
+        || (c.limits.max_turns != 0 && d.max_requests > c.limits.max_turns)
         || d.max_tool_calls == 0
         || d.max_tool_calls > c.limits.max_tool_calls
         || d.deadline_secs == 0
@@ -591,7 +591,11 @@ impl Engine {
                 self.policy.limits.max_write_bytes,
             )?);
             let mut limits = self.policy.limits.clone();
-            limits.max_turns = limits.max_turns.min(d.max_requests);
+            limits.max_turns = if limits.max_turns == 0 {
+                d.max_requests
+            } else {
+                limits.max_turns.min(d.max_requests)
+            };
             limits.max_tool_calls = limits.max_tool_calls.min(d.max_tool_calls);
             limits.deadline_secs = limits.deadline_secs.min(d.deadline_secs);
             let grants = Grants {

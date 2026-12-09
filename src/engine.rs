@@ -1317,6 +1317,7 @@ impl Engine {
         state.messages = selected;
 
         // Per-run registry: never bind a shared Engine to another session.
+        let mut last_active_checkpoint_bytes = None;
         let mut registry = self.registry.clone();
         registry.bind_a2a_reads(&self.store, &session_id);
         // Freeze search evidence before this run's messages or results exist.
@@ -1604,7 +1605,7 @@ impl Engine {
                                 None,
                             ).await?;
                         }
-                        if turns >= limits.max_turns {
+                        if limits.turn_limit_reached(turns) {
                             break 'run self.finish(
                                 &mut ctx,
                                 &run_id,
@@ -1818,7 +1819,7 @@ impl Engine {
                                     ).await?
                                 }
                                 Ok(Err(e)) => {
-                                    if stream_retry_available && turns < limits.max_turns {
+                                    if stream_retry_available && !limits.turn_limit_reached(turns) {
                                         if let HarnessError::Provider { kind: "transport", facts: Some(facts), .. } = &e {
                                             if matches!(facts.stage, "stream_read" | "stream_incomplete") {
                                                 if let Some(s) = pre_check(&cancel, deadline) {
@@ -2119,7 +2120,11 @@ impl Engine {
                         // every effect is recorded and no call is unanswered. Keep the
                         // already-held writer lock: the active helper journals directly
                         // instead of recursively reopening this run.
-                        let threshold = limits.auto_compact_bytes;
+                        let threshold = compaction::active_trigger(
+                            limits.auto_compact_bytes,
+                            limits.max_context_bytes,
+                            last_active_checkpoint_bytes,
+                        );
                         let before_bytes = prepare_request(
                             &self.system_prompt,
                             &state.messages,
@@ -2143,7 +2148,7 @@ impl Engine {
                             // just-opened conversation.
                             && state.messages.len() >= 8
                             && before_bytes > threshold
-                            && turns < limits.max_turns
+                            && !limits.turn_limit_reached(turns)
                             && ctx.uncertain.is_empty()
                             && pre_check(&cancel, deadline).is_none()
                         {
@@ -2167,6 +2172,14 @@ impl Engine {
                             match compaction {
                                 Ok((selected, selection)) => {
                                     state.messages = selected;
+                                    last_active_checkpoint_bytes = Some(prepare_request(
+                                        &self.system_prompt,
+                                        &state.messages,
+                                        limits.max_context_bytes,
+                                        turns.saturating_add(1),
+                                        true,
+                                        skill.as_deref(),
+                                    ).before_bytes);
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),
@@ -2337,7 +2350,7 @@ impl Engine {
                 None
             );
         }
-        if *turns >= limits.max_turns {
+        if limits.turn_limit_reached(*turns) {
             done!(
                 RunStatus::LimitExceeded,
                 limit("max_turns: no turn left for the before_stop check"),
@@ -2815,7 +2828,7 @@ impl Engine {
                     ))
                 } else if *used >= limits.max_tool_calls {
                     Some("max_tool_calls: no tool call left to continue with".to_string())
-                } else if *turns >= limits.max_turns {
+                } else if limits.turn_limit_reached(*turns) {
                     Some("max_turns: no turn left to continue with".to_string())
                 } else {
                     None
@@ -2906,7 +2919,7 @@ impl Engine {
         let mut first = true;
         loop {
             if !first {
-                if *turns >= limits.max_turns {
+                if limits.turn_limit_reached(*turns) {
                     return Ok(Investigated::Refused(
                         "max_turns: no turn left for the checker's next investigation request"
                             .into(),

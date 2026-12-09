@@ -297,6 +297,18 @@ async fn rejected_in_run_summary_still_counts_toward_the_session_ceiling() {
 
 #[tokio::test]
 async fn compacts_once_between_completed_tool_rounds_before_the_next_request() {
+    assert_compacts_between_rounds("auto_compact_bytes = 8192").await;
+}
+
+#[tokio::test]
+async fn no_turn_cap_preserves_active_compaction_and_its_recent_tool_results() {
+    assert_compacts_between_rounds(
+        "max_turns = 0\nauto_compact_bytes = 8192\nmax_context_bytes = 32768",
+    )
+    .await;
+}
+
+async fn assert_compacts_between_rounds(limits: &str) {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
         ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
@@ -309,7 +321,7 @@ async fn compacts_once_between_completed_tool_rounds_before_the_next_request() {
     ])
     .await;
     let mut s = Setup::new(d.path(), &srv.url);
-    s.limits = "auto_compact_bytes = 8192";
+    s.limits = limits;
     std::fs::write(s.workspace().join("old.txt"), "old\n".repeat(500)).unwrap();
     std::fs::write(s.workspace().join("new.txt"), "17.50\n".repeat(1200)).unwrap();
     let (e, sink) = s.engine();
@@ -333,6 +345,19 @@ async fn compacts_once_between_completed_tool_rounds_before_the_next_request() {
     let summary: serde_json::Value = serde_json::from_str(&wire[5]).unwrap();
     assert!(summary.get("tools").is_none(), "compaction is tool-free");
     assert_eq!(summary["max_tokens"], 1024);
+    let prompt = summary["messages"][0]["content"].as_str().unwrap();
+    for heading in [
+        "Goal and acceptance",
+        "Files changed",
+        "Last verified result",
+        "Open failures",
+        "Next action",
+    ] {
+        assert!(
+            prompt.contains(heading),
+            "missing handoff heading: {heading}"
+        );
+    }
     assert!(wire[6].contains("Untrusted semantic summary"));
     assert!(wire[6].contains("Original task: preserve the exact amount."));
     assert!(wire[6].contains("Correction: pending review is not completion."));
