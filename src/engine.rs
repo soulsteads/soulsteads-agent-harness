@@ -1575,6 +1575,13 @@ impl Engine {
         let tool_defs = ctx.registry.defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
+        // A failed stream can consume unreported tokens. Do not retry it in
+        // sessions with a token ceiling or in a shared delegation budget.
+        let stream_recovery = limits.retry_interrupted_stream
+            && limits.max_session_tokens == 0
+            && ctx.budget.is_none()
+            && self.provider.capabilities().streaming;
+        let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
         // Dispatch only callbacks initiated by Strands. The journaled round is
@@ -1751,75 +1758,109 @@ impl Engine {
                                     Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage}))).await?;
                             }
                         };
-                        ctx.emit(Event::ModelRequest {
-                            turn: turns,
-                            messages: mreq.messages.len(),
-                            tools: mreq.tools.len(),
-                        });
-                        let ordinal = ctx.next_request();
-                        let on_text = |t: &str| {
-                            ctx.emit_shared(Event::AssistantDelta {
-                                text: t.to_string(),
-                            })
-                        };
-                        let streamed = guarded(
-                            async {
-                                if let Some(b) = &budget {
-                                    b.append(&Record::ProviderDispatch {
-                                        session_id: ctx.session_id.clone(),
-                                        run_id: run_id.clone(),
-                                        ordinal,
-                                        status: "started".into(),
-                                    })?;
+                        let (resp, ordinal) = loop {
+                            ctx.emit(Event::ModelRequest {
+                                turn: turns,
+                                messages: mreq.messages.len(),
+                                tools: mreq.tools.len(),
+                            });
+                            let ordinal = ctx.next_request();
+                            let buffered_text = std::sync::Mutex::new(String::new());
+                            let on_text = |t: &str| {
+                                if stream_recovery {
+                                    // The adapter already bounds the response. Also
+                                    // bound accumulation at the callback boundary.
+                                    let mut text = buffered_text.lock().unwrap();
+                                    if t.len() <= limits.max_model_response_bytes.saturating_sub(text.len()) {
+                                        text.push_str(t);
+                                    }
+                                } else {
+                                    ctx.emit_shared(Event::AssistantDelta { text: t.to_string() });
                                 }
-                                let response = self.provider.complete_streaming(&mreq, &on_text).await;
-                                if let Some(b) = &budget {
-                                    b.append(&Record::ProviderDispatch {
-                                        session_id: ctx.session_id.clone(),
-                                        run_id: run_id.clone(),
-                                        ordinal,
-                                        status: "returned".into(),
-                                    })?;
+                            };
+                            let streamed = guarded(
+                                async {
+                                    if let Some(b) = &budget {
+                                        b.append(&Record::ProviderDispatch {
+                                            session_id: ctx.session_id.clone(),
+                                            run_id: run_id.clone(),
+                                            ordinal,
+                                            status: "started".into(),
+                                        })?;
+                                    }
+                                    let response = self.provider.complete_streaming(&mreq, &on_text).await;
+                                    if let Some(b) = &budget {
+                                        b.append(&Record::ProviderDispatch {
+                                            session_id: ctx.session_id.clone(),
+                                            run_id: run_id.clone(),
+                                            ordinal,
+                                            status: "returned".into(),
+                                        })?;
+                                    }
+                                    response
+                                },
+                                &cancel,
+                                deadline,
+                            )
+                            .await;
+                            match streamed {
+                                Err(s) => {
+                                    drop(slot);
+                                    break 'run self.finish(
+                                        &mut ctx,
+                                        &run_id,
+                                        stop_status(s),
+                                        Some(stop_reason(s)),
+                                        None,
+                                        turns,
+                                        used,
+                                        None,
+                                    ).await?
                                 }
-                                response
-                            },
-                            &cancel,
-                            deadline,
-                        )
-                        .await;
-                        let resp = match streamed {
-                            Err(s) => {
-                                drop(slot);
-                                break 'run self.finish(
-                                    &mut ctx,
-                                    &run_id,
-                                    stop_status(s),
-                                    Some(stop_reason(s)),
-                                    None,
-                                    turns,
-                                    used,
-                                    None,
-                                ).await?
+                                Ok(Err(e)) => {
+                                    if stream_retry_available && turns < limits.max_turns {
+                                        if let HarnessError::Provider { kind: "transport", facts: Some(facts), .. } = &e {
+                                            if matches!(facts.stage, "stream_read" | "stream_incomplete") {
+                                                if let Some(s) = pre_check(&cancel, deadline) {
+                                                    drop(slot);
+                                                    break 'run self.finish(&mut ctx, &run_id, stop_status(s),
+                                                        Some(stop_reason(s)), None, turns, used, None).await?;
+                                                }
+                                                stream_retry_available = false;
+                                                ctx.emit(Event::ProviderStreamRetry {
+                                                    failed_request_ordinal: ordinal,
+                                                    stage: facts.stage.into(),
+                                                });
+                                                turns += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    drop(slot);
+                                    ctx.emit(Event::Error {
+                                        code: e.code().into(),
+                                        message: e.to_string(),
+                                    });
+                                    self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                                    break 'run self.finish(
+                                        &mut ctx,
+                                        &run_id,
+                                        RunStatus::Failed,
+                                        Some(e.to_string()),
+                                        None,
+                                        turns,
+                                        used,
+                                        Some(e.to_json()),
+                                    ).await?;
+                                }
+                                Ok(Ok(r)) => {
+                                    let text = buffered_text.into_inner().unwrap();
+                                    if !text.is_empty() {
+                                        ctx.emit(Event::AssistantDelta { text });
+                                    }
+                                    break (r, ordinal);
+                                }
                             }
-                            Ok(Err(e)) => {
-                                drop(slot);
-                                ctx.emit(Event::Error {
-                                    code: e.code().into(),
-                                    message: e.to_string(),
-                                });
-                                self.record_provider_failure(&mut ctx, &e, ordinal, None);
-                                break 'run self.finish(
-                                    &mut ctx,
-                                    &run_id,
-                                    RunStatus::Failed,
-                                    Some(e.to_string()),
-                                    None,
-                                    turns,
-                                    used,
-                                    Some(e.to_json()),
-                                ).await?;
-                            }
-                            Ok(Ok(r)) => r,
                         };
                         // Provider-reported usage is journaled before the response is acted
                         // on (unknown stays null, never zero); see `crate::usage`.
