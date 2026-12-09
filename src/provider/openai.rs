@@ -315,10 +315,11 @@ impl Provider for OpenAiCompat {
             .map(|r| self.scrub_ok(r))
             .map_err(|e| self.scrub(e));
         }
+        let request_id = validated_router_request_id(resp.headers(), self.api_key.as_deref());
         read_sse_response(resp, req.max_response_bytes, on_text)
             .await
             .map(|r| self.scrub_ok(r))
-            .map_err(|e| self.scrub(e))
+            .map_err(|e| self.scrub(e.with_router_diagnostics(request_id, None)))
     }
 }
 

@@ -20,22 +20,93 @@ const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 const KNOWN_ERROR: &[u8] = br#"{"error":{"message":"fixture provider prose","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
 
 async fn fixture_response(body: &[u8], request_ids: &[&str]) -> (String, JoinHandle<()>) {
+    fixture(
+        body,
+        request_ids,
+        StatusCode::BAD_REQUEST,
+        "application/json",
+    )
+    .await
+}
+
+async fn fixture(
+    body: &[u8],
+    request_ids: &[&str],
+    status: StatusCode,
+    content_type: &'static str,
+) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
     let body = body.to_vec();
     let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/json".parse().unwrap());
+    headers.insert("content-type", content_type.parse().unwrap());
     for id in request_ids {
         headers.append("x-request-id", id.parse().unwrap());
     }
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(move || async move { (StatusCode::BAD_REQUEST, headers, body) }),
+        post(move || async move { (status, headers, body) }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{address}/v1"), server)
+}
+
+#[tokio::test]
+async fn retains_only_a_validated_request_id_on_interrupted_streams() {
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    let env = format!("FIXTURE_ROUTER_KEY_{}", uuid::Uuid::new_v4().simple());
+    std::env::set_var(&env, &key);
+    for (ids, expected) in [
+        (vec![REQUEST_ID], Some(REQUEST_ID)),
+        (vec!["invalid"], None),
+        (vec![REQUEST_ID, REQUEST_ID], None),
+        (vec![key.as_str()], None),
+    ] {
+        let (url, server) = fixture(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            &ids,
+            StatusCode::OK,
+            "text/event-stream",
+        )
+        .await;
+        let provider = OpenAiCompat::from_config(&ProviderConfig {
+            base_url: Some(url),
+            model: Some("router-fixture".into()),
+            stream: Some(true),
+            api_key_env: Some(env.clone()),
+            ..ProviderConfig::default()
+        })
+        .unwrap();
+        let req = ModelRequest {
+            max_output_tokens: Some(16),
+            messages: vec![],
+            tools: vec![],
+            require_tool_call: false,
+            max_response_bytes: 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.complete_streaming(&req, &|_| {}),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        let error = result.unwrap().unwrap_err();
+        let diag = ProviderDiagnostic::from_error(
+            &error,
+            1,
+            &provider.endpoint_id(),
+            provider.model(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(diag.stage, "stream_incomplete");
+        assert_eq!(diag.request_id.as_deref(), expected);
+    }
+    std::env::remove_var(&env);
 }
 
 async fn diagnostic_for(
