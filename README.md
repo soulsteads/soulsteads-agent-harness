@@ -1,5 +1,10 @@
 # Soulsteads Harness
 
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
+
+**Run model sessions with explicitly granted tools and inspectable local journals.**
+
 A standalone Linux CLI for running a model with explicitly granted tools in a
 local workspace. It records each session in a local journal so you can inspect
 what happened and continue in a fresh process. You supply the model endpoint.
@@ -8,6 +13,23 @@ This source preview covers local CLI tasks, explicit tool approval, and
 session inspection and recovery on Linux x86-64. ACP, MCP, Agent Skills
 and loopback A2A are optional and have separate scope and setup. See the
 [recorded qualification and preview limits](docs/QUALIFICATION.md).
+
+## What you can do
+
+Soulsteads Harness runs model sessions in a local workspace using explicitly granted tools. It records sessions in a local journal so you can inspect what happened. It runs sessions; it does not manage durable agent homes or their configuration.
+
+**Harness runs a session; [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) manages the files and settings an agent keeps between runs.** Use Harness when you need to connect a model to a workspace and resume the resulting session later.
+
+## Try it
+
+Start with the [read-only task example](#run-a-read-only-task). It creates a disposable project and demonstrates a bounded task before you configure a real workspace. For a safe orientation without running a session, use `soulsteads-harness --help`.
+
+## Guides
+
+- [Install and verify a source build](#install-from-source)
+- [Run a read-only task](#run-a-read-only-task)
+- [Inspect sessions and recover](#inspect-and-recover)
+- [Operator guides](#operator-guides), including release and operations details
 
 ## Install from source
 
@@ -120,3 +142,7 @@ diagnostic rather than a raw journal or config.
 
 Licensed under [Apache-2.0](LICENSE). Third-party components retain their own
 licenses and notices. See [distribution notes](docs/OPERATIONS.md#distribution).
+
+## License
+
+See [LICENSE](LICENSE).

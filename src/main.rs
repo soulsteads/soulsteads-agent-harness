@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "soulsteads-harness",
     version,
-    about = "Standalone native agent harness (engine, CLI, ACP agent over stdio)"
+    about = "Run model sessions in a local workspace with explicitly granted tools",
+    after_help = "Next: follow the read-only task in README.md, then see Inspect and recover for session review."
 )]
 struct Cli {
     /// Agent config (TOML).
