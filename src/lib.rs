@@ -26,11 +26,19 @@ pub mod plugins;
 pub mod policy;
 pub mod private;
 pub mod provider;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
+#[cfg(not(target_os = "linux"))]
+#[path = "sandbox_unavailable.rs"]
 pub mod sandbox;
 pub mod skills;
 pub mod tasks;
 pub mod tls;
 pub mod tools;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod trusted_launch;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[path = "trusted_launch_unavailable.rs"]
 pub mod trusted_launch;
 pub mod usage;
 

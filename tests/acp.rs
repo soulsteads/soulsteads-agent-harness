@@ -1406,11 +1406,7 @@ async fn acp_client_disconnect_mid_mcp_call_kills_the_server_and_its_grandchild(
     }
     assert!(seen, "the MCP tool never started");
     let pids = pids(&notes);
-    let alive = |pid: i32| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|t| t.rsplit(") ").next().is_some_and(|r| !r.starts_with('Z')))
-            .unwrap_or(false)
-    };
+    let alive = |pid: i32| common::process_state(pid).is_some_and(common::live_state);
     assert!(pids.iter().all(|p| alive(*p)));
     // client disconnect: close the agent's stdin
     p.stdin = None;
@@ -1420,9 +1416,9 @@ async fn acp_client_disconnect_mid_mcp_call_kills_the_server_and_its_grandchild(
         .unwrap();
     assert!(st.code().is_some());
     // The harness has exited, so nothing may remain: the server is no longer
-    // running and has no /proc entry at all (a leaked zombie would keep one only
+    // running and is absent from the process table (a leaked zombie would remain only
     // until init reaps it, so allow a short settle window for that).
-    let gone = |pid: i32| std::fs::metadata(format!("/proc/{pid}")).is_err();
+    let gone = |pid: i32| common::process_state(pid).is_none();
     for _ in 0..80 {
         if pids.iter().all(|p| !alive(*p)) && gone(pids[0]) {
             return;

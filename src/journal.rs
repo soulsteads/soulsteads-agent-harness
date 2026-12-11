@@ -1724,7 +1724,7 @@ pub fn linked_session_files(home: &Path) -> Result<Vec<PathBuf>, String> {
                 base.stat_nofollow(&agent_rel)
                     .map_err(|e| unverifiable(&home.join(&agent_rel), e))?
                     .0
-                    == libc::S_IFDIR
+                    == libc::S_IFDIR as u32
             }
             _ => false,
         };
@@ -1745,7 +1745,7 @@ pub fn linked_session_files(home: &Path) -> Result<Vec<PathBuf>, String> {
             let (ty, nlink) = base
                 .stat_nofollow(&rel)
                 .map_err(|e| unverifiable(&home.join(&rel), e))?;
-            if ty != libc::S_IFDIR && nlink > 1 {
+            if ty != libc::S_IFDIR as u32 && nlink > 1 {
                 out.push(home.join(rel));
             }
         }

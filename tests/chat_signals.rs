@@ -84,15 +84,8 @@ fn wait_requests(srv: &FakeServer, n: usize) {
 }
 
 fn pid_alive(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => {
-            let st = s.rsplit(')').next().unwrap_or("").trim_start();
-            !st.starts_with('Z') && !st.starts_with('X')
-        }
-        Err(_) => false,
-    }
+    common::process_state(pid as i32).is_some_and(common::live_state)
 }
-
 fn slow(body: String, ms: u64) -> Step {
     Step {
         delay_ms: ms,
@@ -347,19 +340,8 @@ fn slow_mcp_toml(name: &str, pidfile: &std::path::Path) -> String {
 }
 
 fn group_alive(pgid: i32) -> bool {
-    // Any live (non-zombie) process whose process group is `pgid`.
-    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
-            return false;
-        };
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            let rest = s.rsplit(')').next().unwrap_or("");
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            f.len() > 2 && !f[0].starts_with('Z') && f[2] == pgid.to_string()
-        })
-    })
+    common::live_group_members(pgid) > 0
 }
-
 /// Kill ONLY a fixture group the test owns (after the assertions recorded
 /// the adverse result), so a failing run leaves nothing behind.
 fn reap_fixture_group(pgid: i32) {

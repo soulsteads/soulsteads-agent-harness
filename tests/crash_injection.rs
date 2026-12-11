@@ -41,17 +41,8 @@ fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 }
 
 fn alive(pid: i32) -> bool {
-    // signal 0: existence check; a zombie still counts as present, so also
-    // look at /proc/<pid>/stat state
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => !s.rsplit(") ").next().unwrap_or("").starts_with('Z'),
-        Err(_) => false,
-    }
+    common::process_state(pid).is_some_and(common::live_state)
 }
-
 struct Rig<'a> {
     s: &'a Setup<'a>,
     cfg: PathBuf,

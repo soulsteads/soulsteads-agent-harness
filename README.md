@@ -5,7 +5,7 @@
 
 **Run model sessions with explicitly granted tools and inspectable local journals.**
 
-A standalone Linux CLI for running a model with explicitly granted tools in a
+A standalone CLI for running a model with explicitly granted tools in a
 local workspace. It records each session in a local journal so you can inspect
 what happened and continue in a fresh process. You supply the model endpoint.
 
@@ -33,7 +33,7 @@ Start with the [read-only task example](#run-a-read-only-task). It creates a dis
 
 ## Install from source
 
-Use Linux x86_64, a current stable Rust toolchain, and a C compiler and linker
+Use Linux or macOS, a current stable Rust toolchain, and a C compiler and linker
 for the TLS dependency. The preparation build used Rust and Cargo 1.100.0.
 From the extracted source directory:
 
@@ -49,6 +49,12 @@ soulsteads-harness --version
 Skip the fetch if you already have the locked dependencies cached. For an
 offline build, test and installed smoke check, use the
 [Linux verification command](docs/OPERATIONS.md#verify-on-linux-without-credentials).
+
+On macOS, run the source test suite with `cargo test --locked`. Landlock and
+delegated trusted launch require Linux. A configuration that requests either
+is refused on macOS. Native read-only and file-tool sessions use the same
+workspace grants. Use a Linux environment when you need kernel-confined
+command execution.
 
 ### What you can download
 

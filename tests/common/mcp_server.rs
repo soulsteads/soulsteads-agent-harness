@@ -572,7 +572,7 @@ impl ServerHandler for TestServer {
                 }
                 "pid" => ok(std::process::id().to_string()),
                 "spawn_child" => {
-                    let c = std::process::Command::new("/usr/bin/sleep")
+                    let c = std::process::Command::new("/bin/sleep")
                         .arg("300")
                         .spawn()
                         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;

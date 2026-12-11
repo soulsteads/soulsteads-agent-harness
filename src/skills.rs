@@ -587,6 +587,27 @@ pub fn discover_with(roots: &[PathBuf], limits: &Limits, require_single_link: bo
             if !md.is_dir() {
                 continue;
             }
+            // On a case-insensitive volume, looking up SKILL.md alone can
+            // silently admit a lowercase leaf. Check the directory spelling.
+            let mut exact = false;
+            let mut wrong_case = false;
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten().take(limits.skills_max_package_files) {
+                    let name = entry.file_name();
+                    exact |= name == "SKILL.md";
+                    wrong_case |= name.to_string_lossy().eq_ignore_ascii_case("SKILL.md")
+                        && name != "SKILL.md";
+                }
+            }
+            if wrong_case && !exact {
+                diag(
+                    &mut set,
+                    &dir,
+                    "wrong_case_skill_md",
+                    "found a `SKILL.md` with different letter case (e.g. `skill.md`); the file must be named exactly `SKILL.md`, so this directory is skipped".into(),
+                );
+                continue;
+            }
             let skill_md = dir.join("SKILL.md");
             let smd = match skill_md.symlink_metadata() {
                 Ok(m) => m,
@@ -595,28 +616,7 @@ pub fn discover_with(roots: &[PathBuf], limits: &Limits, require_single_link: bo
                         .push(format!("{} ({e})", skill_md.display()));
                     continue;
                 }
-                Err(_) => {
-                    // Not a skill directory, unless it holds a differently-cased
-                    // file name (`skill.md`): say so instead of staying silent.
-                    let wrong_case = std::fs::read_dir(&dir).is_ok_and(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .take(limits.skills_max_package_files)
-                            .any(|e| {
-                                let n = e.file_name();
-                                let n = n.to_string_lossy();
-                                n != "SKILL.md" && n.eq_ignore_ascii_case("SKILL.md")
-                            })
-                    });
-                    if wrong_case {
-                        diag(
-                            &mut set,
-                            &dir,
-                            "wrong_case_skill_md",
-                            "found a `SKILL.md` with different letter case (e.g. `skill.md`); the file must be named exactly `SKILL.md`, so this directory is skipped".into(),
-                        );
-                    }
-                    continue;
-                }
+                Err(_) => continue,
             };
             if smd.file_type().is_symlink() {
                 diag(
@@ -850,7 +850,7 @@ fn linked_files_in_package(
             let (ty, nlink) = base
                 .stat_nofollow(&child)
                 .map_err(|e| unverifiable(&child, e))?;
-            if ty == libc::S_IFDIR {
+            if ty == libc::S_IFDIR as u32 {
                 // Deeper than allowed: refused as too deep by `scan_package`.
                 if depth < limits.skills_max_package_depth {
                     stack.push((child, depth + 1));

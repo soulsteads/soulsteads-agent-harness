@@ -322,3 +322,48 @@ impl<'a> Setup<'a> {
         p
     }
 }
+
+pub struct Process {
+    pub pid: i32,
+    pub group: i32,
+    pub state: char,
+    pub command: String,
+}
+
+pub fn live_state(state: char) -> bool {
+    !matches!(state, 'Z' | 'X')
+}
+
+pub fn processes() -> Vec<Process> {
+    let result = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,pgid=,state=,command="])
+        .output()
+        .expect("read test process table");
+    assert!(result.status.success(), "{:?}", result.stderr);
+    String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(Process {
+                pid: fields.next()?.parse().ok()?,
+                group: fields.next()?.parse().ok()?,
+                state: fields.next()?.chars().next()?,
+                command: fields.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+pub fn process_state(pid: i32) -> Option<char> {
+    processes()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.state)
+}
+
+pub fn live_group_members(group: i32) -> usize {
+    processes()
+        .into_iter()
+        .filter(|p| p.group == group && live_state(p.state))
+        .count()
+}

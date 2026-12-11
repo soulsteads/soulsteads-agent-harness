@@ -1437,6 +1437,7 @@ fn required_evidence_needs_enabled_granted_tools_and_positive_budget() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_rejects_worker_only_but_default_and_explicit_false_stay_optional() {
     for mode in ["", "require_checker_evidence = false", REQUIRED] {
@@ -1471,6 +1472,7 @@ async fn required_evidence_rejects_worker_only_but_default_and_explicit_false_st
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_accepts_current_success_exact_alias_or_full_id_only() {
     for citation in ["alias", "full", "worker", "unknown"] {
@@ -1547,6 +1549,7 @@ async fn required_evidence_accepts_current_success_exact_alias_or_full_id_only()
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_failed_denied_invalid_and_subset_results_cannot_complete() {
     for (approval, args) in [
@@ -1592,6 +1595,7 @@ async fn required_evidence_failed_denied_invalid_and_subset_results_cannot_compl
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_failure_allows_worker_repair_and_fresh_check() {
     let f = command_fx(
@@ -1624,6 +1628,7 @@ async fn required_evidence_failure_allows_worker_repair_and_fresh_check() {
 /// that worker result as transcript-only (never this check's evidence), show
 /// no current result before the checker's own call, and ask unconditionally
 /// for that call; after the call the checker's result is listed as current.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_second_check_labels_worker_test_as_transcript_only() {
     let f = command_fx(
@@ -1694,6 +1699,7 @@ async fn required_evidence_second_check_labels_worker_test_as_transcript_only() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_prior_check_does_not_allow_tool_free_second_check() {
     let f = command_fx(
@@ -1715,6 +1721,7 @@ async fn required_evidence_prior_check_does_not_allow_tool_free_second_check() {
     assert!(o.reason.unwrap().contains("no current checker evidence"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_tool_free_refusal_preserves_cancellation_precedence() {
     let c = CancellationToken::new();
@@ -1842,6 +1849,7 @@ fn checker_commands_require_explicit_original_tool_and_command_grants() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_executes_test_artifacts_and_normalizes_current_citation() {
     let decision: (u64, Step) = (
@@ -1906,6 +1914,7 @@ async fn checker_command_executes_test_artifacts_and_normalizes_current_citation
     assert_eq!(f.calls(), 4);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_denials_do_not_execute_or_self_approve() {
     for (approval, args) in [
@@ -1942,6 +1951,7 @@ async fn checker_command_denials_do_not_execute_or_self_approve() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_nonzero_and_sandbox_denial_remain_error_evidence() {
     for outside in [false, true] {
@@ -1973,6 +1983,7 @@ async fn checker_command_nonzero_and_sandbox_denial_remain_error_evidence() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_retry() {
     for (cancel_run, required) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -2057,6 +2068,7 @@ async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_r
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_commands_cannot_reset_cumulative_limits() {
     for (limits, ran) in [("max_tool_calls = 1", false), ("max_turns = 3", true)] {

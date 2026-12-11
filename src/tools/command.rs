@@ -23,7 +23,9 @@ use super::fs::{map_io, Workspace};
 use super::*;
 use crate::config::{CommandsConfig, SandboxMode};
 use crate::sandbox::Ruleset;
-use crate::trusted_launch::{self, TrustedLaunch};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::trusted_launch;
+use crate::trusted_launch::TrustedLaunch;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -183,6 +185,7 @@ impl RunCommand {
             ));
         }
 
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let filter = self
             .trusted_launch
             .map(|_| trusted_launch::filter())
@@ -192,6 +195,7 @@ impl RunCommand {
                     "trusted launch could not prepare the kernel filter: {e}"
                 ))
             })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut cmd = match (self.trusted_launch, filter.as_ref()) {
             (Some(launch), Some(filter)) => launch.command(argv, filter),
             (None, None) => {
@@ -201,7 +205,19 @@ impl RunCommand {
             }
             _ => unreachable!("a trusted launch always has a filter"),
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let filter_fd = filter.as_ref().map(AsRawFd::as_raw_fd);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (mut cmd, filter_fd) = {
+            if self.trusted_launch.is_some() {
+                return Err(ToolError::Denied(
+                    "trusted launch requires Linux x86_64".into(),
+                ));
+            }
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).env_clear();
+            (cmd, None::<libc::c_int>)
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -231,22 +247,30 @@ impl RunCommand {
                     return Err(std::io::Error::last_os_error());
                 }
                 if let Some(fd) = filter_fd {
-                    // Detach the terminal and preserve the process-group
-                    // identity used by the existing command runner.
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Deny ambient descriptor inheritance; the only handoff is
-                    // the sealed, non-secret filter and the capture pipes.
-                    if libc::syscall(
-                        libc::SYS_close_range,
-                        3u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) != 0
-                        || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     {
-                        return Err(std::io::Error::last_os_error());
+                        // Detach the terminal and preserve the process-group
+                        // identity used by the existing command runner.
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // Deny ambient descriptor inheritance; the only handoff is
+                        // the sealed, non-secret filter and the capture pipes.
+                        if libc::syscall(
+                            libc::SYS_close_range,
+                            3u32,
+                            u32::MAX,
+                            libc::CLOSE_RANGE_CLOEXEC,
+                        ) != 0
+                            || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                    {
+                        let _ = fd;
+                        return Err(std::io::ErrorKind::Unsupported.into());
                     }
                 } else if let Some(fd) = rs_fd {
                     Ruleset::restrict_self_raw(fd)?;

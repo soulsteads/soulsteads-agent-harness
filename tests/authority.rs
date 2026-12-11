@@ -119,7 +119,17 @@ async fn seeded(d: &Path) -> (Layout, FakeServer) {
         steps.push(ok(text_body("done")));
     }
     let srv = start(steps).await;
-    write_cfg(&l, &srv.url, &l.ws, &[], "landlock");
+    write_cfg(
+        &l,
+        &srv.url,
+        &l.ws,
+        &[],
+        if cfg!(target_os = "linux") {
+            "landlock"
+        } else {
+            "none"
+        },
+    );
     let o = run(&l, &[]);
     assert_eq!(
         o.status.code(),
@@ -150,6 +160,7 @@ fn assert_refused(
     assert!(!l.ws.join("ran.txt").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn writable_root_covering_home_skills_or_config_is_refused_before_any_effect() {
     let d = tempfile::tempdir().unwrap();
@@ -195,7 +206,11 @@ async fn writable_root_covering_home_skills_or_config_is_refused_before_any_effe
 async fn workspace_covering_home_or_config_is_refused_for_run_command_in_any_sandbox_mode() {
     let d = tempfile::tempdir().unwrap();
     let (l, srv) = seeded(d.path()).await;
-    for sandbox in ["landlock", "none"] {
+    for &sandbox in if cfg!(target_os = "linux") {
+        &["landlock", "none"][..]
+    } else {
+        &["none"]
+    } {
         // Broad ancestor workspace: contains home, skills and the config.
         write_cfg(&l, &srv.url, &l.root, &[], sandbox);
         let before = sentinels(&l);
@@ -210,6 +225,7 @@ async fn workspace_covering_home_or_config_is_refused_for_run_command_in_any_san
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sibling_layout_and_narrowed_workspace_are_admitted() {
     let d = tempfile::tempdir().unwrap();
@@ -262,6 +278,7 @@ async fn sibling_layout_and_narrowed_workspace_are_admitted() {
     assert!(l.ws.join("narrowed.txt").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn control_without_overlap_the_attack_is_contained_by_landlock() {
     let d = tempfile::tempdir().unwrap();

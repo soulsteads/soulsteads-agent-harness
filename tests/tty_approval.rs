@@ -30,20 +30,48 @@ struct Pty {
 fn open_pty() -> Pty {
     // SAFETY: plain libc pty allocation; every result is checked.
     unsafe {
-        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        assert!(m >= 0);
-        assert_eq!(libc::grantpt(m), 0);
-        assert_eq!(libc::unlockpt(m), 0);
-        let mut buf = [0 as libc::c_char; 128];
-        assert_eq!(libc::ptsname_r(m, buf.as_mut_ptr(), buf.len()), 0);
-        let slave_path = std::ffi::CStr::from_ptr(buf.as_ptr())
-            .to_string_lossy()
-            .into_owned();
-        let sfd = libc::open(
-            buf.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        assert!(sfd >= 0);
+        #[cfg(target_os = "linux")]
+        let (m, sfd, slave_path) = {
+            let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(m >= 0);
+            assert_eq!(libc::grantpt(m), 0);
+            assert_eq!(libc::unlockpt(m), 0);
+            let mut buf = [0 as libc::c_char; 128];
+            assert_eq!(libc::ptsname_r(m, buf.as_mut_ptr(), buf.len()), 0);
+            let slave_path = std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            let sfd = libc::open(
+                buf.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
+            assert!(sfd >= 0);
+            (m, sfd, slave_path)
+        };
+        #[cfg(target_os = "macos")]
+        let (m, sfd, slave_path) = {
+            let (mut m, mut sfd) = (-1, -1);
+            let mut name = [0 as libc::c_char; libc::PATH_MAX as usize];
+            assert_eq!(
+                libc::openpty(
+                    &mut m,
+                    &mut sfd,
+                    name.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            assert!(libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC) >= 0);
+            assert!(libc::fcntl(sfd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0);
+            (
+                m,
+                sfd,
+                std::ffi::CStr::from_ptr(name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
         let master = Arc::new(OwnedFd::from_raw_fd(m));
         let out = Arc::new(Mutex::new(vec![]));
         let (m2, o2) = (master.clone(), out.clone());
@@ -111,7 +139,7 @@ fn spawn_chat(pty: &Pty, cfg: &std::path::Path, home: &std::path::Path) -> Child
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            libc::ioctl(fd, libc::TIOCSCTTY, 0);
+            libc::ioctl(fd, libc::TIOCSCTTY as _, 0);
             Ok(())
         });
     }

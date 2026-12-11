@@ -71,15 +71,8 @@ fn job_records(s: &Setup, sid: &str) -> Vec<Value> {
 }
 
 fn pid_alive(pid: i64) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => {
-            let st = s.rsplit(')').next().unwrap_or("").trim_start();
-            !st.starts_with('Z') && !st.starts_with('X')
-        }
-        Err(_) => false,
-    }
+    common::process_state(pid as i32).is_some_and(common::live_state)
 }
-
 fn start_args(script: &str) -> String {
     json!({"argv": ["sh", "-c", script]}).to_string()
 }
@@ -274,25 +267,7 @@ async fn timeout_and_cancel_kill_the_process_group() {
     ] {
         assert!(!pid_alive(pgid));
         // No member of either group survives.
-        let members = std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|p| {
-                std::fs::read_to_string(format!("/proc/{p}/stat"))
-                    .ok()
-                    .and_then(|s| {
-                        let f: Vec<String> = s
-                            .rsplit_once(')')?
-                            .1
-                            .split_whitespace()
-                            .map(str::to_string)
-                            .collect();
-                        Some(f[2] == pgid.to_string() && f[0] != "Z")
-                    })
-                    .unwrap_or(false)
-            })
-            .count();
+        let members = common::live_group_members(pgid as i32);
         assert_eq!(members, 0, "group {pgid} still has members");
     }
     let states: Vec<String> = job_records(&s, &out.session_id)
@@ -517,22 +492,11 @@ fn journal_kinds(s: &Setup, sid: &str) -> Vec<String> {
 
 /// Live processes whose command line contains `needle` (a unique sleep length).
 fn procs_with(needle: &str) -> usize {
-    std::fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-        })
-        .filter(|e| {
-            std::fs::read(e.path().join("cmdline"))
-                .map(|c| String::from_utf8_lossy(&c).contains(needle))
-                .unwrap_or(false)
-        })
+    common::processes()
+        .into_iter()
+        .filter(|p| common::live_state(p.state) && p.command.contains(needle))
         .count()
 }
-
 fn assert_no_job_handle(s: &Setup, sid: &str) {
     assert!(job_records(s, sid).is_empty(), "no command_job record");
     let store = soulsteads_harness::journal::SessionStore::new(&s.home(), "tester");

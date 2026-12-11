@@ -220,7 +220,14 @@ impl Dir {
         while out.len() < limit {
             // SAFETY: errno is thread-local; it is cleared so a NULL return can
             // be told apart (end of stream vs error).
-            unsafe { *libc::__errno_location() = 0 };
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0
+            };
+            #[cfg(target_os = "macos")]
+            unsafe {
+                *libc::__error() = 0
+            };
             // SAFETY: `dirp` is a valid open DIR* until closedir; the returned
             // dirent is only read before the next readdir call on this stream.
             let ent = unsafe { libc::readdir(dirp) };
@@ -282,7 +289,7 @@ impl Dir {
         if r != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((st.st_mode & libc::S_IFMT, st.st_nlink as u64))
+        Ok(((st.st_mode & libc::S_IFMT) as u32, st.st_nlink as u64))
     }
 
     /// `fsync` the directory at `rel` (so a created entry survives a crash).
@@ -297,6 +304,7 @@ impl Dir {
         let (from, to) = (cname(from)?, cname(to)?);
         // SAFETY: `d.fd` is a live directory descriptor and both names are valid
         // NUL-terminated strings for the duration of the call.
+        #[cfg(target_os = "linux")]
         let r = unsafe {
             libc::renameat2(
                 d.as_raw_fd(),
@@ -304,6 +312,16 @@ impl Dir {
                 d.as_raw_fd(),
                 to.as_ptr(),
                 libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let r = unsafe {
+            libc::renameatx_np(
+                d.as_raw_fd(),
+                from.as_ptr(),
+                d.as_raw_fd(),
+                to.as_ptr(),
+                libc::RENAME_EXCL,
             )
         };
         if r == 0 {
