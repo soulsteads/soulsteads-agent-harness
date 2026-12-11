@@ -1403,7 +1403,7 @@ async fn acp_client_disconnect_mid_mcp_call_kills_the_server_and_its_grandchild(
 
 #[tokio::test]
 async fn session_list_validates_inventory_scope_and_is_read_only() {
-    let d = tempfile::tempdir().unwrap();
+    let d = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let srv = start(vec![]).await;
     let mut s = Setup::new(d.path(), &srv.url);
     s.limits = "max_acp_sessions = 1";

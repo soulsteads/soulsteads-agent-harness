@@ -26,7 +26,7 @@ fn header(agent: &str, session: &str) -> Value {
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = dir.path().join("children");
         fs::create_dir(&root).unwrap();
         let policy: DelegationConfig = serde_json::from_value(json!({"enabled":true,"children_root":root,"instructions":"test","tools":[],"max_requests":4,"max_tool_calls":4,"deadline_secs":30,"max_output_tokens":128,"artifacts":["result.txt"]})).unwrap();

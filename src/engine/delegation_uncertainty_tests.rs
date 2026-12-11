@@ -141,7 +141,7 @@ async fn retained_uncertainty(
     parent_status: RunStatus,
     explicit_join: bool,
 ) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let label = format!(
         "{}-{}-{}",
         child_status.as_str(),
