@@ -58,8 +58,9 @@ fn layout(d: &Path) -> L {
 /// (never reachable: the refusal must come first).
 fn write_cfg(l: &L, url: &str, with_ca: bool) {
     let mut t = format!(
-        "[agent]\nid = \"p\"\ninstructions_files = [\"AGENT.md\"]\n[provider]\nbase_url = \"{url}\"\nmodel = \"m\"\n[grants]\nworkspace = \"{}\"\ntools = [\"run_command\"]\napproval = {{ run_command = \"allow\" }}\n[skills]\nroots = [\"skills\"]\n[commands]\nsandbox = \"landlock\"\nallow = [[\"sh\"]]\nenv_pass = [\"PATH\"]\n",
-        l.ws.display()
+        "[agent]\nid = \"p\"\ninstructions_files = [\"AGENT.md\"]\n[provider]\nbase_url = \"{url}\"\nmodel = \"m\"\n[grants]\nworkspace = \"{}\"\ntools = [\"run_command\"]\napproval = {{ run_command = \"allow\" }}\n[skills]\nroots = [\"skills\"]\n[commands]\nsandbox = \"{sandbox}\"\nallow = [[\"sh\"]]\nenv_pass = [\"PATH\"]\n",
+        l.ws.display(),
+        sandbox = if cfg!(target_os = "linux") { "landlock" } else { "none" }
     );
     if with_ca {
         t.push_str("[[mcp_servers]]\nname = \"sec\"\ntransport = \"http\"\nurl = \"https://127.0.0.1:9/mcp\"\nca_file = \"ca.pem\"\n");
@@ -190,6 +191,7 @@ async fn a_hard_link_to_any_protected_file_refuses_startup_before_any_effect() {
     assert_eq!(snapshot(&l), before);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn single_link_files_still_run_and_the_command_cannot_reach_them() {
     let d = tempfile::tempdir().unwrap();

@@ -247,63 +247,125 @@ fn reader(
     rx
 }
 
-/// `/proc/<pid>/stat` field 22 (start time in clock ticks since boot): with
-/// the boot id it identifies THIS process, never a later reuse of its pid.
-pub fn proc_starttime(pid: i32) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = s.rsplit_once(')')?.1;
-    // After ")": field 3 (state) is index 0; field 22 is index 19.
-    rest.split_whitespace().nth(19)?.parse().ok()
+#[derive(Clone, Copy)]
+struct ProcessInfo {
+    start: u64,
+    group: i32,
+    live: bool,
 }
 
+#[cfg(target_os = "linux")]
+fn process_info(pid: i32) -> Option<ProcessInfo> {
+    let stats = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stats.rsplit_once(')')?.1.split_whitespace();
+    let live = !matches!(fields.next()?, "Z" | "X");
+    let group = fields.nth(1)?.parse().ok()?;
+    let start = fields.nth(16)?.parse().ok()?;
+    Some(ProcessInfo { start, group, live })
+}
+
+#[cfg(target_os = "macos")]
+fn process_info(pid: i32) -> Option<ProcessInfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    if unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    } != size
+    {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some(ProcessInfo {
+        start: info.pbi_start_tvsec.checked_mul(1_000_000)? + info.pbi_start_tvusec,
+        group: info.pbi_pgid as i32,
+        live: info.pbi_status != libc::SZOMB,
+    })
+}
+
+/// Start identifier used with the boot ID to detect reused PIDs.
+pub fn proc_starttime(pid: i32) -> Option<u64> {
+    process_info(pid).map(|info| info.start)
+}
+
+#[cfg(target_os = "linux")]
 pub fn boot_id() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
         .map(|s| s.trim().to_string())
 }
 
-/// What is observable NOW about a job's recorded process group, without
-/// signalling anything: `surviving` (the recorded leader still runs),
-/// `members_surviving` (leader gone, other members of its group remain),
-/// `gone` (nothing of the group remains; its outcome is unknown unless
-/// recorded), or `unknown` (different boot / no record to compare).
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Option<String> {
+    let mut bytes = [0; 64];
+    let mut size = bytes.len();
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size > 1).then(|| String::from_utf8_lossy(&bytes[..size - 1]).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn group_candidates(_group: i32) -> std::io::Result<Vec<i32>> {
+    Ok(std::fs::read_dir("/proc")?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn group_candidates(group: i32) -> std::io::Result<Vec<i32>> {
+    let mut pids = vec![0i32; 64];
+    for _ in 0..8 {
+        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes) };
+        if count < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (count as usize) < pids.len() {
+            pids.truncate(count as usize);
+            return Ok(pids);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    Err(std::io::Error::other(
+        "process list grew during observation",
+    ))
+}
+
+/// Observe a recorded process group without signalling or relaunching anything.
 pub fn observe(pid: i64, starttime: Option<u64>, boot: Option<&str>) -> Value {
-    if pid <= 1 || boot.is_none() || boot != boot_id().as_deref() {
+    let Ok(pid) = i32::try_from(pid) else {
+        return json!({"observed":"unknown","reason":"invalid recorded process identity","members":[]});
+    };
+    if pid <= 1 || boot.is_none() || boot != boot_id().as_deref() || starttime.is_none() {
         return json!({"observed":"unknown","reason":"no recorded process identity for this boot","members":[]});
     }
-    let pid = pid as i32;
-    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
-    let leader_state = leader
-        .as_deref()
-        .and_then(|s| s.rsplit_once(')'))
-        .and_then(|(_, r)| r.split_whitespace().next().map(str::to_string));
-    let leader_same = leader.is_some() && starttime.is_some() && proc_starttime(pid) == starttime;
-    // Members of the process group (the pgid cannot be reused while any exist).
-    let mut members = vec![];
-    if leader.is_none() || leader_same {
-        if let Ok(rd) = std::fs::read_dir("/proc") {
-            for e in rd.flatten() {
-                let Some(p) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                    continue;
-                };
-                let Ok(s) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
-                    continue;
-                };
-                let Some((_, r)) = s.rsplit_once(')') else {
-                    continue;
-                };
-                let f: Vec<&str> = r.split_whitespace().collect();
-                // f[0]=state f[2]=pgrp
-                if f.get(2).and_then(|g| g.parse::<i32>().ok()) == Some(pid)
-                    && !f.first().is_some_and(|st| *st == "Z" || *st == "X")
-                {
-                    members.push(p);
-                }
-            }
-        }
+    let leader = process_info(pid);
+    let leader_same = leader.is_some_and(|info| Some(info.start) == starttime && info.group == pid);
+    if leader.is_some() && !leader_same {
+        return json!({"observed":"unknown","reason":"recorded process ID was reused","members":[]});
     }
-    members.sort();
-    let observed = if leader_same && !matches!(leader_state.as_deref(), Some("Z") | Some("X")) {
+    let Ok(candidates) = group_candidates(pid) else {
+        return json!({"observed":"unknown","reason":"cannot read process group","members":[]});
+    };
+    let mut members: Vec<_> = candidates
+        .into_iter()
+        .filter(|&member| process_info(member).is_some_and(|info| info.group == pid && info.live))
+        .collect();
+    members.sort_unstable();
+    let observed = if leader_same && leader.is_some_and(|info| info.live) {
         "surviving"
     } else if !members.is_empty() {
         "members_surviving"
@@ -311,7 +373,7 @@ pub fn observe(pid: i64, starttime: Option<u64>, boot: Option<&str>) -> Value {
         "gone"
     };
     json!({"observed":observed,"pgid":pid,"members":members,
-        "note":"read-only observation of /proc; nothing was signalled or relaunched"})
+        "note":"read-only process observation; nothing was signalled or relaunched"})
 }
 
 struct MonitorArgs {

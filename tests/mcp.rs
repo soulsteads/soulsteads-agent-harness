@@ -179,15 +179,12 @@ enum PState {
 }
 
 fn pstate(pid: i32) -> PState {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => PState::Gone,
-        Ok(s) => match s.rsplit(") ").next().and_then(|r| r.chars().next()) {
-            Some('Z') | Some('X') => PState::Zombie,
-            _ => PState::Running,
-        },
+    match common::process_state(pid) {
+        Some(state) if common::live_state(state) => PState::Running,
+        Some(_) => PState::Zombie,
+        None => PState::Gone,
     }
 }
-
 fn alive(pid: i32) -> bool {
     pstate(pid) == PState::Running
 }

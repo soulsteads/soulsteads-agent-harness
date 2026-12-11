@@ -61,16 +61,8 @@ fn none_cfg(extra: &str) -> String {
 }
 
 fn pid_alive(pid: i32) -> bool {
-    // A zombie is not "alive" for our purpose (it has exited).
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => {
-            let state = s.rsplit(')').next().unwrap_or("").trim_start();
-            !state.starts_with('Z') && !state.starts_with('X')
-        }
-        Err(_) => false,
-    }
+    common::process_state(pid as i32).is_some_and(common::live_state)
 }
-
 #[test]
 fn config_requires_commands_table_and_explicit_sandbox() {
     let d = tempfile::tempdir().unwrap();
