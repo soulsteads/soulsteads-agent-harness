@@ -56,7 +56,7 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
         env.pop("HARNESS_API_KEY", None)
         start = monotonic()
         result = subprocess.run(["bash", "-s", "--", MODEL], env=env,
-                                input=Path("scripts/quickstart.sh").read_text(),
+                                input=Path("install.sh").read_text(),
                                 capture_output=True, text=True, timeout=45)
         assert server.failure is None, server.failure
         assert result.returncode == 0, result.stderr

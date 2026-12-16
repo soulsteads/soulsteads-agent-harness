@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 usage() {
-  printf '%s\n' 'Usage: HARNESS_BASE_URL=http://127.0.0.1:PORT/v1 bash scripts/quickstart.sh MODEL_ID' \
+  printf '%s\n' 'Usage: HARNESS_BASE_URL=http://127.0.0.1:PORT/v1 bash install.sh MODEL_ID' \
     'Requires a trusted installed soulsteads-harness and a loopback Chat Completions server with tool support.' \
     'Piped input: curl -fsSL TRUSTED_SCRIPT_URL | bash -s -- MODEL_ID' \
     'Optional: set HARNESS_API_KEY in your environment if the local server requires it.'
