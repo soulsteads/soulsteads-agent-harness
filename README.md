@@ -70,7 +70,15 @@ public CI does not publish those packages. Binary distribution requires
 
 ## Run a read-only task
 
-From the extracted source directory, create a scratch project and config:
+If the Harness binary is already installed and your local server supports tool calls, run the Bash quickstart from this checkout:
+
+```bash
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash scripts/quickstart.sh YOUR_MODEL_ID
+```
+
+It reads one disposable sample file and removes the scratch session on exit. It does not install a model server or build the source preview. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
+
+For a manual run whose session you can inspect afterward, create a scratch project and config:
 
 ```sh
 demo=$(mktemp -d)
