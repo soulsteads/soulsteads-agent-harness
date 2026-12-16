@@ -78,12 +78,12 @@ HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash scripts/quickstart.sh YOUR_MODEL_
 
 It reads one disposable sample file and removes the scratch session on exit. It does not install a model server or build the source preview. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
 
-To run the same script without a checkout, substitute the reviewed commit SHA containing the script for `REVIEWED_COMMIT_SHA`:
+To run the quickstart without cloning the repo:
 
 ```bash
 export HARNESS_BASE_URL=http://127.0.0.1:8000/v1
 set -o pipefail
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/REVIEWED_COMMIT_SHA/scripts/quickstart.sh | bash -s -- YOUR_MODEL_ID
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/quickstart.sh | bash -s -- YOUR_MODEL_ID
 ```
 
 This currently needs a separately built Harness binary. The v0.1.0 prerelease has no attached binary; a build-free installer requires a trusted binary to be published in the Harness release.
