@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+main() {
 # Read-only demo for an already-installed Soulsteads Harness.
 set -euo pipefail
 umask 077
@@ -30,3 +31,6 @@ printf '%s\n' 'Release notes belong in docs/.' > "$demo/project/notes.txt"
 } > "$demo/agent.toml"
 soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
   run --format text 'Read notes.txt and tell me where release notes belong.'
+}
+
+main "$@"
