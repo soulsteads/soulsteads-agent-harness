@@ -255,6 +255,9 @@ impl SessionUsage {
         }
         for r in records {
             match r {
+                // Grouped above by checkpoint ID; the incremental reducer
+                // below is only for live updates to the held provider slot.
+                Record::DelegationCheckpointUsage { .. } => {}
                 Record::CompactionFinished { result }
                     if shared.contains_key(result.id.as_str()) => {}
                 Record::CompactionFinished { result } => {
