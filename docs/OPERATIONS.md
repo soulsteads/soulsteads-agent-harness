@@ -363,3 +363,5 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    Download and verify the assets before publishing the draft. If a retry finds
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
+
+See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
