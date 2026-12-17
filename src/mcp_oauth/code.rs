@@ -294,7 +294,8 @@ mod tests {
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
         let req = "GET /oauth/callback?code=fixture&state=expected&iss=https%3A%2F%2Fissuer.example HTTP/1.1\r\nHost: 127.0.0.1:4321\r\n\r\n";
-        let run = |raw| parse_callback(raw, "127.0.0.1:4321", "expected", "https://issuer.example");
+        let run =
+            |raw: &str| parse_callback(raw, "127.0.0.1:4321", "expected", "https://issuer.example");
         assert_eq!(run(req).unwrap(), "fixture");
         for (old, new) in [
             ("4321", "4322"),
