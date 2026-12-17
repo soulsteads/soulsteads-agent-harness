@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 #[serde(deny_unknown_fields)]
 pub(super) struct IntrospectionPins {
     pub endpoint: String,
-    client_id: String,
+    pub(super) client_id: String,
     subject: String,
 }
 
@@ -51,7 +51,7 @@ struct Claims {
     nbf: Option<u64>,
 }
 
-fn read_secret(path: &Path) -> io::Result<String> {
+pub(super) fn read_secret(path: &Path) -> io::Result<String> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -79,16 +79,19 @@ fn read_secret(path: &Path) -> io::Result<String> {
     if token.ends_with('\n') {
         token.pop();
     }
-    if token.is_empty()
-        || token.len() > 8192
-        || !token.trim_end_matches('=').bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
-        })
-        || token.starts_with('=')
-    {
+    if !valid_token(&token) {
         return Err(refused("invalid bearer credential"));
     }
     Ok(token)
+}
+
+pub(super) fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 8192
+        && !token.starts_with('=')
+        && token.trim_end_matches('=').bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
 }
 
 fn body(token: &str) -> String {
@@ -149,49 +152,60 @@ pub(super) async fn check(
     let op = async {
         let token = read_secret(token_paths.0)?;
         let credential = read_secret(token_paths.1)?;
-        if token == credential {
-            return Err(refused("use a separate issuer introspection credential"));
-        }
-        let mut auth = HeaderValue::from_str(&format!("Bearer {credential}"))
-            .map_err(|_| refused("invalid introspection credential"))?;
-        auth.set_sensitive(true);
-        let request_body = body(&token);
-        drop(token);
-        drop(credential);
-        let mut response = client
-            .post(endpoint)
-            .header(header::AUTHORIZATION, auth)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::ACCEPT, "application/json")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(request_body)
-            .send()
-            .await
-            .map_err(|_| refused("issuer introspection HTTPS request failed"))?;
-        if response.status().is_redirection() {
-            return Err(refused("issuer introspection redirects are refused"));
-        }
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(refused("issuer introspection did not return HTTP 200"));
-        }
-        let mut result = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| refused("issuer introspection response could not be read"))?
-        {
-            if chunk.len() > MAX_METADATA - result.len() {
-                return Err(refused("issuer introspection response exceeds 64 KiB"));
-            }
-            result.extend_from_slice(&chunk);
-        }
-        let claims: Claims = serde_json::from_slice(&result)
-            .map_err(|_| refused("invalid issuer introspection response"))?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| refused("system clock is invalid"))?
-            .as_secs();
-        claims.check(pins, binding, now)
+        check_token(client, endpoint, pins, binding, token, credential).await
     };
     tokio::select! { biased; _ = cancel.cancelled() => Err(refused("qualification cancelled")), result = op => result }
+}
+
+pub(super) async fn check_token(
+    client: &Client,
+    endpoint: Url,
+    pins: &Pins,
+    binding: &IntrospectionPins,
+    token: String,
+    credential: String,
+) -> io::Result<()> {
+    if token == credential {
+        return Err(refused("use a separate issuer introspection credential"));
+    }
+    let mut auth = HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| refused("invalid introspection credential"))?;
+    auth.set_sensitive(true);
+    let request_body = body(&token);
+    drop(token);
+    drop(credential);
+    let mut response = client
+        .post(endpoint)
+        .header(header::AUTHORIZATION, auth)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(request_body)
+        .send()
+        .await
+        .map_err(|_| refused("issuer introspection HTTPS request failed"))?;
+    if response.status().is_redirection() {
+        return Err(refused("issuer introspection redirects are refused"));
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(refused("issuer introspection did not return HTTP 200"));
+    }
+    let mut result = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| refused("issuer introspection response could not be read"))?
+    {
+        if chunk.len() > MAX_METADATA - result.len() {
+            return Err(refused("issuer introspection response exceeds 64 KiB"));
+        }
+        result.extend_from_slice(&chunk);
+    }
+    let claims: Claims = serde_json::from_slice(&result)
+        .map_err(|_| refused("invalid issuer introspection response"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| refused("system clock is invalid"))?
+        .as_secs();
+    claims.check(pins, binding, now)
 }

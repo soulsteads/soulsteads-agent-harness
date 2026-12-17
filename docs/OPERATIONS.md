@@ -390,8 +390,8 @@ the exact resource, issuer, and explicitly advertised scopes, and requires autho
 S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
 and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
 for both origins. This is a narrow operator preflight, not general MCP OAuth
-discovery or conformance. Sign-in, token storage, refresh, revocation, and
-dispatch remain unimplemented.
+discovery or conformance. The opt-in checks below do not enable token storage,
+refresh, revocation, or authenticated MCP dispatch.
 
 ### Check the binding of an already-issued token
 
@@ -410,10 +410,29 @@ subject = "the-issuer-assigned-account-subject"
 Pass `--access-token-file ./access-token --introspection-bearer-file ./checker-token`
 along with `--pins`. Use separate owner-only files containing one raw token
 each; do not put credential values in the TOML or on the command line. The
-only request that carries credentials is a POST to the exact introspection
+only request in this mode that carries credentials is a POST to the exact introspection
 endpoint already advertised by the pinned issuer. It refuses redirects and
 requires an active Bearer token with exact issuer, single audience, client,
 account subject, scope set, and a valid expiry. The report contains booleans,
 not claims or token values. It checks current binding only, does not store
 credentials or enable any MCP tools, and cannot sign in, exchange authorization
 codes, refresh, or revoke credentials.
+
+### Qualify one operator-authorized public-client exchange
+
+With the same pins and a dedicated introspection credential, run
+`mcp-oauth-qualify --pins ./mcp-oauth-pins.toml --authorize --introspection-bearer-file ./checker-token`.
+Open the pinned issuer link shown by the command yourself. The issuer must
+support pre-registered public clients, a [loopback redirect](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)
+with a dynamic port and path `/oauth/callback`, and [issuer identification](https://www.rfc-editor.org/rfc/rfc9207.html)
+in the callback.
+Do not share screenshots or logs of the in-progress authorization link.
+
+The command reserves a local IPv4 loopback port for one callback. It requires
+the exact callback host, path, state and issuer, sends an S256 authorization
+code exchange to the pinned HTTPS token endpoint without redirects, and
+introspects the result for the exact pinned account, client, resource and
+scopes. Result JSON reports only verification flags; it does not print the
+authorization code or any access or refresh token. The tokens are not saved
+or installed into MCP. This remains a one-shot qualification; normal MCP
+connections still use the existing credentials and grant model.
