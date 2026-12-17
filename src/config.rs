@@ -74,6 +74,9 @@ pub struct Config {
     /// behaves exactly as before hooks existed.
     #[serde(default)]
     pub hooks: HooksConfig,
+    /// Optional authoritative goal check; does not grant tools.
+    #[serde(default)]
+    pub goal: Option<crate::goal::WorkboardGoalConfig>,
     /// Operator-admitted single native child; absent means unavailable.
     #[serde(default)]
     pub delegation: Option<crate::engine::delegation::DelegationConfig>,
@@ -797,6 +800,13 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Revalidate the exposed tool against the live list immediately before dispatch.
+    /// The startup catalog remains the maximum set offered to this model.
+    #[serde(default)]
+    pub refresh_before_call: bool,
+    /// Offer a compact selector instead of all admitted schemas on the model wire.
+    #[serde(default)]
+    pub defer_tools: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -912,6 +922,12 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        if self.defer_tools {
+            canon["defer_tools"] = serde_json::json!(true);
+        }
+        if self.refresh_before_call {
+            canon["refresh_before_call"] = serde_json::json!(true);
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
@@ -1167,6 +1183,8 @@ pub struct Limits {
     /// With `max_context_bytes` set it must be smaller, so compaction happens
     /// before the request is refused. See README, "Automatic compaction".
     pub auto_compact_bytes: usize,
+    /// Optional model-pinned context estimate for automatic checkpointing.
+    pub model_context: Option<ModelContext>,
     /// Opt-in ceiling on provider-reported tokens (prompt + completion) for a
     /// whole SESSION, summed from its journal across every run, restart, the
     /// `before_stop` checker, compaction and delegation children. Checked
@@ -1183,6 +1201,24 @@ pub struct Limits {
     pub max_image_bytes: usize,
     /// Most images attached to one user message.
     pub max_images_per_message: usize,
+}
+
+/// Operator-declared window for one exact configured model. Not provider telemetry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelContext {
+    pub model: String,
+    pub window_tokens: usize,
+    pub reserve_output_tokens: u32,
+}
+
+impl ModelContext {
+    pub(crate) fn input_budget(&self, model: &str) -> Option<usize> {
+        (self.model == model).then(|| {
+            self.window_tokens
+                .saturating_sub(self.reserve_output_tokens as usize)
+        })
+    }
 }
 
 impl Limits {
@@ -1220,6 +1256,7 @@ impl Default for Limits {
             // unless the operator opts in (recommended: 393216).
             max_context_bytes: 0,
             auto_compact_bytes: 0,
+            model_context: None,
             max_session_tokens: 0,
             max_image_bytes: crate::image::DEFAULT_MAX_IMAGE_BYTES,
             max_images_per_message: crate::image::DEFAULT_MAX_IMAGES_PER_MESSAGE,
@@ -1310,6 +1347,19 @@ impl Config {
             ));
         }
         self.provider.kind()?;
+        if let Some(goal) = &self.goal {
+            goal.validate()?;
+            if self
+                .hooks
+                .before_stop
+                .as_ref()
+                .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "[goal] and enabled [hooks.before_stop] cannot be used together".into(),
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for t in &self.grants.tools {
             if !KNOWN_TOOLS.contains(&t.as_str()) {
@@ -1389,6 +1439,20 @@ impl Config {
             return Err(HarnessError::Config(
                 "limits.auto_compact_bytes must be 0 (off) or at least 4096, and below max_context_bytes when that is set".into(),
             ));
+        }
+        if let Some(context) = &l.model_context {
+            if context.model.trim().is_empty()
+                || context.reserve_output_tokens == 0
+                || context.window_tokens > 16_000_000
+                || context
+                    .window_tokens
+                    .saturating_sub(context.reserve_output_tokens as usize)
+                    < 4096
+            {
+                return Err(HarnessError::Config(
+                    "limits.model_context requires a model, a positive output reserve, and at least 4096 input tokens in a window of at most 16000000".into(),
+                ));
+            }
         }
         if !(crate::image::MIN_MAX_IMAGE_BYTES..=crate::image::MAX_MAX_IMAGE_BYTES)
             .contains(&l.max_image_bytes)

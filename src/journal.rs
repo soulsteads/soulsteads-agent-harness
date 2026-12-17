@@ -21,6 +21,7 @@
 pub mod children;
 pub mod compaction;
 pub mod evidence;
+pub mod goals;
 pub mod jobs;
 pub mod observation;
 
@@ -77,6 +78,20 @@ pub struct ContextLimit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
+    GoalBound {
+        binding: goals::Binding,
+    },
+    GoalEvidence {
+        observation: crate::goal::GoalState,
+    },
+    GoalReserved {
+        resource: goals::Resource,
+        ordinal: u32,
+    },
+    GoalDisposition {
+        disposition: goals::Disposition,
+        revision: u64,
+    },
     /// Immutable aggregate allowance, persisted before any parent/child call.
     DelegationEnvelope {
         policy_sha256: String,
@@ -96,6 +111,17 @@ pub enum Record {
         run_id: String,
         ordinal: u32,
         status: String,
+    },
+    /// On the shared root journal, account the checkpoint separately from
+    /// local summary text (the latter may live in an owned child's journal).
+    DelegationCheckpointUsage {
+        checkpoint_id: String,
+        session_id: String,
+        run_id: String,
+        ordinal: u32,
+        finished: bool,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
     },
     GroupState {
         parent_attempt: String,
@@ -231,9 +257,13 @@ pub enum Record {
         messages_sha256: String,
     },
     /// Reservation charged durably before the single tool-free summary call.
-    CompactionStarted { request: compaction::Reservation },
+    CompactionStarted {
+        request: compaction::Reservation,
+    },
     /// A summary completion is never a task/run completion.
-    CompactionFinished { result: compaction::Completion },
+    CompactionFinished {
+        result: compaction::Completion,
+    },
     SessionStarted {
         agent_id: String,
         session_id: String,
@@ -292,7 +322,9 @@ pub enum Record {
     /// The run was accepted: session opened, identity and grants verified,
     /// interrupted work reconciled. Written before anything of the run runs.
     /// Absent in journals written before M6a (legacy; see [`derive_runs`]).
-    RunAdmitted { run_id: String },
+    RunAdmitted {
+        run_id: String,
+    },
     /// The run is about to make its first model request (written after
     /// `run_admitted` and the user message). Before M6a it was written first.
     RunStarted {
@@ -393,6 +425,12 @@ pub enum Record {
     /// `blocked`, or a fail-closed outcome: `invalid`, `error`, `timeout`,
     /// `cancelled`, `interrupted`. For `continue`, `feedback` is the message
     /// delivered to the agent (replayed into the session context on resume).
+    GoalDecision {
+        run_id: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
     BeforeStopDecision {
         run_id: String,
         check_id: String,
@@ -1477,7 +1515,12 @@ fn apply(
     offset: usize,
 ) -> Result<(), HarnessError> {
     match r {
-        Record::ProviderDispatch { .. }
+        Record::GoalBound { .. }
+        | Record::GoalEvidence { .. }
+        | Record::GoalReserved { .. }
+        | Record::GoalDisposition { .. }
+        | Record::ProviderDispatch { .. }
+        | Record::DelegationCheckpointUsage { .. }
         | Record::GroupState { .. }
         | Record::DelegationEnvelope { .. }
         | Record::DelegationCharge { .. }
@@ -1669,6 +1712,15 @@ fn apply(
         Record::BeforeStopCheck {
             run_id, check_id, ..
         } => st.pending_check = Some((run_id, check_id)),
+        Record::GoalDecision {
+            decision, feedback, ..
+        } => {
+            if decision == "continue" {
+                if let Some(content) = feedback {
+                    st.messages.push(Message::User { content });
+                }
+            }
+        }
         Record::BeforeStopDecision {
             check_id,
             decision,

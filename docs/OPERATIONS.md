@@ -363,3 +363,39 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    Download and verify the assets before publishing the draft. If a retry finds
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
+
+### Estimate context for a particular model
+
+For an agent with a known context window, optionally add this to its
+configuration (replace the example model and numbers with the values for the
+endpoint you configured):
+
+```toml
+[limits.model_context]
+model = "your-exact-model-name"
+window_tokens = 32768
+reserve_output_tokens = 2048
+```
+
+Harness estimates one token per byte of message content, reserves room for tool
+schemas and framing, and holds back the specified output allowance. The
+estimate triggers the existing semantic checkpoint, not a claim that the
+provider will accept the request. Image tokenization and provider-added context
+are not known to Harness. The allowance also caps each working request
+(subject to a lower delegation or provider cap); it does not change checker or
+summary limits. Keep `max_context_bytes` for a separate hard byte bound.
+
+If the model name does not match exactly, only the existing byte-based
+configuration applies. CLI and ACP use the estimate on resume and between
+completed tool rounds. A2A opts in between completed tool rounds only, after
+durable run admission. The legacy byte-only trigger still does not apply to
+A2A. An exact matching model opt-in also lets an active delegated parent or
+owned child compact at a complete tool-round boundary. It first reserves one
+request from the existing shared allowance, uses the shared provider slot and
+remaining deadline, and records its allowance and provider-reported tokens in
+the parent ledger before another shared request can proceed. Unknown usage
+still blocks admission when a session token ceiling is configured. Summaries
+never change tool grants, replay calls, reconcile effects, or enter a parent's
+history from a child. Byte-only delegation, explicit compaction of delegated
+sessions, and compaction before a delegated run acquires its shared allowance
+remain unsupported.

@@ -663,6 +663,8 @@ impl Shared {
                 // ACP servers can supply arbitrary commands; remote skill
                 // discovery is operator-configured only in this milestone.
                 skills: false,
+                refresh_before_call: false,
+                defer_tools: false,
                 source: McpSource::AcpClient,
                 require_single_link: false, // set by effective_mcp_configs
             };
