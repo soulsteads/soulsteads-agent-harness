@@ -425,7 +425,7 @@ async fn direct_unlisted_skill_manifests_are_verified_before_any_resource_read()
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -457,9 +457,11 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
         _ = started.notified() => {}
         result = &mut lookup => panic!("skills/get ended before its deadline: {result:?}"),
     }
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let e = lookup
+    // Let the one-second application deadline expire on the real clock.
+    // A paused clock can advance SDK handshake timers ahead of loopback I/O.
+    let e = tokio::time::timeout(Duration::from_secs(3), lookup)
         .await
+        .expect("direct skills/get exceeded the test watchdog")
         .expect_err("the application deadline must bound direct skills/get");
     assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
@@ -468,7 +470,7 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     server_cancel.cancel();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
