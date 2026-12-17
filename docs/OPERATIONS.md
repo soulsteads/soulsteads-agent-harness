@@ -408,3 +408,32 @@ status service or a cancellation endpoint.
 See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
 
 For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
+
+### Observe approval waits without taking control
+
+To record approval waits, opt in on the **owning** agent process before the
+run starts:
+
+```toml
+[observation]
+approval_waits = true
+```
+
+Use `watch SESSION --run RUN --include-approvals` for a terminal view, or
+`observe SESSION --run RUN --reconnectable --include-approvals` for pages.
+Keep the approval flag unchanged when resuming from its cursor. Enabling
+wait recording adds a journal record that older binaries do not understand;
+leave it off if the journal must remain readable by those binaries.
+
+A request records that effective policy reached the existing approver, not
+that there is a live human prompt now. A decision and a run finish are
+separate metadata events. Exact run and attempt IDs let a reader correlate
+them; arguments, tool names, decision reasons, provider call IDs and outputs
+are not included. The session writer sample is advisory and can be stale:
+another run may have taken the lock, or the owner may have exited without
+recording a decision. Treat unanswered requests after owner loss or a
+terminal record as historical, never as permission.
+
+A watcher disconnect does not end or approve anything. Only the existing
+owning terminal/editor or configured approver can answer; these flags and
+cursors cannot send a decision or mutate the run.

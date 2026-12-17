@@ -651,3 +651,187 @@ fn watch_reconnects_to_exact_run_without_replaying_rows_or_losing_its_terminal()
         .contains("Run finished: cancelled"));
     assert_eq!(fs::read(journal).unwrap(), before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_observation_resume_reports_owner_cancellation_without_execution() {
+    use soulsteads_harness::policy::{ApprovalDecision, ApprovalRequest, Approver};
+    use soulsteads_harness::{build_engine_with, EngineOptions};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    struct Waiting(Mutex<Option<oneshot::Sender<ApprovalRequest>>>);
+    #[async_trait::async_trait]
+    impl Approver for Waiting {
+        async fn approve(
+            &self,
+            request: &ApprovalRequest,
+            _: &CancellationToken,
+        ) -> ApprovalDecision {
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(request.clone())
+                .unwrap();
+            std::future::pending().await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(calls_body(&[(
+        "private-provider-call",
+        "write_file",
+        r#"{"path":"PRIVATE_CANCEL_PATH","content":"PRIVATE_CANCEL_CONTENT"}"#,
+    )]))])
+    .await;
+    let mut setup = Setup::new(tmp.path(), &provider.url);
+    setup.tools = &["write_file"];
+    setup.grants_extra = "approval = {write_file = \"ask\"}";
+    setup.extra_toml = "[observation]\napproval_waits = true";
+    let (tx, rx) = oneshot::channel();
+    let sink = Arc::new(soulsteads_harness::events::VecSink::default());
+    let engine = build_engine_with(
+        &setup.loaded(),
+        &setup.home(),
+        sink,
+        EngineOptions {
+            approver: Some(Arc::new(Waiting(Mutex::new(Some(tx))))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let owner_token = token.clone();
+    let owner = tokio::spawn(async move {
+        engine
+            .run(
+                RunRequest {
+                    task: "do not print this".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                owner_token,
+            )
+            .await
+            .unwrap()
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(8), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let sid = &request.session_id;
+    let run = &request.run_id;
+    let first = page(
+        &setup,
+        &[
+            "observe",
+            sid,
+            "--run",
+            run,
+            "--reconnectable",
+            "--include-approvals",
+        ],
+    );
+    assert_eq!(first["approval_writer_sample"], "present");
+    let events = first["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{first}");
+    assert_eq!(events[0]["kind"], "approval_requested");
+    assert_eq!(events[0]["attempt_id"], request.attempt_id);
+    assert_eq!(events[0]["effect"], "mutating");
+    for private in [
+        "PRIVATE_CANCEL_PATH",
+        "PRIVATE_CANCEL_CONTENT",
+        "private-provider-call",
+        "write_file",
+    ] {
+        assert!(!first.to_string().contains(private));
+    }
+    let ordinary = page(&setup, &["observe", sid, "--run", run, "--reconnectable"]);
+    assert_eq!(ordinary["events"], json!([]));
+    assert!(ordinary.get("approval_writer_sample").is_none());
+    let cursor = first["next_cursor"].to_string();
+    assert!(!cli(
+        &setup,
+        &[
+            "observe",
+            sid,
+            "--run",
+            run,
+            "--reconnectable",
+            "--cursor",
+            &cursor
+        ]
+    )
+    .status
+    .success());
+    token.cancel();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(8), owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    let terminal = page(
+        &setup,
+        &[
+            "observe",
+            sid,
+            "--run",
+            run,
+            "--reconnectable",
+            "--include-approvals",
+            "--cursor",
+            &cursor,
+        ],
+    );
+    assert_eq!(terminal["approval_writer_sample"], "absent");
+    let events = terminal["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3, "{terminal}");
+    assert_eq!(events[0]["kind"], "approval_decision");
+    assert_eq!(events[0]["attempt_id"], request.attempt_id);
+    assert_eq!(events[0]["recorded_status"], "cancelled");
+    assert_eq!(events[2]["kind"], "run_finished");
+    assert_eq!(events[2]["recorded_status"], "cancelled");
+    assert!(!setup.workspace().join("PRIVATE_CANCEL_PATH").exists());
+    let records = std::fs::read_to_string(setup.session_path(sid)).unwrap();
+    assert!(!records.contains("\"kind\":\"tool_attempt\""));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_approval_request_without_a_writer_is_metadata_not_active_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = Setup::new(tmp.path(), UNUSED_PROVIDER);
+    let run = "01234567-89ab-4cde-8123-456789abcdef";
+    let attempt = "01234567-89ab-4cde-8123-456789abcdea";
+    let source = setup.seed(
+        SID,
+        &[rec(
+            "approval_requested",
+            json!({"run_id":run,"attempt_id":attempt,"effect":"untrusted-control"}),
+        )],
+    );
+    let before = fs::read(&source).unwrap();
+    let result = page(
+        &setup,
+        &[
+            "observe",
+            SID,
+            "--run",
+            run,
+            "--reconnectable",
+            "--include-approvals",
+        ],
+    );
+    assert_eq!(result["approval_writer_sample"], "absent");
+    assert_eq!(result["events"][0]["effect"], "unknown");
+    let text = cli(&setup, &["watch", SID, "--run", run, "--include-approvals"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("may be stale"));
+    assert!(!text.contains("untrusted-control"));
+    assert!(!text.contains("Approval decision"));
+    assert_eq!(fs::read(source).unwrap(), before);
+}

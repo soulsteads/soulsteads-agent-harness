@@ -1,7 +1,7 @@
 //! Bounded read-only operator view over the reconnectable journal projection.
 
 use soulsteads_harness::journal::{
-    observation::{Cursor, Kind},
+    observation::{ApprovalWriterSample, Cursor, Kind},
     SessionStore,
 };
 use soulsteads_harness::HarnessError;
@@ -19,6 +19,7 @@ pub async fn run(
     run_id: &str,
     cursor: Option<&str>,
     wait_secs: u8,
+    include_approvals: bool,
 ) -> Result<(), HarnessError> {
     let mut cursor = cursor.map(Cursor::parse).transpose()?;
     let deadline = Instant::now() + Duration::from_secs(u64::from(wait_secs));
@@ -26,7 +27,16 @@ pub async fn run(
     // Do not hold a stdout lock over an await. A detached observer does not
     // send any signal to, or retain authority over, the journal writer.
     for turn in 0..MAX_PAGES {
-        let page = store.observe_reconnectable(session, run_id, PAGE_EVENTS, cursor.as_ref())?;
+        let page = if include_approvals {
+            store.observe_reconnectable_with_approvals(
+                session,
+                run_id,
+                PAGE_EVENTS,
+                cursor.as_ref(),
+            )?
+        } else {
+            store.observe_reconnectable(session, run_id, PAGE_EVENTS, cursor.as_ref())?
+        };
         let mut text = String::new();
         if turn == 0 {
             // The observer already validated both identifiers before we echo them.
@@ -48,6 +58,19 @@ pub async fn run(
                         "Tool result: {status} · attempt {id} · {time} ms{note}\n"
                     ));
                 }
+                Kind::ApprovalRequested => {
+                    let id = event.attempt_id().unwrap_or("unavailable");
+                    let effect = event.effect().unwrap_or("unknown");
+                    text.push_str(&format!(
+                        "Approval requested (recorded): {effect} · attempt {id} · {time} ms\n"
+                    ));
+                }
+                Kind::ApprovalDecision => {
+                    let id = event.attempt_id().unwrap_or("unavailable");
+                    text.push_str(&format!(
+                        "Approval decision (recorded): {status} · attempt {id} · {time} ms\n"
+                    ));
+                }
                 Kind::RunFinished => {
                     text.push_str(&format!("Run finished: {status} · {time} ms\n"));
                     terminal = true;
@@ -63,6 +86,7 @@ pub async fn run(
         }
 
         let caught_up = matches!(page.stop(), "end" | "pending_tail");
+        let writer_sample = page.approval_writer_sample();
         cursor = page.into_cursor();
         let checkpoint = cursor
             .as_ref()
@@ -79,6 +103,14 @@ pub async fn run(
         let now = Instant::now();
         if now >= deadline || turn + 1 == MAX_PAGES {
             if caught_up {
+                if let Some(sample) = writer_sample {
+                    let note = match sample {
+                        ApprovalWriterSample::Present => "Session writer observed; a recorded request does not establish a live prompt.\n",
+                        ApprovalWriterSample::Absent => "No session writer observed; an unresolved recorded approval may be stale.\n",
+                        ApprovalWriterSample::Unknown => "Session writer could not be checked; do not assume a live prompt.\n",
+                    };
+                    text.push_str(note);
+                }
                 text.push_str("No recorded finish after this cursor. This does not establish that the run is active or waiting.\n");
             } else {
                 text.push_str(

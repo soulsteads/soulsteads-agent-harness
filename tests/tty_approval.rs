@@ -390,3 +390,98 @@ fn approval_details_show_every_argv_element_or_refuse() {
         "{esc:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_approval_watch_never_answers_the_owning_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = start(vec![
+        ok(calls_body(&[(
+            "provider-private-call",
+            "write_file",
+            r#"{"path":"PRIVATE_APPROVAL_PATH","content":"PRIVATE_APPROVAL_ARGUMENT"}"#,
+        )])),
+        ok(text_body("denial recorded")),
+    ])
+    .await;
+    let mut setup = Setup::new(tmp.path(), &provider.url);
+    setup.tools = &["write_file"];
+    setup.grants_extra = "approval = { write_file = \"ask\" }";
+    setup.extra_toml = "[observation]\napproval_waits = true";
+    let config = setup.config_path();
+    let home = setup.home();
+    let pty = open_pty();
+    let mut owner = spawn_chat(&pty, &config, &home);
+    owner
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"write it\n")
+        .unwrap();
+    assert!(pty.wait_for("allow? ", 12));
+    let journal = std::fs::read_dir(home.join("agents/tester/sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let sid = journal.file_stem().unwrap().to_str().unwrap();
+    let history = || {
+        std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let initial = history();
+    let request = initial
+        .iter()
+        .find(|row| row["kind"] == "approval_requested")
+        .unwrap();
+    let run = request["run_id"].as_str().unwrap();
+    let attempt = request["attempt_id"].as_str().unwrap();
+    let snapshot = || {
+        Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(&home)
+            .args(["watch", sid, "--run", run, "--include-approvals"])
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let output = snapshot();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(&format!(
+            "Approval requested (recorded): mutating · attempt {attempt}"
+        )));
+        assert!(text.contains("Session writer observed"));
+        for hidden in [
+            "PRIVATE_APPROVAL_PATH",
+            "PRIVATE_APPROVAL_ARGUMENT",
+            "provider-private-call",
+            "Approval decision",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert_eq!(
+            history(),
+            initial,
+            "detaching the watcher must not change durable state"
+        );
+        assert!(!setup.workspace().join("PRIVATE_APPROVAL_PATH").exists());
+    }
+    pty.type_bytes(b"n\n");
+    let (code, diagnostics) = finish(owner, 12);
+    assert_eq!(code, Some(0), "{diagnostics}");
+    let after = history();
+    assert!(after.iter().all(|row| row["kind"] != "tool_attempt"));
+    assert!(!setup.workspace().join("PRIVATE_APPROVAL_PATH").exists());
+    let output = snapshot();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains(&format!(
+        "Approval decision (recorded): denied · attempt {attempt}"
+    )));
+    assert!(text.contains("Run finished: completed"));
+}

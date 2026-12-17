@@ -161,6 +161,9 @@ enum Cmd {
         /// Emit a run-bound cursor and optionally resume from an earlier one.
         #[arg(long, requires = "run_id", conflicts_with_all = ["from_offset", "event"])]
         reconnectable: bool,
+        /// Include recorded approval request and decision metadata (read-only).
+        #[arg(long, requires = "reconnectable")]
+        include_approvals: bool,
         /// Cursor JSON from last reconnectable page (also needs --run).
         #[arg(long, requires = "reconnectable")]
         cursor: Option<String>,
@@ -195,6 +198,9 @@ enum Cmd {
         /// Resume from the last Reconnect cursor JSON, bound to this same run.
         #[arg(long)]
         cursor: Option<String>,
+        /// Include recorded approval request and decision metadata (read-only).
+        #[arg(long)]
+        include_approvals: bool,
         /// Poll for newly written metadata for up to 15 seconds (0: one page).
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
         wait_secs: u8,
@@ -800,9 +806,18 @@ async fn main() -> ExitCode {
             run_id,
             cursor,
             wait_secs,
+            include_approvals,
         } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
-            match operator_watch::run(&store, &session, &run_id, cursor.as_deref(), wait_secs).await
+            match operator_watch::run(
+                &store,
+                &session,
+                &run_id,
+                cursor.as_deref(),
+                wait_secs,
+                include_approvals,
+            )
+            .await
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e, false),
@@ -812,6 +827,7 @@ async fn main() -> ExitCode {
             session,
             from_offset,
             reconnectable,
+            include_approvals,
             cursor,
             event,
             run_id,
@@ -828,12 +844,17 @@ async fn main() -> ExitCode {
                     .map(observation::Cursor::parse)
                     .transpose();
                 cursor.and_then(|c| {
-                    store.observe_reconnectable(
-                        &session,
-                        run_id.as_deref().expect("clap requires --run"),
-                        limit,
-                        c.as_ref(),
-                    )
+                    let run_id = run_id.as_deref().expect("clap requires --run");
+                    if include_approvals {
+                        store.observe_reconnectable_with_approvals(
+                            &session,
+                            run_id,
+                            limit,
+                            c.as_ref(),
+                        )
+                    } else {
+                        store.observe_reconnectable(&session, run_id, limit, c.as_ref())
+                    }
                 })
             } else {
                 store.observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
