@@ -2647,3 +2647,108 @@ async fn inline_image_frame_over_transport_ceiling_never_reaches_provider() {
     assert_eq!(std::fs::read(journal).unwrap(), before);
     assert!(srv.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn model_window_checkpoints_acp_and_reopens_with_verified_context_without_tool_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"path":"evidence.txt"}"#;
+    let seeded = start(vec![
+        ok(calls_body(&[("read-1", "read_file", args)])),
+        ok(text_body("first answer")),
+        ok(calls_body(&[("read-2", "read_file", args)])),
+        ok(text_body("second answer")),
+        ok(calls_body(&[("read-3", "read_file", args)])),
+        ok(text_body(
+            "Accepted evidence reference: evidence.txt line 1.",
+        )),
+        ok(text_body("corrected answer")),
+        ok(text_body("loaded answer")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &seeded.url);
+    setup.limits = "max_turns = 8\n[limits.model_context]\nmodel = \"fake-model\"\nwindow_tokens = 10000\nreserve_output_tokens = 1024";
+    std::fs::write(
+        setup.workspace().join("evidence.txt"),
+        "CHECKPOINT FACT\n".repeat(190),
+    )
+    .unwrap();
+    let session = Arc::new(Mutex::new(String::new()));
+    let captured = session.clone();
+    let first = Rec::new(Perm::Allow);
+    client!(first)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await?;
+            *captured.lock().unwrap() = sid.clone();
+            for message in [
+                "Read the evidence",
+                "Check more of the same source",
+                "Correction: preserve the latest accepted value",
+            ] {
+                assert_eq!(
+                    prompt(&cx, &sid, text(message)).await?.stop_reason,
+                    s::StopReason::EndTurn
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let sid = session.lock().unwrap().clone();
+    let next = Rec::new(Perm::Allow);
+    client!(next)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            cx.send_request(s::LoadSessionRequest::new(sid.clone(), setup.workspace()))
+                .block_task()
+                .await?;
+            assert_eq!(
+                prompt(
+                    &cx,
+                    &sid,
+                    text("Verify that the correction survived restart")
+                )
+                .await?
+                .stop_reason,
+                s::StopReason::EndTurn
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let wire = seeded.requests.lock().unwrap();
+    assert_eq!(
+        wire.len(),
+        8,
+        "one extra model request solely for the summary"
+    );
+    let summary: Value = serde_json::from_str(&wire[5]).unwrap();
+    assert!(summary.get("tools").is_none());
+    for request in &wire[6..] {
+        let value: Value = serde_json::from_str(request).unwrap();
+        assert_eq!(value["max_tokens"], 1024);
+        assert!(request.contains("Accepted evidence reference: evidence.txt line 1."));
+        assert!(request.contains("preserve the latest accepted value"));
+        let messages = value["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["tool_call_id"] == "read-3"));
+        assert!(messages
+            .iter()
+            .any(|m| m["tool_calls"][0]["id"] == "read-3"));
+    }
+    drop(wire);
+    let records = journal(&setup, &sid);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "tool_attempt")
+            .count(),
+        3
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "compaction_finished")
+            .count(),
+        1
+    );
+}
