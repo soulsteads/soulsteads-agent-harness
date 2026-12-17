@@ -52,6 +52,15 @@ enum ObservedEvent {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Verify pinned MCP OAuth discovery metadata, without sign-in or tool calls.
+    McpOauthQualify {
+        /// TOML file with the exact operator-approved URLs and scopes.
+        #[arg(long)]
+        pins: PathBuf,
+        /// Optional dedicated certificate authority for both HTTPS metadata origins.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+    },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
         #[command(subcommand)]
@@ -384,6 +393,28 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         };
     }
+    if let Cmd::McpOauthQualify { pins, ca_file } = &cli.cmd {
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        let watch = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal.cancel();
+            }
+        });
+        let result =
+            soulsteads_harness::mcp_oauth::qualify(pins, ca_file.as_deref(), &cancel).await;
+        watch.abort();
+        return match result {
+            Ok(summary) => {
+                println!("{}", json!(summary));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("MCP OAuth qualification refused: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let jsonl = !matches!(
         &cli.cmd,
         Cmd::Run {
@@ -425,7 +456,9 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::Plugin { .. } | Cmd::McpOauthQualify { .. } => {
+            unreachable!("handled without an agent config")
+        }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
             let signal_cancel = cancel.clone();

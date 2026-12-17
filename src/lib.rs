@@ -22,6 +22,7 @@ pub mod instructions;
 pub mod interactive;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
