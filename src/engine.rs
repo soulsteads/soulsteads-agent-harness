@@ -1084,8 +1084,24 @@ impl Engine {
     ) -> Result<RunOutcome, HarnessError> {
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
+        engine.policy.limits.model_context = None;
         engine
             .run_owned(req, cancel, None, RunInputs::default())
+            .await
+    }
+
+    /// A2A admission must emit RunStarted promptly. Its explicit model context
+    /// opt-in is honored only within the owned run, never by preflight inference.
+    pub(crate) async fn run_a2a(
+        &self,
+        req: RunRequest,
+        fresh_session: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine
+            .run_owned(req, cancel, fresh_session, RunInputs::default())
             .await
     }
 
@@ -1574,6 +1590,17 @@ impl Engine {
             .cloned()
             .collect();
         let tool_defs = ctx.registry.defs_for(&granted);
+        let model_context = limits
+            .model_context
+            .as_ref()
+            .filter(|cfg| cfg.input_budget(self.provider.model()).is_some());
+        let model_input_budget =
+            model_context.and_then(|cfg| cfg.input_budget(self.provider.model()));
+        let model_tool_overhead = if model_input_budget.is_some() {
+            compaction::schema_estimate(&tool_defs)?
+        } else {
+            0
+        };
         let mut turns = 0u32;
         let mut used = 0u32;
         // A failed stream can consume unreported tokens. Do not retry it in
@@ -1723,7 +1750,12 @@ impl Engine {
                             })?;
                         }
                         let mreq = ModelRequest {
-                            max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
+                            max_output_tokens: match (ctx.budget.as_ref(), model_context) {
+                                (Some(b), Some(cfg)) => Some(b.max_output_tokens.min(cfg.reserve_output_tokens)),
+                                (Some(b), None) => Some(b.max_output_tokens),
+                                (None, Some(cfg)) => Some(cfg.reserve_output_tokens),
+                                (None, None) => None,
+                            },
                             messages,
                             tools: tool_defs.clone(),
                             require_tool_call: false,
@@ -2125,15 +2157,21 @@ impl Engine {
                             limits.max_context_bytes,
                             last_active_checkpoint_bytes,
                         );
-                        let before_bytes = prepare_request(
+                        let before = prepare_request(
                             &self.system_prompt,
                             &state.messages,
                             limits.max_context_bytes,
                             turns.saturating_add(1),
                             semantic_compaction.is_some(),
                             skill.as_deref(),
-                        )
-                        .before_bytes;
+                        );
+                        let before_bytes = before.before_bytes;
+                        let estimated_overhead = compaction::request_overhead(
+                            model_tool_overhead, state.messages.len().saturating_add(2),
+                        );
+                        let threshold = compaction::combined_trigger(
+                            threshold, model_input_budget, estimated_overhead,
+                        );
                         if threshold > 0
                             // Delegation's shared budget is the authoritative admission
                             // boundary for these sessions; active compaction has no
@@ -2150,6 +2188,7 @@ impl Engine {
                             && before_bytes > threshold
                             && !limits.turn_limit_reached(turns)
                             && ctx.uncertain.is_empty()
+                            && (model_input_budget.is_none() || !state.effects_unknown())
                             && pre_check(&cancel, deadline).is_none()
                         {
                             let compaction = self

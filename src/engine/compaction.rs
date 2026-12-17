@@ -215,11 +215,15 @@ impl Engine {
     /// declines or that fails leaves the original history in use; the run
     /// itself then applies its normal admission rules.
     pub(super) async fn auto_compact_if_due(&self, req: &RunRequest, cancel: &CancellationToken) {
-        let threshold = self.policy.limits.auto_compact_bytes;
+        let limits = &self.policy.limits;
+        let model_budget = limits
+            .model_context
+            .as_ref()
+            .and_then(|cfg| cfg.input_budget(self.provider.model()));
         let Some(sid) = req.session_id.as_deref() else {
             return;
         };
-        if threshold == 0 || cancel.is_cancelled() {
+        if (limits.auto_compact_bytes == 0 && model_budget.is_none()) || cancel.is_cancelled() {
             return;
         }
         // Anything the preview refuses (live writer, identity, unacknowledged
@@ -227,6 +231,16 @@ impl Engine {
         let Ok(preview) = self.preview_next(req) else {
             return;
         };
+        let overhead = if model_budget.is_some() {
+            let Ok(schema) = schema_estimate(&self.registry.defs_for(&self.policy.granted_tools))
+            else {
+                return;
+            };
+            request_overhead(schema, preview.request_messages)
+        } else {
+            0
+        };
+        let threshold = combined_trigger(limits.auto_compact_bytes, model_budget, overhead);
         if preview.before_bytes <= threshold {
             return;
         }
@@ -465,6 +479,34 @@ struct Attempt {
 
 /// Re-arm after a quarter-window of growth if the last successful checkpoint
 /// did not reach the usual low-water mark. Never defer beyond the hard cap.
+/// One content byte per estimated token, plus tool schemas and conservative
+/// framing. This is a trigger, not tokenizer output or proof a request fits.
+pub(super) fn schema_estimate(tools: &[crate::provider::ToolDef]) -> Result<usize, HarnessError> {
+    let bytes = serde_json::to_vec(tools)
+        .map_err(|e| HarnessError::Config(format!("cannot estimate tool schemas: {e}")))?
+        .len();
+    Ok(bytes.saturating_add(tools.len().saturating_mul(32)))
+}
+
+pub(super) fn request_overhead(schema: usize, messages: usize) -> usize {
+    schema
+        .saturating_add(64)
+        .saturating_add(messages.saturating_mul(16))
+}
+
+pub(super) fn combined_trigger(
+    byte_threshold: usize,
+    model_input_budget: Option<usize>,
+    overhead: usize,
+) -> usize {
+    let model_threshold = model_input_budget.map(|n| n.saturating_sub(overhead).max(1));
+    match (byte_threshold, model_threshold) {
+        (0, Some(m)) => m,
+        (n, Some(m)) => n.min(m),
+        (n, None) => n,
+    }
+}
+
 pub(super) fn active_trigger(trigger: usize, hard_cap: usize, checkpoint: Option<usize>) -> usize {
     if trigger == 0 {
         return 0;
