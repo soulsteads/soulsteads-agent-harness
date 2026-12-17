@@ -97,6 +97,17 @@ pub enum Record {
         ordinal: u32,
         status: String,
     },
+    /// On the shared root journal, account the checkpoint separately from
+    /// local summary text (the latter may live in an owned child's journal).
+    DelegationCheckpointUsage {
+        checkpoint_id: String,
+        session_id: String,
+        run_id: String,
+        ordinal: u32,
+        finished: bool,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+    },
     GroupState {
         parent_attempt: String,
         group_id: String,
@@ -1478,6 +1489,7 @@ fn apply(
 ) -> Result<(), HarnessError> {
     match r {
         Record::ProviderDispatch { .. }
+        | Record::DelegationCheckpointUsage { .. }
         | Record::GroupState { .. }
         | Record::DelegationEnvelope { .. }
         | Record::DelegationCharge { .. }
