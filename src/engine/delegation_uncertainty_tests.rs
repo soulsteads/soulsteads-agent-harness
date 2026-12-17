@@ -189,7 +189,8 @@ async fn retained_uncertainty(
             &call,
             &mut used,
             &cancel,
-            deadline
+            deadline,
+            None
         )
         .await
         .unwrap()
