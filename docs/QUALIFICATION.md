@@ -41,3 +41,28 @@ prompt that specified the required line.
 An installed run with a scripted model retrieved public CPython documentation.
 The citations were checked against independent HTTPS downloads. See the
 [pinned-web guide](PINNED_WEB.md) for the loopback and public-source fixture commands.
+
+## Real local model and durable Workboard recovery
+
+The optional recovery fixture uses two actual local binaries and a
+tool-capable model. It creates a temporary Workboard database and workspace,
+allows a single file-writing tool, and terminates the coordinator only
+after the write has been recorded. It checks that a new process waits
+without inference, only succeeds after independent approval and fresh
+Workboard readback, and produces one verified goal journal record.
+
+Run with the locally installed candidate and your chosen model assets:
+
+```bash
+python3 tests/fixtures/real_goal_recovery.py \
+  --harness /path/to/soulsteads-harness \
+  --workboard /path/to/soulsteads-workboard \
+  --llama-server /path/to/llama-server \
+  --gguf /path/to/model.gguf
+```
+
+The tested pairing was Workboard v0.4.0 and llama.cpp b13411 running
+Qwen2.5-0.5B-Instruct Q4_K_M. The held follow-up transport is a fixture; the
+model's first tool call and the Workboard review are real. Nothing remote is
+changed and no real account is required. This doesn't qualify Codex, a
+remote reviewer, different models, or the full roadmap.
