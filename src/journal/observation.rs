@@ -29,6 +29,20 @@ pub struct Page {
     next_cursor: Option<Cursor>,
 }
 
+impl Page {
+    pub fn events(&self) -> &[Observation] {
+        &self.events
+    }
+
+    pub fn stop(&self) -> &'static str {
+        self.stop
+    }
+
+    pub fn into_cursor(self) -> Option<Cursor> {
+        self.next_cursor
+    }
+}
+
 /// Optional exact-run cursor. This is a resume position, not authentication.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +73,7 @@ fn invalid_cursor() -> HarnessError {
 }
 
 #[derive(Serialize)]
-struct Observation {
+pub struct Observation {
     kind: Kind,
     record_offset: u64,
     ts_ms: u128,
@@ -71,6 +85,28 @@ struct Observation {
     checker: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
+}
+
+impl Observation {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub fn recorded_status(&self) -> &'static str {
+        self.recorded_status
+    }
+
+    pub fn attempt_id(&self) -> Option<&str> {
+        self.attempt_id.as_deref()
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated == Some(true)
+    }
+
+    pub fn timestamp_ms(&self) -> u128 {
+        self.ts_ms
+    }
 }
 
 fn decode(raw: &[u8], offset: u64) -> Result<Line, HarnessError> {

@@ -5,9 +5,9 @@ use common::*;
 use serde_json::{json, Value};
 use soulsteads_harness::{RunRequest, RunStatus};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tokio_util::sync::CancellationToken;
 
 fn cli(s: &Setup, args: &[&str]) -> Output {
@@ -105,6 +105,20 @@ async fn recorded_lifecycle_can_be_paged_without_exposing_model_or_tool_content(
         page(&s, &["observe", sid, "--from-offset", &end])["events"],
         json!([])
     );
+    let watch = cli(&s, &["watch", sid, "--run", &outcome.run_id]);
+    assert!(watch.status.success(), "{watch:?}");
+    let text = String::from_utf8(watch.stdout).unwrap();
+    assert!(text.contains("Tool result: ok"));
+    assert!(text.contains("Run finished: completed"));
+    for prohibited in [
+        "RAW_MODEL_CALL_ID",
+        "PRIVATE_FILENAME",
+        "PRIVATE_TOOL_CONTENT",
+        "PRIVATE_PROMPT",
+        "PRIVATE_FINAL_ANSWER",
+    ] {
+        assert!(!text.contains(prohibited));
+    }
     assert_eq!(std::fs::read(journal).unwrap(), prior);
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
@@ -543,4 +557,97 @@ fn consumer_needs_private_explicit_scope_and_cannot_attach_elsewhere() {
     assert!(!override_scope.status.success());
     assert!(override_scope.stdout.is_empty());
     assert_eq!(fs::read(journal).unwrap(), prior);
+}
+
+#[test]
+fn watch_reconnects_to_exact_run_without_replaying_rows_or_losing_its_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let run = "01234567-89ab-4cde-8123-456789abcdef";
+    let other = "01234567-89ab-4cde-8123-456789abcdee";
+    let tool = rec(
+        "tool_result",
+        json!({"run_id":run, "attempt_id":"01234567-89ab-4cde-8123-456789abcdea",
+               "call_id":"private", "status":"ok", "content":"private", "truncated":true}),
+    );
+    let journal = s.seed(SID, &[tool]);
+    let first = cli(&s, &["watch", SID, "--run", run]);
+    assert!(first.status.success(), "{first:?}");
+    let first = String::from_utf8(first.stdout).unwrap();
+    assert!(first.contains("Tool result: ok"));
+    assert!(first.contains("truncated in journal"));
+    assert!(first.contains("does not establish that the run is active or waiting"));
+    let cursor = first
+        .lines()
+        .find_map(|line| line.strip_prefix("Reconnect cursor: "))
+        .unwrap();
+    assert!(
+        !cli(&s, &["watch", SID, "--run", other, "--cursor", cursor])
+            .status
+            .success()
+    );
+    assert!(!cli(&s, &["watch", SID, "--run", run, "--wait-secs", "16"])
+        .status
+        .success());
+
+    let foreign_finish = rec("run_finished", json!({"run_id":other,"status":"failed"}));
+    append(&journal, &serde_json::to_vec(&foreign_finish).unwrap());
+    append(&journal, b"\n");
+    let terminal = rec(
+        "run_finished",
+        json!({"run_id":run, "status":"cancelled", "reason":"CONTROL_SENTINEL\u{1b}[2J"}),
+    );
+    let terminal = serde_json::to_vec(&terminal).unwrap();
+    let midpoint = terminal.len() / 2;
+    append(&journal, &terminal[..midpoint]);
+
+    let resumed_args = ["watch", SID, "--run", run, "--cursor", cursor];
+    let waiting = cli(&s, &resumed_args);
+    assert!(waiting.status.success(), "{waiting:?}");
+    let waiting = String::from_utf8(waiting.stdout).unwrap();
+    assert!(!waiting.contains("Tool result:"));
+    assert!(!waiting.contains("Run finished:"));
+
+    let mut follower = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(s.config_path())
+        .arg("--home")
+        .arg(s.home())
+        .args(resumed_args)
+        .args(["--wait-secs", "3"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut follower_out = BufReader::new(follower.stdout.take().unwrap());
+    let mut line = String::new();
+    follower_out.read_line(&mut line).unwrap();
+    assert!(line.contains("Watching run"));
+    line.clear();
+    follower_out.read_line(&mut line).unwrap();
+    assert!(line.starts_with("Reconnect cursor: "));
+    append(&journal, &terminal[midpoint..]);
+    append(&journal, b"\n");
+    let mut followed = String::new();
+    follower_out.read_to_string(&mut followed).unwrap();
+    assert!(follower.wait().unwrap().success());
+    assert!(followed.contains("Run finished: cancelled"), "{followed}");
+    let before = fs::read(&journal).unwrap();
+    let complete = cli(&s, &resumed_args);
+    assert!(complete.status.success(), "{complete:?}");
+    let complete = String::from_utf8(complete.stdout).unwrap();
+    assert!(complete.contains("Run finished: cancelled"));
+    for hidden in [
+        "Run finished: failed",
+        "CONTROL_SENTINEL",
+        "Reconnect cursor:",
+        "Tool result:",
+    ] {
+        assert!(!complete.contains(hidden), "{complete}");
+    }
+    let fresh = cli(&s, &["watch", SID, "--run", run, "--wait-secs", "1"]);
+    assert!(fresh.status.success(), "{fresh:?}");
+    assert!(String::from_utf8(fresh.stdout)
+        .unwrap()
+        .contains("Run finished: cancelled"));
+    assert_eq!(fs::read(journal).unwrap(), before);
 }

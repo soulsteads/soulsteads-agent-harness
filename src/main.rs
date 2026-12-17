@@ -1,3 +1,5 @@
+mod operator_watch;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use soulsteads_harness::config::Config;
@@ -183,6 +185,19 @@ enum Cmd {
         /// Maximum events on one page (1-100).
         #[arg(long, default_value_t = observation::MAX_EVENTS)]
         limit: u32,
+    },
+    /// Watch recorded progress for one exact run. Read-only; never controls it.
+    Watch {
+        session: String,
+        /// Exact run ID from the owning client or recorded session.
+        #[arg(long = "run", value_name = "RUN_ID", allow_hyphen_values = true)]
+        run_id: String,
+        /// Resume from the last Reconnect cursor JSON, bound to this same run.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Poll for newly written metadata for up to 15 seconds (0: one page).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
+        wait_secs: u8,
     },
     /// Inspect this agent's delegated children/groups without model calls or writes.
     Children {
@@ -443,6 +458,7 @@ async fn main() -> ExitCode {
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
+            | Cmd::Watch { .. }
             | Cmd::Children { human: true, .. }
             | Cmd::Context {
                 cmd: ContextCmd::Preview {
@@ -469,6 +485,7 @@ async fn main() -> ExitCode {
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
                 | Cmd::ObserveConsumer { .. }
+                | Cmd::Watch { .. }
         )
     {
         return fail(
@@ -776,6 +793,19 @@ async fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::Watch {
+            session,
+            run_id,
+            cursor,
+            wait_secs,
+        } => {
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            match operator_watch::run(&store, &session, &run_id, cursor.as_deref(), wait_secs).await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e, false),
             }
         }
         Cmd::Observe {
