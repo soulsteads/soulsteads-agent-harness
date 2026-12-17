@@ -797,6 +797,10 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Revalidate the exposed tool against the live list immediately before dispatch.
+    /// The startup catalog remains the maximum set offered to this model.
+    #[serde(default)]
+    pub refresh_before_call: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -912,6 +916,9 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        if self.refresh_before_call {
+            canon["refresh_before_call"] = serde_json::json!(true);
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
