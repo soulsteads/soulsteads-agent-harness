@@ -766,6 +766,40 @@ impl Engine {
         Ok(id)
     }
 
+    /// Fork admitted conversation history under the exact same identity and
+    /// grants. Does not connect to a provider, run tools, or change workspace files.
+    pub fn fork_session(
+        &self,
+        parent: &str,
+        at: Option<usize>,
+    ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
+        if self.delegation.is_some() {
+            return Err(HarnessError::SessionInvalid(
+                "cannot fork with shared delegation enabled".into(),
+            ));
+        }
+        // Refuse a missing or foreign parent before opening a lock sidecar.
+        self.store.inspect_fork_parent(parent)?;
+        let lock = self.store.lock(parent)?;
+        let source = self.store.fork_source(parent, at, &lock)?;
+        let req = RunRequest {
+            task: String::new(),
+            session_id: Some(parent.to_string()),
+            ack_interrupted: vec![],
+            allow_instruction_change: false,
+            allow_grants_change: false,
+        };
+        self.check_resume(&source.whole, &req)?;
+        self.check_resume(&source.prefix, &req)?;
+        self.check_history_images(parent, &source.messages)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = self.identity(&sha256_hex(self.system_pin_text.as_bytes()));
+        let lineage = self
+            .store
+            .publish_fork(&id, &identity, source, &self.policy.limits)?;
+        Ok((id, lineage))
+    }
+
     /// Offline, read-only prediction of the FIRST working-agent request of
     /// the next run with `req.task` as its input: the same session checks
     /// (live writer, identity, unknown-effect acknowledgement) and the same

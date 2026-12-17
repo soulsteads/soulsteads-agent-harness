@@ -535,6 +535,30 @@ pub fn replay_updates(records: &[Record], dangling: &[String]) -> Vec<s::Session
     let ident = |aid: &str| calls.get(aid).copied().unwrap_or(("", ""));
     for r in records {
         match r {
+            Record::ForkContext { message } => {
+                // Show inherited conversation without presenting historical
+                // tool calls as newly pending or replayed operations.
+                let history = match message {
+                    crate::provider::Message::User { content } => Some((true, content.clone())),
+                    crate::provider::Message::UserImages { content, images } => Some((
+                        true,
+                        crate::image::with_placeholders(content.clone(), images),
+                    )),
+                    crate::provider::Message::Assistant { content, .. } => content
+                        .as_ref()
+                        .filter(|t| !t.is_empty())
+                        .map(|text| (false, text.clone())),
+                    _ => None,
+                };
+                if let Some((user, text)) = history {
+                    let chunk = s::ContentChunk::new(text_block(text));
+                    out.push(if user {
+                        s::SessionUpdate::UserMessageChunk(chunk)
+                    } else {
+                        s::SessionUpdate::AgentMessageChunk(chunk)
+                    });
+                }
+            }
             Record::UserMessage {
                 content, images, ..
             } => out.push(s::SessionUpdate::UserMessageChunk(s::ContentChunk::new(

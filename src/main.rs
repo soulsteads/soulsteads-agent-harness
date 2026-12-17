@@ -138,6 +138,16 @@ enum Cmd {
         #[arg(long)]
         human: bool,
     },
+    /// Create a separate conversation from a stable source record. No tools,
+    /// provider requests, or workspace changes. Prints lineage as JSON.
+    Fork {
+        session: String,
+        /// One-based source journal record (inclusive). Defaults to the end.
+        #[arg(long)]
+        at_record: Option<usize>,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Page through recorded tool results and run endings (metadata-only JSON).
     Observe {
         session: String,
@@ -716,6 +726,31 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::Fork {
+            session,
+            at_record,
+            sel,
+        } => {
+            let workspace = match apply_selection(&mut loaded, &home, &sel) {
+                Ok(w) => w,
+                Err(e) => return fail(&e, true),
+            };
+            let engine = match soulsteads_harness::build_offline_engine(&loaded, &home, workspace) {
+                Ok(e) => e,
+                Err(e) => return fail(&e, true),
+            };
+            match engine.fork_session(&session, at_record) {
+                Ok((id, lineage)) => {
+                    println!(
+                        "{}",
+                        json!({"kind":"session_forked","session_id":id,
+                        "forked_from":lineage,"tools_replayed":false,"workspace_restored":false})
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
         Cmd::Show { session, human } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             // Read-only: never repairs or creates anything. Repair happens only when a run owns the session.
@@ -753,6 +788,10 @@ async fn main() -> ExitCode {
                                 &store.loose_state(Some(&session))
                             )
                         );
+                        if let Some(fork) = &st.forked_from {
+                            println!("forked from {} at record {} (no tools replayed or workspace restored)",
+                                fork.parent_session_id, fork.parent_record);
+                        }
                         for m in &st.messages {
                             if let soulsteads_harness::provider::Message::UserImages {
                                 images,
@@ -846,6 +885,7 @@ async fn main() -> ExitCode {
                         "{}",
                         json!({"agent_id": st.agent_id, "session_id": st.session_id, "provider": st.provider, "model": st.model, "records": st.records,
                                "status": runs.last().map_or("no_runs", |r| r.status),
+                               "forked_from": st.forked_from,
                                "runs": runs.iter().map(|r| json!({"run_id": r.run_id, "status": r.status, "engine_status": r.engine_status, "reason": r.reason,
                                    "legacy_no_admission_record": r.legacy_no_admission_record, "unknown_effect_attempts": r.unknown_effect_attempts, "tool_results": r.tool_results,
                                    "tool_outcomes": r.tool_outcomes, "provider_failure": r.provider_failure, "context_limit": r.context_limit,

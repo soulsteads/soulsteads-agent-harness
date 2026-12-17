@@ -21,6 +21,7 @@
 pub mod children;
 pub mod compaction;
 pub mod evidence;
+pub mod fork;
 pub mod jobs;
 pub mod observation;
 
@@ -252,6 +253,10 @@ pub enum Record {
         #[serde(default)]
         tools: Option<Vec<String>>,
     },
+    /// Provenance only: no inherited tool authority, job, or active run.
+    SessionForked { lineage: fork::Lineage },
+    /// Inherited, admitted conversation data; never an executable tool attempt.
+    ForkContext { message: Message },
     /// Operator explicitly allowed a changed instruction set on resume.
     InstructionsChanged {
         old_sha256: String,
@@ -501,6 +506,7 @@ pub struct SessionState {
     pub recorded_uncertainty: bool,
     /// Assistant tool calls never attempted and never answered (safe to mark not executed).
     pub unattempted: Vec<Pending>,
+    pub forked_from: Option<fork::Lineage>,
     pub records: usize,
     pub torn_tail: Option<TornTail>,
     /// The last record was complete but lacked its newline terminator.
@@ -807,6 +813,15 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
+        self.create_with_records(session_id, id, &[])
+    }
+
+    fn create_with_records(
+        &self,
+        session_id: &str,
+        id: &SessionIdentity,
+        initial: &[Record],
+    ) -> Result<Journal, HarnessError> {
         let path = self.path(session_id)?;
         crate::private::ensure_dirs(&self.home, &self.dir)?;
         // Atomic creation: the header is written and fsynced into a hidden
@@ -837,6 +852,7 @@ impl SessionStore {
                 workspace: id.workspace.clone(),
                 tools: Some(id.tools.clone()),
             })
+            .and_then(|_| initial.iter().try_for_each(|r| j.append(r)))
             .and_then(|_| {
                 self.rename_into_place(&tmp, &path)
                     .map_err(HarnessError::from)
@@ -1428,6 +1444,13 @@ fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
             "journal has no session_started header".into(),
         ));
     }
+    if st
+        .forked_from
+        .as_ref()
+        .is_some_and(|lineage| st.records < lineage.context_messages.saturating_add(2))
+    {
+        return Err(corrupt(0, "incomplete inherited fork context"));
+    }
     let Scan {
         resolved,
         attempted,
@@ -1476,6 +1499,15 @@ fn apply(
     scan: &mut Scan,
     offset: usize,
 ) -> Result<(), HarnessError> {
+    if st.forked_from.as_ref().is_some_and(|lineage| {
+        st.records <= lineage.context_messages.saturating_add(2)
+            && !matches!(r, Record::ForkContext { .. })
+    }) {
+        return Err(corrupt(
+            offset,
+            "inherited fork context must precede live records",
+        ));
+    }
     match r {
         Record::ProviderDispatch { .. }
         | Record::GroupState { .. }
@@ -1541,6 +1573,29 @@ fn apply(
             return Err(HarnessError::SessionInvalid(
                 "record before session_started".into(),
             ))
+        }
+        Record::SessionForked { lineage } => {
+            if st.records != 2
+                || !valid_session_id(&lineage.parent_session_id)
+                || lineage.parent_session_id == st.session_id
+                || lineage.parent_record == 0
+                || lineage.context_messages == 0
+            {
+                return Err(corrupt(offset, "invalid fork lineage"));
+            }
+            st.forked_from = Some(lineage);
+        }
+        Record::ForkContext { message } => {
+            let Some(lineage) = &st.forked_from else {
+                return Err(corrupt(offset, "inherited context without fork lineage"));
+            };
+            if st.records > lineage.context_messages.saturating_add(2)
+                || st.messages.len() >= lineage.context_messages
+                || matches!(message, Message::System { .. })
+            {
+                return Err(corrupt(offset, "unexpected inherited fork context"));
+            }
+            st.messages.push(message);
         }
         Record::InstructionsChanged { new_sha256, .. } => st.system_sha256 = new_sha256,
         Record::SkillsDiscovered { .. } => {}

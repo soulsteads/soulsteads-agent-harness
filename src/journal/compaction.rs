@@ -100,6 +100,7 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
 
 fn project_message(r: &Record) -> Option<Message> {
     match r {
+        Record::ForkContext { message } => Some(message.clone()),
         Record::UserMessage {
             content, images, ..
         } => Some(if images.is_empty() {
