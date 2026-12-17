@@ -215,6 +215,9 @@ impl Engine {
     /// declines or that fails leaves the original history in use; the run
     /// itself then applies its normal admission rules.
     pub(super) async fn auto_compact_if_due(&self, req: &RunRequest, cancel: &CancellationToken) {
+        if self.goal.is_some() {
+            return;
+        }
         let threshold = self.policy.limits.auto_compact_bytes;
         let Some(sid) = req.session_id.as_deref() else {
             return;

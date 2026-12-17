@@ -74,6 +74,9 @@ pub struct Config {
     /// behaves exactly as before hooks existed.
     #[serde(default)]
     pub hooks: HooksConfig,
+    /// Optional authoritative goal check; does not grant tools.
+    #[serde(default)]
+    pub goal: Option<crate::goal::WorkboardGoalConfig>,
     /// Operator-admitted single native child; absent means unavailable.
     #[serde(default)]
     pub delegation: Option<crate::engine::delegation::DelegationConfig>,
@@ -1310,6 +1313,19 @@ impl Config {
             ));
         }
         self.provider.kind()?;
+        if let Some(goal) = &self.goal {
+            goal.validate()?;
+            if self
+                .hooks
+                .before_stop
+                .as_ref()
+                .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "[goal] and enabled [hooks.before_stop] cannot be used together".into(),
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for t in &self.grants.tools {
             if !KNOWN_TOOLS.contains(&t.as_str()) {

@@ -8,6 +8,11 @@
 
 mod compaction;
 pub mod delegation;
+mod durable_goal;
+mod goal_boundary;
+use crate::journal::goals::{
+    Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
+};
 mod jobs;
 mod tasks;
 
@@ -156,6 +161,7 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
+    pub goal: Option<crate::goal::WorkboardGoal>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,6 +229,7 @@ fn visible_usage(ctx: &Ctx<'_>, limit: u64) -> Option<crate::usage::SessionUsage
 }
 
 struct Ctx<'a> {
+    goal_progress: Option<GoalProgress>,
     child: Option<delegation::ChildHandle>,
     /// This run's background command jobs (never shared across runs).
     jobs: Option<jobs::JobTable>,
@@ -238,6 +245,7 @@ struct Ctx<'a> {
     transcript: Vec<Entry>,
     /// Attempt ids of this run whose tool result was `uncertain`.
     uncertain: Vec<String>,
+    goal_permission_denied: bool,
     /// Set ONLY while a `before_stop` checker runs: attributes every event,
     /// record and tool result produced then to that check, not to the agent.
     check_id: Option<String>,
@@ -1203,7 +1211,7 @@ impl Engine {
 
     async fn run_inner_impl(
         &self,
-        req: RunRequest,
+        mut req: RunRequest,
         cancel: CancellationToken,
         new_session_id: Option<String>,
         shared_budget: Option<Arc<delegation::Budget>>,
@@ -1291,6 +1299,15 @@ impl Engine {
             && !records.iter().any(|f| matches!(f, Record::ChildFinished { task_id: id, .. } if id == task_id)))) {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
+        let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
+        let mut goal_state = records
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                Record::GoalEvidence { observation } => Some(observation.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let owned_child = child_of.is_some();
         let budget = if let Some(b) = shared_budget {
             Some(b)
@@ -1305,6 +1322,13 @@ impl Engine {
         let deadline = budget
             .as_ref()
             .map_or(deadline, |b| deadline.min(b.deadline));
+        let deadline = goal_progress.as_ref().map_or(deadline, |goal| {
+            let remaining = goal
+                .binding
+                .deadline_ms
+                .saturating_sub(crate::events::now_ms() as u64);
+            deadline.min(Instant::now() + Duration::from_millis(remaining))
+        });
         if let Some(r) = child_of {
             journal.append(&r)?;
         }
@@ -1344,6 +1368,7 @@ impl Engine {
             })?;
         }
         let mut ctx = Ctx {
+            goal_progress,
             child: None,
             jobs: None,
             budget,
@@ -1356,6 +1381,7 @@ impl Engine {
             keep: self.before_stop.is_some(),
             transcript: vec![],
             uncertain: vec![],
+            goal_permission_denied: false,
             check_id: None,
             check_transcript: vec![],
             check_attempts: vec![],
@@ -1495,6 +1521,28 @@ impl Engine {
             )?;
         }
 
+        if resumed {
+            if let Some(waiting) = durable_goal::preflight(
+                self,
+                &mut ctx,
+                &state,
+                &mut goal_state,
+                &mut req.task,
+                &cancel,
+                deadline,
+            )
+            .await?
+            {
+                if let Some(goal) = &ctx.goal_progress {
+                    ctx.emit(Event::GoalStatus {
+                        goal_id: goal.binding.goal_id.clone(),
+                        disposition: goal.disposition,
+                        reason: waiting.reason.clone(),
+                    });
+                }
+                return Ok(waiting);
+            }
+        }
         // ---- admit the run ----
         let run_id = uuid::Uuid::new_v4().to_string();
         ctx.run_id = Some(run_id.clone());
@@ -1765,6 +1813,13 @@ impl Engine {
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
+                            if !durable_goal::reserve(&mut ctx, GoalResource::ModelRequest)? {
+                                drop(slot);
+                                break 'run self.finish(
+                                    &mut ctx, &run_id, RunStatus::LimitExceeded,
+                                    Some("goal_request_budget".into()), None, turns, used, None,
+                                ).await?;
+                            }
                             let ordinal = ctx.next_request();
                             let buffered_text = std::sync::Mutex::new(String::new());
                             let on_text = |t: &str| {
@@ -1994,6 +2049,21 @@ impl Engine {
                                 }
                                 _ => None,
                             };
+                            if let Some(goal) = &self.goal {
+                                match self.goal_boundary(
+                                    goal, &mut goal_state, &mut ctx, &mut state.messages,
+                                    &run_id, &resp, turns, used, &cancel, deadline,
+                                ).await? {
+                                    StopFlow::Finish(o) => {
+                                        driver.finish_model(resp).await?;
+                                        break 'run o;
+                                    }
+                                    StopFlow::Continue => {
+                                        driver.continue_after_stop(resp)?;
+                                        continue 'run;
+                                    }
+                                }
+                            }
                             let Some(hook) = &self.before_stop else {
                                 driver.finish_model(resp.clone()).await?;
                                 break 'run self.finish(
@@ -2051,6 +2121,8 @@ impl Engine {
                             Some((stop_status(s), stop_reason(s)))
                         } else if used >= limits.max_tool_calls {
                             Some((RunStatus::LimitExceeded, "max_tool_calls".to_string()))
+                        } else if !durable_goal::reserve(&mut ctx, GoalResource::ToolCall)? {
+                            Some((RunStatus::LimitExceeded, "goal_tool_budget".to_string()))
                         } else {
                             None
                         };
@@ -2139,6 +2211,7 @@ impl Engine {
                             // boundary for these sessions; active compaction has no
                             // delegation charge, so it is not admitted here.
                             && self.delegation.is_none()
+                            && self.goal.is_none()
                             // Child runs carry their authoritative shared delegation
                             // envelope in the context rather than in `self`.
                             && ctx.budget.is_none()
@@ -3283,6 +3356,22 @@ impl Engine {
             provider_failure: diag,
             context_limit: context_limit.clone(),
         })?;
+        if ctx.goal_progress.is_some() {
+            let next = match status {
+                RunStatus::Completed => GoalDisposition::Verified,
+                RunStatus::Cancelled => GoalDisposition::Cancelled,
+                RunStatus::Blocked
+                    if reason.as_deref().is_some_and(|s| {
+                        s.starts_with("goal_awaiting_review")
+                            || s.starts_with("goal_no_actionable_work")
+                    }) =>
+                {
+                    GoalDisposition::Waiting
+                }
+                _ => GoalDisposition::Blocked,
+            };
+            durable_goal::transition(ctx, next)?;
+        }
         ctx.emit(Event::RunFinished {
             status: status.as_str().into(),
             reason: reason.clone(),
@@ -3324,9 +3413,12 @@ impl Engine {
             } else {
                 ctx.transcript.push(e);
             }
-            if status == "uncertain" {
-                ctx.uncertain.push(c.attempt_id.into());
-            }
+        }
+        if (ctx.keep || self.goal.is_some()) && ctx.run_id.is_some() && status == "uncertain" {
+            ctx.uncertain.push(c.attempt_id.into());
+        }
+        if self.goal.is_some() && status == "denied" {
+            ctx.goal_permission_denied = true;
         }
         ctx.journal.append(&Record::ToolResult {
             run_id: c.run_id.into(),
