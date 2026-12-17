@@ -60,6 +60,30 @@ runs trusted commands with your OS privileges. Commands have bounded output
 and time limits. The harness cleans up its owned process group during normal
 cancellation. A crash or forcible kill can leave processes alive.
 
+### Verify Rust compiler locations
+
+Existing lexical lookup and saved Cargo JSONL reads work offline without
+running a command. For fresh compiler evidence, opt into the existing
+`run_command` grant, approval policy and sandbox with the exact allowlist
+entry `["cargo", "check", "--locked", "--offline", "--message-format=json"]`.
+The model sends that argv with `cargo_navigation: true` and workspace-root
+cwd. This does not add a command grant, install a language server, or
+download dependencies. Cargo still runs trusted project build code under
+the configured command sandbox.
+
+The result includes Cargo's exit code, up to 12 verified workspace-relative
+ranges (1-based columns, exclusive end; byte offsets are 0-based), and
+explicit omissions. A nonzero compiler exit stays a failed tool result even
+when its diagnostic report is available. For a compiler-emitted “function
+defined here” note, the report may give the exact declaration picked by
+rustc, including aliased calls. This is not general go-to-definition.
+Current source text and byte coordinates must match the compiler's evidence.
+Locations in macro expansions, paths outside the workspace, unavailable
+source files, changed spans, and incomplete command output do not become
+source links. Do not infer that an empty or incomplete report is a passing
+check.
+
+
 Grant all four background job tools (`job_start`, `job_status`, `job_wait`,
 `job_cancel`) together and enable `[commands.jobs]` with its own allowlist
 subset, time limit and start/active limits. Handles belong to the active run.
