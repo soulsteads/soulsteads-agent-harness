@@ -368,8 +368,8 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
 
 Use `soulsteads-harness mcp-oauth-qualify --pins ./mcp-oauth-pins.toml` to
 check whether a server advertises OAuth endpoints that match URLs you already
-trust. The command does not sign in, obtain or revoke tokens, check an account,
-or enable tools. Existing stdio and static-header authentication are unchanged.
+trust. The default check does not sign in, acquire or revoke tokens, check an
+account, or enable tools. Existing stdio and static-header authentication are unchanged.
 
 Fill in the exact URLs supplied by your server operator, not values copied
 blindly from an HTTP redirect or returned by an unknown server:
@@ -390,5 +390,30 @@ the exact resource, issuer, and explicitly advertised scopes, and requires autho
 S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
 and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
 for both origins. This is a narrow operator preflight, not general MCP OAuth
-discovery or conformance. Sign-in, account binding, token storage, refresh,
-revocation, and dispatch remain unimplemented.
+discovery or conformance. Sign-in, token storage, refresh, revocation, and
+dispatch remain unimplemented.
+
+### Check the binding of an already-issued token
+
+For issuers that let your client use a dedicated OAuth token introspection
+credential, the same preflight can verify one existing access token. Add pins
+for the exact issuer endpoint, OAuth client ID, and the account's stable
+issuer-assigned subject (not a username):
+
+```toml
+[introspection]
+endpoint = "https://login.example.com/introspect"
+client_id = "your-pre-registered-client-id"
+subject = "the-issuer-assigned-account-subject"
+```
+
+Pass `--access-token-file ./access-token --introspection-bearer-file ./checker-token`
+along with `--pins`. Use separate owner-only files containing one raw token
+each; do not put credential values in the TOML or on the command line. The
+only request that carries credentials is a POST to the exact introspection
+endpoint already advertised by the pinned issuer. It refuses redirects and
+requires an active Bearer token with exact issuer, single audience, client,
+account subject, scope set, and a valid expiry. The report contains booleans,
+not claims or token values. It checks current binding only, does not store
+credentials or enable any MCP tools, and cannot sign in, exchange authorization
+codes, refresh, or revoke credentials.

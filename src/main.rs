@@ -52,7 +52,7 @@ enum ObservedEvent {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Verify pinned MCP OAuth discovery metadata, without sign-in or tool calls.
+    /// Check pinned MCP OAuth metadata and optionally an existing token binding.
     McpOauthQualify {
         /// TOML file with the exact operator-approved URLs and scopes.
         #[arg(long)]
@@ -60,6 +60,12 @@ enum Cmd {
         /// Optional dedicated certificate authority for both HTTPS metadata origins.
         #[arg(long)]
         ca_file: Option<PathBuf>,
+        /// Owner-only file containing an access token already obtained from this issuer.
+        #[arg(long, requires = "introspection_bearer_file")]
+        access_token_file: Option<PathBuf>,
+        /// Owner-only file with a separate credential for the issuer introspection endpoint.
+        #[arg(long, requires = "access_token_file")]
+        introspection_bearer_file: Option<PathBuf>,
     },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
@@ -393,7 +399,13 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         };
     }
-    if let Cmd::McpOauthQualify { pins, ca_file } = &cli.cmd {
+    if let Cmd::McpOauthQualify {
+        pins,
+        ca_file,
+        access_token_file,
+        introspection_bearer_file,
+    } = &cli.cmd
+    {
         let cancel = CancellationToken::new();
         let signal = cancel.clone();
         let watch = tokio::spawn(async move {
@@ -401,8 +413,15 @@ async fn main() -> ExitCode {
                 signal.cancel();
             }
         });
-        let result =
-            soulsteads_harness::mcp_oauth::qualify(pins, ca_file.as_deref(), &cancel).await;
+        let result = soulsteads_harness::mcp_oauth::qualify_with_binding(
+            pins,
+            ca_file.as_deref(),
+            access_token_file
+                .as_deref()
+                .zip(introspection_bearer_file.as_deref()),
+            &cancel,
+        )
+        .await;
         watch.abort();
         return match result {
             Ok(summary) => {

@@ -1,5 +1,6 @@
 //! Operator-only readiness check for one explicitly pinned OAuth resource.
-//! No token handling, sign-in, automatic redirects, or MCP tool operations.
+//! No sign-in, automatic redirects, acquisition/storage, or MCP tool operations.
+mod introspection;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, path::Path, time::Duration};
@@ -17,6 +18,7 @@ struct Pins {
     token_endpoint: String,
     revocation_endpoint: String,
     scopes: Vec<String>,
+    introspection: Option<introspection::IntrospectionPins>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +38,7 @@ struct IssuerMetadata {
     code_challenge_methods_supported: Vec<String>,
     response_types_supported: Vec<String>,
     grant_types_supported: Vec<String>,
+    introspection_endpoint: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +47,8 @@ pub struct Qualification {
     pub issuer_metadata_verified: bool,
     pub sign_in_tested: bool,
     pub tools_dispatched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_binding_verified: Option<bool>,
 }
 
 fn refused(reason: &str) -> io::Error {
@@ -140,6 +145,17 @@ pub async fn qualify(
     ca: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> io::Result<Qualification> {
+    qualify_with_binding(config, ca, None, cancel).await
+}
+
+/// Optionally attest the binding of a token already obtained by the operator.
+/// Credential files are input-only; neither token is persisted or returned.
+pub async fn qualify_with_binding(
+    config: &Path,
+    ca: Option<&Path>,
+    token_paths: Option<(&Path, &Path)>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> io::Result<Qualification> {
     let config_bytes = bounded_file(config, MAX_METADATA)?;
     let raw = std::str::from_utf8(&config_bytes).map_err(|_| refused("pins file must be UTF-8"))?;
     let pins: Pins = toml::from_str(raw).map_err(|_| refused("invalid pins file"))?;
@@ -165,6 +181,20 @@ pub async fn qualify(
             ));
         }
     }
+    let introspection = if let Some(binding) = &pins.introspection {
+        let endpoint = pinned(&binding.endpoint)?;
+        if endpoint.origin() != issuer.origin() || !binding.valid() {
+            return Err(refused("invalid issuer introspection pins"));
+        }
+        Some((endpoint, binding))
+    } else {
+        if token_paths.is_some() {
+            return Err(refused(
+                "token binding requires explicit introspection pins",
+            ));
+        }
+        None
+    };
     let scopes: BTreeSet<_> = pins.scopes.iter().collect();
     if scopes.is_empty()
         || scopes.len() > 32
@@ -240,10 +270,24 @@ pub async fn qualify(
         ));
     }
 
+    let mut token_binding_verified = None;
+    if let Some((endpoint, binding)) = introspection {
+        if a.introspection_endpoint.as_ref() != Some(&binding.endpoint) {
+            return Err(refused(
+                "issuer introspection endpoint differs from the operator pin",
+            ));
+        }
+        if let Some(paths) = token_paths {
+            introspection::check(&client, endpoint, &pins, binding, paths, cancel).await?;
+            token_binding_verified = Some(true);
+        }
+    }
+
     Ok(Qualification {
         resource_metadata_verified: true,
         issuer_metadata_verified: true,
         sign_in_tested: false,
         tools_dispatched: false,
+        token_binding_verified,
     })
 }
