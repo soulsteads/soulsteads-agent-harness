@@ -363,3 +363,18 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    Download and verify the assets before publishing the draft. If a retry finds
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
+
+### Reconnect to one run's recorded status
+
+Use `observe SESSION --run RUN --reconnectable` for metadata-only pages.
+Pass the returned `next_cursor` JSON back unchanged as `--cursor` on the
+same command. After reaching the end, the same cursor can be polled while
+the writer is active. A partial final record is not emitted or skipped.
+Scope is the configured agent, exact session, exact run and installation;
+replaced journals or invalid cursors require starting from a fresh page.
+
+The local operator already needs access to the private agent state. A cursor
+is not an authorization token. Pages never contain commands, tool output,
+prompts or provider credentials, and they do not execute work, grant an
+approval or signal a process. This is a local polling contract, not a hosted
+status service or a cancellation endpoint.

@@ -144,6 +144,12 @@ enum Cmd {
         /// Start at 0 or continue from this journal's next_offset.
         #[arg(long, default_value_t = 0)]
         from_offset: u64,
+        /// Emit a run-bound cursor and optionally resume from an earlier one.
+        #[arg(long, requires = "run_id", conflicts_with_all = ["from_offset", "event"])]
+        reconnectable: bool,
+        /// Cursor JSON from last reconnectable page (also needs --run).
+        #[arg(long, requires = "reconnectable")]
+        cursor: Option<String>,
         /// Filter by recorded event kind. Omit to include both kinds.
         #[arg(long, value_enum)]
         event: Option<ObservedEvent>,
@@ -693,6 +699,8 @@ async fn main() -> ExitCode {
         Cmd::Observe {
             session,
             from_offset,
+            reconnectable,
+            cursor,
             event,
             run_id,
             limit,
@@ -702,13 +710,26 @@ async fn main() -> ExitCode {
                 ObservedEvent::RunFinished => observation::Kind::RunFinished,
             });
             let store = SessionStore::new(&home, &loaded.config.agent.id);
-            match store
-                .observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
-                .and_then(|page| {
-                    serde_json::to_string(&page).map_err(|_| {
-                        HarnessError::Journal("could not encode observation page".into())
-                    })
-                }) {
+            let observed = if reconnectable {
+                let cursor = cursor
+                    .as_deref()
+                    .map(observation::Cursor::parse)
+                    .transpose();
+                cursor.and_then(|c| {
+                    store.observe_reconnectable(
+                        &session,
+                        run_id.as_deref().expect("clap requires --run"),
+                        limit,
+                        c.as_ref(),
+                    )
+                })
+            } else {
+                store.observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
+            };
+            match observed.and_then(|page| {
+                serde_json::to_string(&page)
+                    .map_err(|_| HarnessError::Journal("could not encode observation page".into()))
+            }) {
                 Ok(page) => {
                     println!("{page}");
                     ExitCode::SUCCESS

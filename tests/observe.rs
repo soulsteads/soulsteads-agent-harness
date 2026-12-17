@@ -349,3 +349,101 @@ fn scan_budget_advances_to_next_complete_record_boundary() {
     ));
     assert!(out.to_string().contains("exceeds the 8 MiB window"));
 }
+
+#[test]
+fn reconnectable_exact_run_catches_up_without_losing_or_repeating_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let run = "01234567-89ab-4cde-8123-456789abcdef";
+    let foreign = "01234567-89ab-4cde-8123-456789abcdee";
+    let result = rec(
+        "tool_result",
+        json!({"run_id":run,"attempt_id":"01234567-89ab-4cde-8123-456789abcdea",
+            "call_id":"private","status":"ok","content":"private","truncated":false}),
+    );
+    let journal = s.seed(SID, &[result]);
+    let first = page(&s, &["observe", SID, "--run", run, "--reconnectable"]);
+    assert_eq!(first["events"][0]["kind"], "tool_result");
+    let cursor = first["next_cursor"].to_string();
+    let good = || {
+        [
+            "observe",
+            SID,
+            "--run",
+            run,
+            "--reconnectable",
+            "--cursor",
+            &cursor,
+        ]
+    };
+    let line = rec("run_finished", json!({"run_id":run,"status":"completed"}));
+    let wire = serde_json::to_vec(&line).unwrap();
+    let midpoint = wire.len() / 2;
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+        f.write_all(&wire[..midpoint]).unwrap();
+    }
+    let paused = page(&s, &good());
+    assert_eq!(paused["next_cursor"], first["next_cursor"]);
+    assert_eq!(paused["events"], json!([]));
+    assert_eq!(paused["stop"], "pending_tail");
+
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+        f.write_all(&wire[midpoint..]).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+    let terminal = page(&s, &good());
+    assert_eq!(terminal["events"].as_array().unwrap().len(), 1);
+    assert_eq!(terminal["events"][0]["kind"], "run_finished");
+    assert_eq!(terminal["events"][0]["recorded_status"], "completed");
+    let terminal_cursor = terminal["next_cursor"].to_string();
+    let caught = page(
+        &s,
+        &[
+            "observe",
+            SID,
+            "--run",
+            run,
+            "--reconnectable",
+            "--cursor",
+            &terminal_cursor,
+        ],
+    );
+    assert_eq!(caught["events"], json!([]));
+    assert!(!cli(
+        &s,
+        &[
+            "observe",
+            SID,
+            "--run",
+            foreign,
+            "--reconnectable",
+            "--cursor",
+            &cursor
+        ]
+    )
+    .status
+    .success());
+    assert!(!cli(
+        &s,
+        &[
+            "observe",
+            SID,
+            "--run",
+            run,
+            "--reconnectable",
+            "--cursor",
+            "{}"
+        ]
+    )
+    .status
+    .success());
+    let replacement = journal.with_extension("replacement");
+    fs::copy(&journal, &replacement).unwrap();
+    fs::rename(replacement, journal).unwrap();
+    assert!(
+        !cli(&s, &good()).status.success(),
+        "a replaced journal expires the cursor"
+    );
+}
