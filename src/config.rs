@@ -1148,6 +1148,8 @@ pub struct Limits {
     /// Allow one retry of an interrupted model stream per uncapped standalone run.
     pub retry_interrupted_stream: bool,
     pub max_tool_calls: u32,
+    /// Permit an explicit exact-run cancellation request from the private local state owner.
+    pub local_run_control: bool,
     pub max_model_response_bytes: usize,
     pub tool_output_max_bytes: usize,
     pub max_write_bytes: usize,
@@ -1229,6 +1231,7 @@ impl Default for Limits {
             max_turns: 16,
             retry_interrupted_stream: false,
             max_tool_calls: 64,
+            local_run_control: false,
             max_model_response_bytes: 1 << 20,
             tool_output_max_bytes: 32 * 1024,
             max_write_bytes: 1 << 20,
