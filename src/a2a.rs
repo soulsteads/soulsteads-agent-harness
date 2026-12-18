@@ -1667,18 +1667,41 @@ async fn cancel_task(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
 async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
     let req = parse_send(st, params)?;
     let adm = admit(st, &req).await?;
-    if !req.return_immediately {
+    let wait_expired = if req.return_immediately {
+        false
+    } else {
         let mut done = adm.entry.done.subscribe();
-        let _ = tokio::time::timeout(
+        let expired = tokio::time::timeout(
             Duration::from_secs(st.cfg.request_timeout_secs),
             done.wait_for(|d| *d),
         )
-        .await;
-    }
+        .await
+        .is_err();
+        expired
+    };
     let task = st
         .task_json(&adm.task_id, req.history, true)
         .map_err(internal)?
         .ok_or_else(|| rerr(E_INTERNAL, "INTERNAL", "task vanished"))?;
+    // A terminal snapshot may already be durable even if the completion
+    // notification raced the wait deadline. Return that normal result.
+    if wait_expired
+        && !task["status"]["state"].as_str().is_some_and(|state| {
+            is_terminal(state)
+                || matches!(
+                    state,
+                    "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED"
+                )
+        })
+    {
+        return Err(rerr(
+            E_SERVER,
+            "BLOCKING_WAIT_TIMEOUT",
+            "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
+        )
+        .meta("taskId", adm.task_id)
+        .meta("contextId", adm.entry.context_id.clone()));
+    }
     Ok(json!({"task": task}))
 }
 
