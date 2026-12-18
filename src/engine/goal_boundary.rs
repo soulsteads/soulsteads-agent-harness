@@ -72,7 +72,11 @@ impl Engine {
         if !ctx.uncertain.is_empty() {
             finish!(RunStatus::Uncertain, Some(UNRESOLVED_EFFECT.into()), None);
         }
-        let decision = if ctx.goal_permission_denied {
+        let decision = if super::goal_reviewer::awaiting_read(ctx) {
+            GoalDecision::Pause {
+                reason: "goal_reviewer_pending: resume this goal to check the existing independent reviewer".into(),
+            }
+        } else if ctx.goal_permission_denied {
             GoalDecision::Pause {
                 reason: PERMISSION_REQUIRED.into(),
             }

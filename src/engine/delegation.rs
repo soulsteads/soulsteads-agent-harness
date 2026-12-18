@@ -637,6 +637,7 @@ impl Engine {
                 skills: None,
                 before_stop: None,
                 goal: None,
+                goal_reviewer: None,
             };
             let req = RunRequest {
                 task,

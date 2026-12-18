@@ -984,7 +984,7 @@ async fn main() -> ExitCode {
                         }
                     }
                     let usage = soulsteads_harness::usage::SessionUsage::from_record_iter(records.iter().map(|(_, record)| record));
-                    let result = json!({
+                    let mut result = json!({
                         "type": "durable_goal_status", "version": 1, "session_id": session,
                         "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
                         "reason": goal.reason, "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
@@ -995,6 +995,12 @@ async fn main() -> ExitCode {
                         "owner_live": null, "recorded_open_run_id": recorded_active_run,
                         "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
                     });
+                    if let Some(reviewer) = &goal.reviewer {
+                        result["reviewer"] = json!({
+                            "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
+                            "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                        });
+                    }
                     Ok((result, goal.disposition.terminal()))
                 });
                 match result {
