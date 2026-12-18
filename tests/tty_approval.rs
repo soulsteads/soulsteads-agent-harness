@@ -455,7 +455,7 @@ async fn read_only_approval_watch_never_answers_the_owning_terminal() {
         assert!(text.contains(&format!(
             "Approval requested (recorded): mutating · attempt {attempt}"
         )));
-        assert!(text.contains("Session writer observed"));
+        assert!(text.contains("Session writer is not checked; do not assume a live prompt."));
         for hidden in [
             "PRIVATE_APPROVAL_PATH",
             "PRIVATE_APPROVAL_ARGUMENT",
