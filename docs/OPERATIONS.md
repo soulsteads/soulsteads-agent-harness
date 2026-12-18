@@ -625,8 +625,8 @@ the exact resource, issuer, and explicitly advertised scopes, and requires autho
 S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
 and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
 for both origins. This is a narrow operator preflight, not general MCP OAuth
-discovery or conformance. The opt-in checks below do not enable token storage,
-refresh, revocation, or authenticated MCP dispatch.
+discovery or conformance. Credential handling below is explicitly opt-in and
+does not change authentication for ordinary model sessions.
 
 ### Check the binding of an already-issued token
 
@@ -671,3 +671,37 @@ scopes. Result JSON reports only verification flags; it does not print the
 authorization code or any access or refresh token. The tokens are not saved
 or installed into MCP. This remains a one-shot qualification; normal MCP
 connections still use the existing credentials and grant model.
+
+### Use one encrypted credential slot
+
+The operator CLI can explicitly enroll, refresh, revoke, or check one pinned
+MCP resource. It does not install OAuth into model sessions, start automatic
+refresh, or change which tools normal runs can use.
+
+- Create a separate owner-only file containing 32 raw random bytes, for example
+  `(umask 077; set -C; openssl rand 32 > ./vault.key)`. Keep the key separate from
+  the Harness home. Losing it means the slot cannot be decrypted.
+- Add an optional top-level `probe_tool = "fixture_read"` next to `resource`
+  only if you intentionally grant this exact empty-input tool for a probe.
+  The server must annotate it as read-only and closed-world. The annotation
+  is a claim by the server, not a sandbox; use only a trusted fixture.
+- Pass the same `--pins`, `--ca-file`, `--introspection-bearer-file`,
+  `--credential-slot NAME` and `--vault-key-file ./vault.key` on each invocation.
+  Use `--credential-action enroll` for one manually mediated sign-in, then
+  `refresh`, `revoke`, or `probe --probe-tool fixture_read` as needed.
+
+The slot is authenticated and encrypted under the Harness home. Its binding
+includes the exact pins and CA bundle bytes and the slot name. An encrypted
+record never appears in session history or exports. Treat the key, separate
+issuer credential, and authorized user account as sensitive; processes with
+your privileges are not isolated by the vault. The probe rechecks attestation
+after tool discovery and before sending an empty-argument call, does not
+record tool output, and is never retried automatically.
+
+Refresh and revocation remove the local active slot before sending a request.
+An uncertain response, failed verification, or interruption does not restore
+the previous credential; review issuer account state and re-enroll if needed.
+Successful refresh requires both tokens to rotate and verifies the new access
+token's complete binding. Revocation requests both token revocations and
+reports success only if the pinned endpoint accepts both. If the key or local
+state is lost, use the issuer's own controls to revoke credentials.
