@@ -437,6 +437,16 @@ tool="fixture_read"
         assert state["model_requests"] == turns
         assert state["paths"].count(("RPC","tools/call")) == calls
         assert not any(s.encode() in control.stdout+control.stderr for s in secrets)
+    # Extending foreground tasks to HTTPS does not extend the pinned OAuth slot.
+    disallowed_config = root/"oauth-tasks.toml"
+    disallowed_config.write_text(config.read_text().replace(
+        "[mcp_servers.oauth_slot]", "tasks=true\n[mcp_servers.oauth_slot]"))
+    state.update(paths=[], mode="resume_ok", model_requests=0)
+    blocked = subprocess.run([binary,"--home",root/"oauth-tasks-home","--config",
+        disallowed_config,"run","Must not offer OAuth tasks."],capture_output=True,timeout=20)
+    assert blocked.returncode != 0 and state["model_requests"] == 0
+    assert "MCP tasks are excluded" in (blocked.stdout + blocked.stderr).decode(errors="replace")
+    assert not state["paths"]
     # Existing static HTTPS and stdio both traverse the same engine unchanged.
     oauth_config = config.read_text()
     base_config = oauth_config.split("[[mcp_servers]]",1)[0]
