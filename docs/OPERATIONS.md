@@ -705,3 +705,43 @@ Successful refresh requires both tokens to rotate and verifies the new access
 token's complete binding. Revocation requests both token revocations and
 reports success only if the pinned endpoint accepts both. If the key or local
 state is lost, use the issuer's own controls to revoke credentials.
+
+### Use the pinned read-only tool in a normal agent session
+
+A standalone agent can opt into one OAuth-backed MCP server; this does not
+turn OAuth credentials into permission to use tools. Independently list the
+one pinned tool with `allow` or `ask`, and leave the default as `deny`:
+
+```toml
+[[mcp_servers]]
+name = "protected"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+ca_file = "./service-ca.pem"
+default_approval = "deny"
+tools = { fixture_read = "ask" }
+
+[mcp_servers.oauth_slot]
+home = "./harness-home"
+pins = "./mcp-oauth-pins.toml"
+key_file = "./vault.key"
+issuer_credential = "./checker-token"
+slot = "test"
+tool = "fixture_read"
+```
+
+This narrow mode permits one operator server and no local workspace, file or
+shell tools, client-supplied MCP servers, or skills. The resource and tool must
+match the encrypted pins. The tool must declare a closed-world, read-only
+schema that allows no arguments. Before dispatch, Harness rechecks the exact
+tool schema and re-attests the same token under the slot lock. The SDK
+transport sends credentials only while that authorization is live. It does
+not open an authenticated background stream or send remote session teardown.
+
+After a refresh, reconnect to resume. The existing session pins issuer,
+resource, client, account, scopes, and trust rather than the token, so
+ordinary rotation preserves the grant. Re-enrolling the same slot under a
+different authority is a grant change, not ordinary rotation. Authorization
+never widens tool grants. Credential values
+are not added to prompts or tool arguments; a direct credential reflection in
+the server response is refused rather than replayed to the model.
