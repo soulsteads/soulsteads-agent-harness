@@ -7,6 +7,8 @@
 //! running (or interrupted, which resume reports as `uncertain`/`failed`).
 
 mod compaction;
+mod context_plan;
+pub use context_plan::ModelWindowEstimate;
 pub mod delegation;
 mod durable_goal;
 mod goal_boundary;
@@ -662,7 +664,7 @@ fn over_context(
 const NOT_REPLAYED: &str = "UNCERTAIN: a previous attempt of this tool call was interrupted and its effect is unknown. It was NOT replayed. Inspect the real state before deciding to retry.";
 
 /// What `context preview` does NOT predict.
-pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Not tokens, tool schemas, wire/JSON bytes, the model's context window, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
+pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Any model-window figure is an estimate after byte elision and before a possible checkpoint. Offline preview counts locally available schemas only, not live MCP or provider-added context. Does not predict wire/JSON bytes, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
 
 /// Result of [`Engine::preview_next`] (`context preview` JSON output).
 #[derive(Debug, Clone, Serialize)]
@@ -683,6 +685,8 @@ pub struct ContextPreview {
     pub elided_messages: usize,
     pub elided_bytes: usize,
     pub request_messages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_window: Option<ModelWindowEstimate>,
     /// Breakdown of `after_bytes` (system, newest user, trailing tool results, other).
     pub protected: Breakdown,
     pub input_bytes: usize,
@@ -857,7 +861,7 @@ impl Engine {
     /// request preparation the run would apply, without taking the session
     /// lock, repairing or appending anything, building a model client or
     /// calling a tool. A check the run would fail is returned as the same
-    /// error. Predicts message-content admission only.
+    /// error. Only the message-content byte verdict predicts Harness admission.
     pub fn preview_next(&self, req: &RunRequest) -> Result<ContextPreview, HarnessError> {
         let max = self.policy.limits.max_context_bytes;
         let mut history: Vec<Message> = vec![];
@@ -934,6 +938,24 @@ impl Engine {
                 if elided_messages > 0 { " after eliding older history in that request only" } else { "" }
             ),
         };
+        let plan = if self
+            .policy
+            .limits
+            .model_context
+            .as_ref()
+            .and_then(|c| c.input_budget(self.provider.model()))
+            .is_some()
+        {
+            let tools = self.registry.defs_for(&self.policy.granted_tools);
+            context_plan::ContextPlan::new(
+                self.policy.limits.model_context.as_ref(),
+                self.provider.model(),
+                &tools,
+            )?
+        } else {
+            None
+        };
+        let model_window = plan.map(|plan| plan.estimate(after.total, p.messages.len()));
         Ok(ContextPreview {
             kind: "context_preview",
             semantic_compaction,
@@ -947,6 +969,7 @@ impl Engine {
             elided_messages,
             elided_bytes,
             request_messages: p.messages.len(),
+            model_window,
             protected: after,
             input_bytes: req.task.len(),
             new_session: session.is_none(),
@@ -2469,14 +2492,16 @@ impl Engine {
                             skill.as_deref(),
                         );
                         let before_bytes = before.before_bytes;
-                        let model_tool_overhead = if model_input_budget.is_some() {
-                            compaction::schema_estimate(&offered_tool_defs(&ctx.registry))?
+                        let context_plan = if model_input_budget.is_some() {
+                            context_plan::ContextPlan::new(
+                                model_context, self.provider.model(), &offered_tool_defs(&ctx.registry),
+                            )?
                         } else {
-                            0
+                            None
                         };
-                        let estimated_overhead = compaction::request_overhead(
-                            model_tool_overhead, state.messages.len().saturating_add(2),
-                        );
+                        let estimated_overhead = context_plan.map_or(0, |plan| {
+                            plan.overhead(state.messages.len().saturating_add(2))
+                        });
                         let threshold = compaction::active_combined_trigger(
                             threshold,
                             limits.max_context_bytes,
@@ -2528,19 +2553,18 @@ impl Engine {
                             match compaction {
                                 Ok((selected, selection)) => {
                                     state.messages = selected;
-                                    last_active_checkpoint_bytes = Some(prepare_request(
+                                    let checkpoint_request = prepare_request(
                                         &self.system_prompt,
                                         &state.messages,
                                         limits.max_context_bytes,
                                         turns.saturating_add(1),
                                         true,
                                         skill.as_deref(),
-                                    ).before_bytes);
-                                    last_active_checkpoint_estimate = last_active_checkpoint_bytes
-                                        .map(|bytes| bytes.saturating_add(compaction::request_overhead(
-                                            model_tool_overhead,
-                                            state.messages.len().saturating_add(2),
-                                        )));
+                                    );
+                                    last_active_checkpoint_bytes = Some(checkpoint_request.before_bytes);
+                                    last_active_checkpoint_estimate = context_plan.map(|plan| plan.estimate(
+                                        checkpoint_request.before_bytes, state.messages.len().saturating_add(2),
+                                    ).estimated_input_tokens);
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),

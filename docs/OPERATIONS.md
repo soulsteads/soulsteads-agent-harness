@@ -549,6 +549,14 @@ are not known to Harness. The allowance also caps each working request
 (subject to a lower delegation or provider cap); it does not change checker or
 summary limits. Keep `max_context_bytes` for a separate hard byte bound.
 
+Run `context preview --format json "the next task"` to inspect the
+`model_window` estimate without contacting the provider. It shows reserved
+input capacity, estimated input, and the contribution of available schemas
+and framing after byte elision, before any new semantic checkpoint. Offline
+preview cannot discover live MCP schemas. The byte verdict remains separate;
+an estimate over budget is not a refusal. See [Context management](CONTEXT_MANAGEMENT.md)
+for the long-run verification plan.
+
 If the model name does not match exactly, only the existing byte-based
 configuration applies. CLI and ACP use the estimate on resume and between
 completed tool rounds. Resume conservatively counts granted schemas; active
