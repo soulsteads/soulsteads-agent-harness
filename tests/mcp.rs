@@ -2470,3 +2470,89 @@ async fn wire_discover_lifecycle_declares_no_optional_client_capabilities() {
     let first = &msgs[0];
     assert_eq!(first["method"], "server/discover", "{first}");
 }
+
+#[tokio::test]
+async fn mcp_guarded_refresh_revalidates_pinned_definition_without_widening_grants() {
+    let d = tempfile::tempdir().unwrap();
+    let variant = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (url, _, ct) = http::serve(
+        mcp_server::TestServer {
+            catalog_variant: Some(variant.clone()),
+            tool_calls_seen: Some(calls.clone()),
+            extra: 24,
+            page: 8,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut script = vec![];
+    for _ in 0..7 {
+        script.push(ok(call_body(
+            "test_call",
+            "mcp__web__echo",
+            r#"{"text":"fresh-readback"}"#,
+        )));
+        script.push(ok(text_body("done")));
+    }
+    script.push(ok(call_body("denied_call", "mcp__web__dummy_0", "{}")));
+    script.push(ok(text_body("done")));
+    let model = start(script).await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let entry =
+        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let loaded = load(
+        &s,
+        &format!("{entry}refresh_before_call=true\n[mcp_servers.tools]\necho='allow'\n"),
+    );
+    let direct = load(&s, &format!("{entry}[mcp_servers.tools]\necho='allow'\n"));
+    assert_ne!(
+        loaded.config.mcp_servers[0].identity(),
+        direct.config.mcp_servers[0].identity()
+    );
+    let host = host(&loaded).await.unwrap();
+    assert_eq!(host.reports()[0].tools_exposed, ["mcp__web__echo"]);
+    let (e, sink) = engine(&loaded, &s.home(), &host, None);
+    for v in [0, 1, 2, 3, 4, 5, 0] {
+        variant.store(v, Ordering::SeqCst);
+        assert_eq!(
+            run(&e, "Read message on the loopback MCP server", None)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::Completed
+        );
+        let result = results(&sink).last().unwrap().clone();
+        if v == 0 {
+            assert_eq!(result.2, "echo:fresh-readback");
+        } else {
+            assert!(result.2.contains("tool was not dispatched"), "{result:?}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        run(&e, "Unlisted tool remains unavailable", None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(results(&sink).last().unwrap().1, "denied");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let reqs = model.requests.lock().unwrap();
+    let initial: Value = serde_json::from_str(&reqs[0]).unwrap();
+    assert_eq!(initial["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        initial["tools"][0]["function"]["parameters"],
+        json!({
+            "type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false
+        })
+    );
+    assert!(reqs[1].contains("echo:fresh-readback"));
+    drop(reqs);
+    host.shutdown().await;
+    ct.cancel();
+}
