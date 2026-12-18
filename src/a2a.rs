@@ -1208,7 +1208,7 @@ async fn execute(
     let result = async {
         // `ask` tools: no interactive approver exists over A2A, so the default
         // fail-closed DenyAsk applies (no `approver` is supplied).
-        let mut engine = build_engine_with(
+        let engine = build_engine_with(
             &st.loaded,
             &st.home,
             sink,
@@ -1226,10 +1226,9 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // Neither fresh nor resumed A2A runs allow automatic compaction,
-        // including between active tool rounds. This engine belongs to the run.
+        // A2A never runs checkpoint inference before admission. Explicit model
+        // context can trigger compaction only after complete active tool rounds.
         if entry.fresh {
-            engine.policy.limits.auto_compact_bytes = 0;
             engine
                 .run_a2a_new_session(
                     entry.context_id.clone(),
@@ -1240,7 +1239,7 @@ async fn execute(
                 .await
         } else {
             engine
-                .run_a2a_without_auto_compaction(
+                .run_a2a_resume(
                     mk(Some(entry.context_id.clone())),
                     a2a_user_message,
                     entry.cancel.clone(),
