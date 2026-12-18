@@ -113,17 +113,48 @@ impl OpenAiCompat {
         if req.require_tool_call {
             obj.insert("tool_choice".into(), json!("required"));
         }
-        // A bounded summary request cannot inherit extra-body tools or larger
-        // output limits. The configured cap may only narrow this request.
+        // A request-level reserve only narrows the configured operator caps.
+        // Prune legacy tool definitions. For an ordinary working request,
+        // preserve only choices that still refer to its actual offered tools.
+        // Tool-free summaries must not inherit any tool choice.
         if let Some(cap) = req.max_output_tokens {
-            let cap = self.max_tokens.map_or(cap, |m| m.min(cap));
-            obj.insert("max_tokens".into(), json!(cap));
+            let modern_cap = obj.get("max_completion_tokens").and_then(Value::as_u64);
+            let cap = [
+                Some(u64::from(cap)),
+                self.max_tokens.map(u64::from),
+                obj.get("max_tokens").and_then(Value::as_u64),
+                modern_cap,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("request cap is present");
             obj.insert("n".into(), json!(1));
+            obj.remove("max_tokens");
             obj.remove("max_completion_tokens");
+            if !req.tools.is_empty() && modern_cap.is_some() {
+                obj.insert("max_completion_tokens".into(), json!(cap));
+            } else {
+                obj.insert("max_tokens".into(), json!(cap));
+            }
             obj.remove("functions");
             obj.remove("function_call");
-            obj.remove("tool_choice");
-            obj.remove("parallel_tool_calls");
+            let offered_choice = !req.tools.is_empty()
+                && obj.get("tool_choice").is_some_and(|choice| {
+                    matches!(choice.as_str(), Some("auto" | "none" | "required"))
+                        || (choice["type"] == "function"
+                            && choice["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| req.tools.iter().any(|tool| tool.name == name)))
+                });
+            if !offered_choice {
+                obj.remove("tool_choice");
+            }
+            if req.tools.is_empty()
+                || obj.get("parallel_tool_calls").and_then(Value::as_bool) != Some(false)
+            {
+                obj.remove("parallel_tool_calls");
+            }
         }
         Ok(body)
     }

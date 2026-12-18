@@ -1506,6 +1506,21 @@ fn preview_text(p: &soulsteads_harness::engine::ContextPreview) -> String {
         b.system_bytes, b.latest_user_bytes, b.trailing_tool_results, b.trailing_tool_bytes, b.other_bytes
     );
     out += &format!("  input       {} bytes\n", p.input_bytes);
+    if let Some(window) = &p.model_window {
+        out += &format!(
+            "  model       ~{} of {} input tokens ({} tool schemas, {} framing; {})\n",
+            window.estimated_input_tokens,
+            window.input_budget_tokens,
+            window.estimated_schema_tokens,
+            window.estimated_framing_tokens,
+            if window.exceeds_estimated_budget {
+                "over estimate"
+            } else {
+                "within estimate"
+            }
+        );
+    }
+
     if let Some(s) = &p.session {
         let mut notes = vec![];
         if s.interrupted_run_to_close {
