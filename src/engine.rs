@@ -149,6 +149,7 @@ pub struct Engine {
     pub sink: Arc<dyn EventSink>,
     /// Decides `ask` tools. Defaults to fail-closed [`DenyAsk`].
     pub approver: Arc<dyn Approver>,
+    pub(crate) record_approval_waits: bool,
     pub grants: GrantsIdentity,
     /// MCP connections whose tools are in `registry` (owned by the caller,
     /// which shuts them down; the engine only reports them).
@@ -1378,6 +1379,7 @@ impl Engine {
         let mut last_active_checkpoint_bytes = None;
         let mut registry = self.registry.clone();
         registry.bind_a2a_reads(&self.store, &session_id);
+        registry.bind_local_memory(&self.provider.endpoint_id(), self.provider.model());
         // Freeze search evidence before this run's messages or results exist.
         if crate::tools::evidence::NAMES
             .iter()
@@ -3438,11 +3440,18 @@ impl Engine {
         content: &str,
         truncated: bool,
     ) -> Result<(), HarnessError> {
+        // Successful recall bytes reach only the current model request stream;
+        // journal history, event observers, checkers and resumed runs get a receipt.
+        let recorded = if c.name == crate::tools::local_memory::NAME && status == "ok" {
+            crate::tools::local_memory::OMITTED
+        } else {
+            content
+        };
         if ctx.keep && ctx.run_id.is_some() {
             let e = Entry::Result {
                 attempt_id: c.attempt_id.into(),
                 status: status.into(),
-                output: content.into(),
+                output: recorded.into(),
             };
             if c.check_id.is_some() {
                 ctx.check_transcript.push(e);
@@ -3461,7 +3470,7 @@ impl Engine {
             attempt_id: c.attempt_id.into(),
             call_id: c.call_id.into(),
             status: status.into(),
-            content: content.into(),
+            content: recorded.into(),
             truncated,
             check_id: c.check_id.map(str::to_string),
         })?;
@@ -3482,7 +3491,7 @@ impl Engine {
             call_id: c.call_id.into(),
             name: c.name.into(),
             status: status.into(),
-            output: content.into(),
+            output: recorded.into(),
             truncated,
         });
         Ok(())
@@ -3712,6 +3721,16 @@ impl Engine {
                         arguments: args.clone(),
                         effect,
                     };
+                    if self.record_approval_waits {
+                        // Metadata only. This is not an effect attempt and
+                        // does not change which approver can decide it.
+                        ctx.journal.append(&Record::ApprovalRequested {
+                            run_id: run_id.into(),
+                            attempt_id: attempt_id.into(),
+                            effect: effect.into(),
+                            check_id: cr.check_id.map(str::to_string),
+                        })?;
+                    }
                     match guarded(self.approver.approve(&areq, cancel), cancel, deadline).await {
                         Err(s) => {
                             let (st, why) = (stop_status(s), stop_reason(s));
@@ -3903,14 +3922,18 @@ impl Engine {
                 // an interrupted read cannot leave a remote effect to reconcile.
                 if matches!(
                     call.name.as_str(),
-                    crate::a2a::GET_TOOL | crate::a2a::WAIT_TOOL
+                    crate::a2a::GET_TOOL | crate::a2a::WAIT_TOOL | crate::tools::local_memory::NAME
                 ) {
                     self.append_result(
                         ctx,
                         messages,
                         &cr,
                         "cancelled",
-                        &format!("A2A task read stopped ({why}); no snapshot returned"),
+                        &if call.name == crate::tools::local_memory::NAME {
+                            format!("Memory recall stopped ({why}); no data returned")
+                        } else {
+                            format!("A2A task read stopped ({why}); no snapshot returned")
+                        },
                         false,
                     )?;
                     return Ok(Some((stop_status(s), why)));

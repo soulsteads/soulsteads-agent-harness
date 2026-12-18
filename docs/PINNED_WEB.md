@@ -65,7 +65,7 @@ not infer what the missing text says. The read tool still refuses arbitrary
 URLs and does not follow redirects. Public search indexing and browser
 interaction are separate, unqualified capabilities.
 
-To exercise the search-to-read path on the two permitted CPython examples,
+To exercise the search-to-read path on two permitted CPython documents and one deliberately missing path,
 using a local scripted model and real public documents:
 
 ```sh
@@ -73,9 +73,10 @@ python3 -B tests/pinned_web_fixture.py /path/to/installed/soulsteads-harness /pa
 ```
 
 Use the verifier below with the files from `search-evidence/public-search/`.
-If an upstream source is inaccessible, the CLI reports that in `RESEARCH.json`
-and the qualification script exits nonzero. No citation is emitted for that
-source. The default local fixture suite also exercises catalog search with a
+The deliberately missing path must return HTTP 404 and appear in
+`RESEARCH.json` without a citation. The verifier ties the disclosure to the failed
+tool read. An unexpected failure fetching either of the two real documents
+still fails qualification. The default local fixture suite also exercises catalog search with a
 synthetic HTTPS source; run `python3 -B tests/fixtures/pinned_search_unit.py`
 for no-network schema and dispatch controls.
 

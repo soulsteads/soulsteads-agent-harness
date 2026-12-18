@@ -20,6 +20,7 @@
 
 pub mod children;
 pub mod compaction;
+pub mod consumer;
 pub mod evidence;
 pub mod fork;
 pub mod goals;
@@ -303,6 +304,15 @@ pub enum Record {
     SkillsDiscovered {
         skills: Vec<serde_json::Value>,
         diagnostics: serde_json::Value,
+    },
+    /// Optional, informational record written before the existing approver is
+    /// invoked. Not a tool attempt, a decision or replay authority.
+    ApprovalRequested {
+        run_id: String,
+        attempt_id: String,
+        effect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_id: Option<String>,
     },
     /// The approval decision for an `ask` tool (or a policy denial), made
     /// durable BEFORE the effect (before the `tool_attempt`, which only follows
@@ -1062,6 +1072,24 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
+    /// Hold a stopped session's existing lock against concurrent runs. This
+    /// opens read-only and does not create, truncate or change its PID marker.
+    pub(crate) fn lock_existing_for_read(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionLock, HarnessError> {
+        let path = self.path(session_id)?.with_extension("lock");
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(SessionLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(HarnessError::SessionLocked(holder_pid(&mut file)))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     /// Exclusive advisory lock (`flock`, via `File::try_lock`) held for the
     /// lifetime of the returned guard, so two live runs cannot interleave one
     /// journal. The kernel releases it when the process exits, so there is no
@@ -1647,6 +1675,27 @@ fn apply(
             st.grants_recorded = true;
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
+        }
+        Record::ApprovalRequested {
+            run_id,
+            attempt_id,
+            check_id,
+            ..
+        } => {
+            if st.open_run.as_deref() != Some(run_id.as_str())
+                || !scan.pending.iter().rev().any(|entry| {
+                    entry.run_id == run_id
+                        && entry.attempt_id == attempt_id
+                        && entry.check_id == check_id
+                })
+                || scan.attempted.contains(&attempt_id)
+                || scan.resolved.contains(&attempt_id)
+            {
+                return Err(corrupt(
+                    offset,
+                    "approval_requested does not identify an open pending attempt",
+                ));
+            }
         }
         Record::ApprovalDecision { attempt_id, .. } => {
             if !scan.known.contains(&attempt_id) {

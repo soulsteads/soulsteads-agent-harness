@@ -64,6 +64,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         instruction_provenance: vec![],
         sink: Arc::new(VecSink::default()),
         approver: Arc::new(crate::policy::DenyAsk),
+        record_approval_waits: false,
         grants: GrantsIdentity {
             workspace: None,
             tools: grants.tools,

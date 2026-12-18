@@ -26,6 +26,8 @@ struct SendArguments {
 struct PeerReceipt {
     task_id: String,
     state: String,
+    #[serde(default)]
+    peer_context_sha256: Option<String>,
     #[serde(rename = "untrusted_peer_text", default)]
     _peer_text: String,
 }
@@ -129,14 +131,19 @@ fn native_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
 }
 
-fn correlate(
-    store: &SessionStore,
-    session_id: &str,
-) -> Result<(Coverage, HashMap<String, Send>), HarnessError> {
+struct Evidence {
+    coverage: Coverage,
+    sends: HashMap<String, Send>,
+    grants: Vec<String>,
+    endings: HashMap<String, String>,
+}
+
+fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, HarnessError> {
     let mut proposals = HashSet::new();
     let mut premature = HashSet::new();
     let mut sends = HashMap::<String, Send>::new();
     let mut grants = Vec::new();
+    let mut endings = HashMap::new();
     let coverage = store.visit_evidence_prefix(session_id, |record, offset, raw| {
         let event_id = match &record {
             Record::ApprovalDecision { attempt_id, .. }
@@ -152,6 +159,12 @@ fn correlate(
         match record {
             Record::SessionStarted { tools, .. } => grants = tools.unwrap_or_default(),
             Record::GrantsChanged { new_tools, .. } => grants = new_tools,
+            Record::RunFinished { run_id, status, .. } => {
+                endings
+                    .entry(run_id)
+                    .and_modify(|recorded| *recorded = "ambiguous".into())
+                    .or_insert(status);
+            }
             Record::AssistantMessage {
                 run_id,
                 tool_calls,
@@ -263,7 +276,12 @@ fn correlate(
             "A2A receipt inspection cannot correlate evidence across an oversized record".into(),
         ));
     }
-    Ok((coverage, sends))
+    Ok(Evidence {
+        coverage,
+        sends,
+        grants,
+        endings,
+    })
 }
 
 /// A read needs a complete journal observation and a successful, correlated
@@ -276,7 +294,9 @@ pub(super) fn authorizes(
     peer_pin: &str,
     task_id: &str,
 ) -> Result<bool, HarnessError> {
-    let (coverage, sends) = correlate(store, session_id)?;
+    let Evidence {
+        coverage, sends, ..
+    } = correlate(store, session_id)?;
     Ok(coverage.omitted_tail_bytes == 0
         && sends.values().any(|send| {
             !send.conflicted
@@ -286,10 +306,106 @@ pub(super) fn authorizes(
         }))
 }
 
+pub(super) struct Reconciliation {
+    pub(crate) peer: String,
+    pub(crate) run_id: String,
+    pub(crate) task_id: String,
+    pub(crate) context_sha256: String,
+    pub(crate) receipt_offset: usize,
+    pub(crate) receipt_sha256: String,
+}
+
+pub(super) fn reconciliation(
+    store: &SessionStore,
+    session: &str,
+    attempt: &str,
+    current_peers: &std::collections::BTreeMap<String, crate::config::A2aPeerConfig>,
+) -> Result<Reconciliation, HarnessError> {
+    let error = HarnessError::A2aReadback;
+    if !native_id(attempt) {
+        return Err(error("attempt_invalid: use the exact Harness attempt UUID"));
+    }
+    let Evidence {
+        coverage,
+        sends,
+        grants,
+        endings,
+    } = correlate(store, session)?;
+    if coverage.omitted_tail_bytes != 0 {
+        return Err(error(
+            "journal_incomplete: a complete coordinator journal is required",
+        ));
+    }
+    let send = sends
+        .get(attempt)
+        .filter(|send| send.approval.is_some() && send.attempt.is_some())
+        .ok_or_else(|| {
+            error("dispatch_missing: the attempt is not an approved independent A2A send")
+        })?;
+    match endings.get(&send.run_id).map(String::as_str) {
+        Some("cancelled") => {
+            return Err(error("parent_cancelled: the coordinator run was cancelled"))
+        }
+        Some("ambiguous") => {
+            return Err(error(
+                "dispatch_unknown: the coordinator run has conflicting ending records",
+            ))
+        }
+        _ => {}
+    }
+    if send.conflicted {
+        return Err(error(
+            "dispatch_unknown: the journal has conflicting dispatch evidence",
+        ));
+    }
+    let peer = current_peers
+        .get(&send.peer)
+        .ok_or_else(|| error("peer_changed: the original peer alias is no longer configured"))?;
+    let pin = peer.identity(&send.peer);
+    if send.peer_pin.as_deref() != Some(&pin) {
+        return Err(error(
+            "peer_changed: the configured peer is not the recorded dispatch peer",
+        ));
+    }
+    if !grants.contains(&pin)
+        || !grants.iter().any(|grant| grant == SEND_TOOL)
+        || !grants.iter().any(|grant| grant == super::GET_TOOL)
+    {
+        return Err(error(
+            "grant_revoked: the current journal grant no longer permits reconciliation",
+        ));
+    }
+    let Some((receipt_ref, Resolution::Receipt(receipt))) = &send.result else {
+        return Err(error("dispatch_unknown: no successful send acknowledgement was recorded; no resend attempted"));
+    };
+    let context_sha256 = receipt
+        .peer_context_sha256
+        .as_deref()
+        .filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            error("receipt_unbound: the historical receipt has no peer context binding")
+        })?;
+    Ok(Reconciliation {
+        peer: send.peer.clone(),
+        run_id: send.run_id.clone(),
+        task_id: receipt.task_id.clone(),
+        context_sha256: context_sha256.into(),
+        receipt_offset: receipt_ref.record_offset,
+        receipt_sha256: receipt_ref.record_sha256.clone(),
+    })
+}
+
 /// An offline view of genuine A2A sends in one explicitly selected session.
 /// This reads the existing bounded prefix and exposes only whitelisted data.
 pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessError> {
-    let (coverage, sends) = correlate(store, session_id)?;
+    let Evidence {
+        coverage, sends, ..
+    } = correlate(store, session_id)?;
     let mut attempts: Vec<_> = sends
         .into_iter()
         .filter_map(|(id, send)| send.project(id))
