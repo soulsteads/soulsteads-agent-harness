@@ -472,3 +472,62 @@ async fn slash_stop_cancels_only_current_turn_and_never_reaches_model_or_journal
     assert!(!raw.contains("/stop"), "{raw}");
     assert!(raw.contains("turn one") && raw.contains("turn two"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_stop_cancels_when_typeahead_is_full() {
+    let d = tempfile::tempdir().unwrap();
+    let mut steps = vec![ok(text_body("first response stays gated"))];
+    steps.extend((0..8).map(|_| ok(text_body("followup response"))));
+    let (srv, started, release) = start_with_response_gate(steps, 0).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let mut child = spawn(&s.config_path(), &s.home(), b"first prompt\n");
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"queued-0\nqueued-1\nqueued-2\nqueued-3\nqueued-4\nqueued-5\nqueued-6\nqueued-7\noverflow-marker\n/stop\n")
+        .unwrap();
+
+    // The initial provider response stays gated even as the queued turns run.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while srv.requests.lock().unwrap().len() < 9 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let observed = srv.requests.lock().unwrap().len();
+    if observed != 9 {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "the active turn did not cancel and drain its eight queued lines: {observed} requests"
+        );
+    }
+    child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+    let (code, err) = wait_exit(child, 10);
+    drop(release);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(err.matches("[cancelled]").count(), 1, "{err}");
+    assert_eq!(err.matches("[completed]").count(), 8, "{err}");
+    assert!(err.contains("input queue full"), "{err}");
+    let wire = srv.requests.lock().unwrap();
+    for (i, req) in wire.iter().enumerate().skip(1) {
+        let req: serde_json::Value = serde_json::from_str(req).unwrap();
+        assert_eq!(
+            req["messages"].as_array().unwrap().last().unwrap()["content"],
+            format!("queued-{}", i - 1)
+        );
+    }
+    assert!(wire
+        .iter()
+        .all(|r| !r.contains("/stop") && !r.contains("overflow-marker")));
+    let sid = err
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("session: "))
+        .unwrap();
+    let journal = std::fs::read_to_string(s.session_path(sid)).unwrap();
+    assert!(!journal.contains("/stop") && !journal.contains("overflow-marker"));
+}
