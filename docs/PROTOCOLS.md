@@ -119,6 +119,24 @@ This is a best-effort check against server drift, not an atomic server-side
 assertion: use this only with servers you trust to execute the listed tool.
 Omit the option to retain the existing direct-mode behavior.
 
+### Deferred tool schemas
+
+Set `defer_tools = true` on an operator-configured server to send only
+`mcp_discover__SERVER` initially. The selector lists the names of already
+authorized tools, with an optional page offset. To load one schema, select
+its exact namespaced name. The exact schema appears on the next model
+request, not in the response that asked to select it. A guessed tool or a
+call in that same response does not dispatch. Up to eight selections
+(up to 32 KiB total) are scoped to the current run; a new or resumed run
+starts with none. Unselected provider schemas remain off the wire.
+
+The catalog does not add grants or change approvals. Selection and dispatch
+both recheck the startup definition on the configured MCP connection, so
+new, removed, revoked or changed tools do not silently replace it. Reconnect
+to review and adopt an intentional server-side catalog change. This reduces
+the model request size; it does not avoid the initial MCP
+`tools/list` needed to validate the catalog. Direct mode is unchanged.
+
 ### Skills-over-MCP (read-only preview)
 
 A server's Skills extension is ignored unless its own `[[mcp_servers]]` entry

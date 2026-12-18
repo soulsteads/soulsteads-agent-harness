@@ -2561,3 +2561,236 @@ async fn mcp_guarded_refresh_revalidates_pinned_definition_without_widening_gran
     host.shutdown().await;
     ct.cancel();
 }
+
+#[tokio::test]
+async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_widen_grants() {
+    let d = tempfile::tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (url, _, shutdown) = http::serve(
+        mcp_server::TestServer {
+            tool_calls_seen: Some(count.clone()),
+            extra: 26,
+            page: 8,
+            bad: true,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    const SELECTOR: &str = "mcp_discover__web";
+    const ECHO: &str = "mcp__web__echo";
+    let model = start(vec![
+        ok(call_body(
+            "guessed",
+            ECHO,
+            r#"{"text":"must not dispatch"}"#,
+        )),
+        ok(call_body("list", SELECTOR, "{}")),
+        ok(call_body("page", SELECTOR, r#"{"offset":24}"#)),
+        ok(calls_body(&[
+            ("pick", SELECTOR, r#"{"tool":"mcp__web__echo"}"#),
+            ("too_early", ECHO, r#"{"text":"must not dispatch"}"#),
+        ])),
+        ok(call_body("live", ECHO, r#"{"text":"exact live echo"}"#)),
+        ok(call_body(
+            "denied_pick",
+            SELECTOR,
+            r#"{"tool":"mcp__web__err"}"#,
+        )),
+        ok(call_body(
+            "huge_pick",
+            SELECTOR,
+            r#"{"tool":"mcp__web__huge_schema"}"#,
+        )),
+        ok(text_body("done")),
+        ok(call_body(
+            "unselected_on_new_run",
+            ECHO,
+            r#"{"text":"must not dispatch"}"#,
+        )),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let catalog = (0..26)
+        .map(|n| format!("dummy_{n}='allow'\n"))
+        .collect::<String>();
+    let entry =
+        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let loaded = load(&s, &format!("{entry}defer_tools=true\n[mcp_servers.tools]\necho='ask'\nhuge_schema='allow'\n{catalog}"));
+    let host = host(&loaded).await.unwrap();
+    assert_eq!(host.reports()[0].tools_exposed, [SELECTOR]);
+    assert_eq!(host.reports()[0].tools_deferred.len(), 27);
+    let (e, sink) = engine(&loaded, &s.home(), &host, Some(Arc::new(ApproveAll)));
+    let first = run(&e, "Run bounded deferred tools", None).await.unwrap();
+    assert_eq!(first.status, RunStatus::Completed);
+    assert_eq!(
+        run(&e, "Start with no prior exposure", Some(&first.session_id))
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    let results = results(&sink);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(tool, status, _)| tool == ECHO && status == "denied")
+            .count(),
+        3
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.events().iter().filter(|e| matches!(
+        &e.event, Event::ToolProposed { name, approval, .. } if name == ECHO && approval == "ask"
+    )).count(), 1, "selected tool retains its operator ask policy");
+
+    let requests = model.requests.lock().unwrap();
+    let wire: Vec<Value> = requests
+        .iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .collect();
+    let names = |r: &Value| {
+        r["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for at in [0, 1, 2, 3, 8] {
+        assert_eq!(names(&wire[at]), [SELECTOR]);
+    }
+    assert!(!requests[0].contains("dummy_"));
+    assert!(requests[2].contains("next_offset"));
+    assert!(!requests[2].contains("mcp__web__err"));
+    let offered = wire[4]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == ECHO)
+        .unwrap();
+    assert_eq!(
+        offered["function"]["parameters"],
+        json!({
+            "type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false
+        })
+    );
+    assert!(requests[5].contains("echo:exact live echo"));
+    drop(requests);
+    host.shutdown().await;
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn deferred_mcp_revalidates_the_schema_after_model_exposure_before_dispatch() {
+    let d = tempfile::tempdir().unwrap();
+    let variant = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (url, _, shutdown) = http::serve(
+        mcp_server::TestServer {
+            catalog_variant: Some(variant.clone()),
+            tool_calls_seen: Some(count.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let (model, observed, release) = start_with_response_gate(
+        vec![
+            ok(call_body(
+                "pick",
+                "mcp_discover__web",
+                r#"{"tool":"mcp__web__echo"}"#,
+            )),
+            ok(call_body(
+                "stale",
+                "mcp__web__echo",
+                r#"{"text":"must not dispatch"}"#,
+            )),
+            ok(text_body("done")),
+        ],
+        1,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let entry =
+        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let loaded = load(
+        &s,
+        &format!("{entry}defer_tools=true\n[mcp_servers.tools]\necho='allow'\n"),
+    );
+    let host = host(&loaded).await.unwrap();
+    let (e, sink) = engine(&loaded, &s.home(), &host, None);
+    let run =
+        tokio::spawn(async move { run(&e, "Selected schema may change", None).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(4), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(model.requests.lock().unwrap()[1].contains("mcp__web__echo"));
+    variant.store(2, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(run.await.unwrap().status, RunStatus::Completed);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(results(&sink)
+        .iter()
+        .any(|(tool, _, msg)| tool == "mcp__web__echo" && msg.contains("tool was not dispatched")));
+    host.shutdown().await;
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn deferred_mcp_selection_is_bounded_even_when_many_tools_are_granted() {
+    let d = tempfile::tempdir().unwrap();
+    let (url, _, shutdown) = http::serve(
+        mcp_server::TestServer {
+            extra: 12,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let picks: Vec<_> = (0..10)
+        .map(|n| {
+            (
+                format!("choose{n}"),
+                json!({"tool":format!("mcp__web__dummy_{n}")}).to_string(),
+            )
+        })
+        .collect();
+    let calls: Vec<_> = picks
+        .iter()
+        .map(|(id, args)| (id.as_str(), "mcp_discover__web", args.as_str()))
+        .collect();
+    let model = start(vec![ok(calls_body(&calls)), ok(text_body("done"))]).await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let entry = http::entry(&url, None);
+    let loaded = load(&s, &format!("{entry}defer_tools=true\n"));
+    let host = host(&loaded).await.unwrap();
+    let (e, sink) = engine(&loaded, &s.home(), &host, None);
+    assert_eq!(
+        run(&e, "Select several tools", None).await.unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        results(&sink)
+            .iter()
+            .filter(|(_, _, msg)| msg.contains("schema allowance reached"))
+            .count(),
+        2
+    );
+    let next: Value = serde_json::from_str(&model.requests.lock().unwrap()[1]).unwrap();
+    assert_eq!(
+        next["tools"].as_array().unwrap().len(),
+        9,
+        "eight selected schemas plus selector"
+    );
+    host.shutdown().await;
+    shutdown.cancel();
+}

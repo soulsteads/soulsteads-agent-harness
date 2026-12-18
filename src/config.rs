@@ -820,6 +820,9 @@ pub struct McpServerConfig {
     /// The startup catalog remains the maximum set offered to this model.
     #[serde(default)]
     pub refresh_before_call: bool,
+    /// Offer a compact selector instead of all admitted schemas on the model wire.
+    #[serde(default)]
+    pub defer_tools: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -935,6 +938,9 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        if self.defer_tools {
+            canon["defer_tools"] = serde_json::json!(true);
         }
         if self.refresh_before_call {
             canon["refresh_before_call"] = serde_json::json!(true);
