@@ -14,6 +14,8 @@ pub const MAX_EVENTS: u32 = 100;
 pub enum Kind {
     ToolResult,
     RunFinished,
+    ApprovalRequested,
+    ApprovalDecision,
 }
 
 #[derive(Serialize)]
@@ -27,6 +29,33 @@ pub struct Page {
     events: Vec<Observation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<Cursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_writer_sample: Option<ApprovalWriterSample>,
+}
+
+/// Version 1 compatibility marker; observation does not sample the owner lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalWriterSample {
+    Unknown,
+}
+
+impl Page {
+    pub fn events(&self) -> &[Observation] {
+        &self.events
+    }
+
+    pub fn stop(&self) -> &'static str {
+        self.stop
+    }
+
+    pub fn approval_writer_sample(&self) -> Option<ApprovalWriterSample> {
+        self.approval_writer_sample
+    }
+
+    pub fn into_cursor(self) -> Option<Cursor> {
+        self.next_cursor
+    }
 }
 
 /// Optional exact-run cursor. This is a resume position, not authentication.
@@ -41,6 +70,18 @@ pub struct Cursor {
     offset: u64,
     anchor_offset: u64,
     anchor_hash: String,
+    #[serde(default, skip_serializing_if = "not_enabled")]
+    include_approvals: bool,
+}
+
+fn not_enabled(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Clone, Copy)]
+struct Reconnect<'a> {
+    cursor: Option<&'a Cursor>,
+    include_approvals: bool,
 }
 
 impl Cursor {
@@ -59,7 +100,7 @@ fn invalid_cursor() -> HarnessError {
 }
 
 #[derive(Serialize)]
-struct Observation {
+pub struct Observation {
     kind: Kind,
     record_offset: u64,
     ts_ms: u128,
@@ -71,6 +112,34 @@ struct Observation {
     checker: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect: Option<&'static str>,
+}
+
+impl Observation {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub fn recorded_status(&self) -> &'static str {
+        self.recorded_status
+    }
+
+    pub fn attempt_id(&self) -> Option<&str> {
+        self.attempt_id.as_deref()
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated == Some(true)
+    }
+
+    pub fn effect(&self) -> Option<&'static str> {
+        self.effect
+    }
+
+    pub fn timestamp_ms(&self) -> u128 {
+        self.ts_ms
+    }
 }
 
 fn decode(raw: &[u8], offset: u64) -> Result<Line, HarnessError> {
@@ -85,7 +154,7 @@ fn harness_id(value: String) -> Option<String> {
     is_harness_id(&value).then_some(value)
 }
 
-fn project(line: Line, record_offset: u64) -> Option<Observation> {
+fn project(line: Line, record_offset: u64, include_approvals: bool) -> Option<Observation> {
     let ts_ms = line.ts_ms;
     match line.record {
         Record::ToolResult {
@@ -103,6 +172,7 @@ fn project(line: Line, record_offset: u64) -> Option<Observation> {
             attempt_id: harness_id(attempt_id),
             checker: Some(check_id.is_some()),
             truncated: Some(truncated),
+            effect: None,
             recorded_status: match status.as_str() {
                 "ok" => "ok",
                 "error" => "error",
@@ -121,6 +191,7 @@ fn project(line: Line, record_offset: u64) -> Option<Observation> {
             attempt_id: None,
             checker: None,
             truncated: None,
+            effect: None,
             recorded_status: match status.as_str() {
                 "completed" => "completed",
                 "failed" => "failed",
@@ -131,6 +202,48 @@ fn project(line: Line, record_offset: u64) -> Option<Observation> {
                 "blocked" => "blocked",
                 _ => "other",
             },
+        }),
+        Record::ApprovalRequested {
+            run_id,
+            attempt_id,
+            effect,
+            check_id,
+        } if include_approvals => Some(Observation {
+            kind: Kind::ApprovalRequested,
+            record_offset,
+            ts_ms,
+            run_id: harness_id(run_id),
+            attempt_id: harness_id(attempt_id),
+            checker: Some(check_id.is_some()),
+            truncated: None,
+            recorded_status: "requested",
+            effect: Some(match effect.as_str() {
+                "read_only" => "read_only",
+                "mutating" => "mutating",
+                _ => "unknown",
+            }),
+        }),
+        Record::ApprovalDecision {
+            run_id,
+            attempt_id,
+            decision,
+            check_id,
+            ..
+        } if include_approvals => Some(Observation {
+            kind: Kind::ApprovalDecision,
+            record_offset,
+            ts_ms,
+            run_id: harness_id(run_id),
+            attempt_id: harness_id(attempt_id),
+            checker: Some(check_id.is_some()),
+            truncated: None,
+            recorded_status: match decision.as_str() {
+                "allow" => "allowed",
+                "deny" => "denied",
+                "cancelled" => "cancelled",
+                _ => "other",
+            },
+            effect: None,
         }),
         _ => None,
     }
@@ -172,8 +285,32 @@ impl SessionStore {
         limit: u32,
         cursor: Option<&Cursor>,
     ) -> Result<Page, HarnessError> {
+        self.observe_reconnectable_mode(session, run_id, limit, cursor, false)
+    }
+
+    /// Include recorded approval requests and decisions, without granting or
+    /// contacting an approver. An outstanding request is historical evidence.
+    pub fn observe_reconnectable_with_approvals(
+        &self,
+        session: &str,
+        run_id: &str,
+        limit: u32,
+        cursor: Option<&Cursor>,
+    ) -> Result<Page, HarnessError> {
+        self.observe_reconnectable_mode(session, run_id, limit, cursor, true)
+    }
+
+    fn observe_reconnectable_mode(
+        &self,
+        session: &str,
+        run_id: &str,
+        limit: u32,
+        cursor: Option<&Cursor>,
+        include_approvals: bool,
+    ) -> Result<Page, HarnessError> {
         if let Some(c) = cursor {
             if c.version != 1
+                || c.include_approvals != include_approvals
                 || c.session_id != session
                 || c.run_id != run_id
                 || c.agent_id != self.agent_id
@@ -189,7 +326,10 @@ impl SessionStore {
             limit,
             None,
             Some(run_id),
-            Some(cursor),
+            Some(Reconnect {
+                cursor,
+                include_approvals,
+            }),
         )
     }
 
@@ -200,7 +340,7 @@ impl SessionStore {
         limit: u32,
         kind: Option<Kind>,
         run_id: Option<&str>,
-        reconnect: Option<Option<&Cursor>>,
+        reconnect: Option<Reconnect<'_>>,
     ) -> Result<Page, HarnessError> {
         if run_id.is_some_and(|id| !is_harness_id(id)) {
             return Err(HarnessError::Config(
@@ -262,7 +402,10 @@ impl SessionStore {
             crate::instructions::sha256_hex(&identity)
         });
         let mut anchor = (0u64, crate::instructions::sha256_hex(&header));
-        if let Some(Some(c)) = reconnect {
+        if let Some(Reconnect {
+            cursor: Some(c), ..
+        }) = reconnect
+        {
             if tag.as_ref() != Some(&c.journal_tag) || c.offset > size {
                 return Err(invalid_cursor());
             }
@@ -312,7 +455,9 @@ impl SessionStore {
             stop: "end",
             events: Vec::new(),
             next_cursor: None,
+            approval_writer_sample: None,
         };
+        let include_approvals = reconnect.is_some_and(|r| r.include_approvals);
         for raw in bytes.split_inclusive(|&b| b == b'\n') {
             if !raw.ends_with(b"\n") {
                 page.stop = if start + read_len == size {
@@ -338,9 +483,11 @@ impl SessionStore {
                 // Overwriting this after the loop avoids hashing every record.
                 anchor.0 = at;
             }
-            if let Some(event) = project(line, at).filter(|e| {
+            if let Some(event) = project(line, at, include_approvals).filter(|e| {
                 kind.is_none_or(|k| k == e.kind)
                     && run_id.is_none_or(|id| e.run_id.as_deref() == Some(id))
+                    && (!matches!(e.kind, Kind::ApprovalRequested | Kind::ApprovalDecision)
+                        || e.attempt_id.is_some())
             }) {
                 page.events.push(event);
                 if page.events.len() == limit as usize && page.next_offset < size {
@@ -378,7 +525,13 @@ impl SessionStore {
                 offset: page.next_offset,
                 anchor_offset: anchor.0,
                 anchor_hash: anchor.1,
+                include_approvals,
             });
+        }
+        if include_approvals {
+            // Taking even a short shared lock here could deny a concurrent
+            // run's non-blocking exclusive lock acquisition.
+            page.approval_writer_sample = Some(ApprovalWriterSample::Unknown);
         }
         Ok(page)
     }
