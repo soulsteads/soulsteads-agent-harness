@@ -938,10 +938,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         return_immediately: protojson_field(cfg, "returnImmediately", "return_immediately")?
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        history: cfg
-            .get("historyLength")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize),
+        history: history_length(cfg)?,
     })
 }
 
@@ -1408,13 +1405,13 @@ fn task_state_filter(value: &Value) -> Result<Option<&str>, RpcErr> {
     Err(invalid("status must be a string or integer enum value"))
 }
 
-fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(|n| Some(n as usize))
-            .ok_or_else(|| invalid(format!("{key} must be a non-negative integer"))),
+fn history_length(params: &Value) -> Result<Option<usize>, RpcErr> {
+    match protojson_count(params, "historyLength", "history_length")? {
+        Some(n) if n > i32::MAX as u64 => Err(invalid(
+            "historyLength must be between 0 and 2147483647 inclusive",
+        )),
+        Some(n) => Ok(Some(n as usize)),
+        None => Ok(None),
     }
 }
 
@@ -1485,7 +1482,7 @@ fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("id is required"))?;
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params)?;
     st.task_json(id, history, true)
         .map_err(internal)?
         .ok_or_else(|| {
@@ -1510,7 +1507,7 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             .and_then(|n| n.parse::<usize>().ok())
             .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
     };
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params)?;
     let want_state = match params.get("status") {
         None | Some(Value::Null) => None,
         Some(value) => task_state_filter(value)?,
