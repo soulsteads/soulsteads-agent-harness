@@ -162,7 +162,7 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
-    pub goal: Option<crate::goal::WorkboardGoal>,
+    pub goal: Option<crate::goal::GoalVerifier>,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -68,7 +68,11 @@ enum Cmd {
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
-        task: String,
+        #[arg(required_unless_present = "resume_goal")]
+        task: Option<String>,
+        /// Resume an exact local artifact goal without a new task prompt.
+        #[arg(long, requires = "session", conflicts_with_all = ["task", "image", "approve_ask", "ask_tty", "ack", "allow_instruction_change", "allow_grants_change", "model", "workspace"])]
+        resume_goal: bool,
         #[arg(long)]
         session: Option<String>,
         /// Acknowledge an interrupted tool attempt by attempt id (see `show`);
@@ -560,6 +564,7 @@ async fn main() -> ExitCode {
         }
         Cmd::Run {
             task,
+            resume_goal,
             session,
             ack,
             allow_instruction_change,
@@ -570,6 +575,20 @@ async fn main() -> ExitCode {
             sel,
             format,
         } => {
+            if resume_goal
+                && !matches!(
+                    loaded.config.goal,
+                    Some(soulsteads_harness::goal::GoalConfig::LocalArtifact(_))
+                )
+            {
+                return fail(
+                    &HarnessError::Config(
+                        "--resume-goal requires a configured local artifact goal".into(),
+                    ),
+                    jsonl,
+                );
+            }
+            let task = task.unwrap_or_default();
             // Images are read and validated first: a refusal starts no MCP server,
             // writes no session state and sends nothing.
             let images = {

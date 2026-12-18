@@ -209,9 +209,17 @@ fn build_engine_from(
         }
         launch.admit(home)?;
     }
+    let local_goal = matches!(cfg.goal, Some(goal::GoalConfig::LocalArtifact(_)));
+    if local_goal && (opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some())
+    {
+        return Err(HarnessError::Config(
+            "local [goal] does not admit workspace overrides or client MCP".into(),
+        ));
+    }
     let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
         (Some(ws), false) => {
             let ws = tools::Workspace::new(
@@ -235,6 +243,16 @@ fn build_engine_from(
             }
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
+            if local_goal {
+                let config_path = loaded.config_file.canonicalize()?;
+                if config_path.starts_with(ws.root()) || workspace_overlaps_home(ws.root(), home) {
+                    return Err(HarnessError::Config(
+                        "local goal config and session home must be outside its workspace".into(),
+                    ));
+                }
+                goal_workspace = Some(ws.clone());
+            }
+
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
@@ -392,7 +410,7 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
-    tool_names.extend(cfg.goal.as_ref().map(goal::WorkboardGoalConfig::identity));
+    tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
@@ -466,6 +484,11 @@ fn build_engine_from(
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }
+    let goal = cfg
+        .goal
+        .clone()
+        .map(|config| goal::GoalVerifier::new(config, goal_workspace))
+        .transpose()?;
     Ok(Engine {
         session_identity_model: None,
         jobs: job_runner,
@@ -491,7 +514,7 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal,
         before_stop: cfg
             .hooks
             .before_stop

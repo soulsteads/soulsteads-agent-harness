@@ -66,3 +66,5 @@ verification and does not itself authorize another run.
 A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
+
+For goals without Workboard, see [Verify one local artifact](LOCAL-GOALS.md).

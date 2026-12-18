@@ -1,5 +1,5 @@
 use super::*;
-use crate::goal::{GoalDecision, GoalState, WorkboardGoal};
+use crate::goal::{GoalDecision, GoalState, GoalVerifier};
 use crate::provider::ModelResponse;
 
 impl Engine {
@@ -8,7 +8,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn goal_boundary(
         &self,
-        goal: &WorkboardGoal,
+        goal: &GoalVerifier,
         goal_state: &mut GoalState,
         ctx: &mut Ctx<'_>,
         messages: &mut Vec<Message>,
@@ -73,10 +73,7 @@ impl Engine {
                 })?;
                 finish!(
                     RunStatus::Completed,
-                    Some(
-                        "goal_verified_done: Workboard epic has an approved independent review"
-                            .into()
-                    ),
+                    Some(goal.completion_reason().into()),
                     resp.content.clone()
                 );
             }
