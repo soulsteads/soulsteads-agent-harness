@@ -425,7 +425,7 @@ async fn direct_unlisted_skill_manifests_are_verified_before_any_resource_read()
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -457,9 +457,11 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
         _ = started.notified() => {}
         result = &mut lookup => panic!("skills/get ended before its deadline: {result:?}"),
     }
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let e = lookup
+    // Real loopback I/O must stay on real time; Tokio can auto-advance a
+    // paused clock before the socket readiness event arrives.
+    let e = tokio::time::timeout(Duration::from_secs(10), lookup)
         .await
+        .expect("skills/get exceeded the test watchdog")
         .expect_err("the application deadline must bound direct skills/get");
     assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
@@ -468,7 +470,7 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     server_cancel.cancel();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -503,14 +505,15 @@ async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
         _ = started.notified() => cancel.cancel(),
         result = &mut read => panic!("skills/get ended before cancellation: {result:?}"),
     }
-    let e = read
+    let e = tokio::time::timeout(Duration::from_secs(10), read)
         .await
+        .expect("canceled skills/get exceeded the test watchdog")
         .expect_err("cancellation must interrupt pending direct skills/get");
     assert_eq!(e.code(), "mcp_skill_read_cancelled", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
-    tokio::time::timeout(Duration::from_millis(100), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while !peer_cancelled.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
