@@ -462,6 +462,105 @@ fn reconnectable_exact_run_catches_up_without_losing_or_repeating_terminal() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_can_cancel_only_the_selected_live_opted_in_run() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        Step {
+            status: 200,
+            delay_ms: 8_000,
+            body: text_body("too late"),
+        },
+        Step {
+            status: 200,
+            delay_ms: 1_000,
+            body: text_body("other run completed"),
+        },
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    setup.limits = "local_run_control = true";
+    let conf = setup.config_path();
+    let home = setup.home();
+    async fn start_run(
+        conf: &std::path::Path,
+        home: &std::path::Path,
+    ) -> (
+        tokio::process::Child,
+        tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        String,
+        String,
+    ) {
+        let mut p = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        let mut child = p
+            .arg("--config")
+            .arg(conf)
+            .arg("--home")
+            .arg(home)
+            .args(["run", "read-only fixture"])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let started = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("run ended before start");
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if event["type"] == "run_started" {
+                    return (
+                        event["session_id"].as_str().unwrap().to_owned(),
+                        event["run_id"].as_str().unwrap().to_owned(),
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        (child, lines, started.0, started.1)
+    }
+    let (mut selected, mut lines, sid, run) = start_run(&conf, &home).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while fake.requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (mut other, mut other_lines, other_sid, other_run) = start_run(&conf, &home).await;
+    assert!(!cli(&setup, &["cancel-run", &other_sid, &run])
+        .status
+        .success());
+    assert!(!cli(&setup, &["cancel-run", &sid, &other_run])
+        .status
+        .success());
+    assert!(cli(&setup, &["cancel-run", &sid, &run]).status.success());
+    let a = tokio::time::timeout(std::time::Duration::from_secs(3), selected.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.code(), Some(4));
+    let mut tail = vec![];
+    while let Some(line) = lines.next_line().await.unwrap() {
+        tail.push(line);
+    }
+    assert!(tail
+        .iter()
+        .any(|line| line.contains("\"status\":\"cancelled\"")));
+    assert!(!cli(&setup, &["cancel-run", &sid, &run]).status.success());
+    assert!(other.wait().await.unwrap().success());
+    let mut tail = vec![];
+    while let Some(line) = other_lines.next_line().await.unwrap() {
+        tail.push(line);
+    }
+    assert!(tail.iter().any(|line| line.contains("other run completed")));
+}
+
 #[test]
 fn consumer_needs_private_explicit_scope_and_cannot_attach_elsewhere() {
     use std::os::unix::fs::PermissionsExt;

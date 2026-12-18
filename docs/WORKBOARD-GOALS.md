@@ -66,3 +66,18 @@ verification and does not itself authorize another run.
 A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
+
+The status includes a bounded reason such as `independent_review`, the
+last recorded readback time, and known usage coverage. Add
+`--watch-secs 15` to poll only changed local snapshots and stop on a
+terminal state. The open-run ID is recorded history, not proof of a live
+owner. In v1, `owner_live` is null: this view never takes the execution lock
+to test for liveness. It
+doesn't publish raw journal messages, request a new verification, or
+grant approval. Use the run observer to replay exact lifecycle events.
+
+To abandon an inactive goal, take its exact ID from `goal-status` and
+run `cancel-goal SESSION GOAL_ID`. This records durable cancellation
+without contacting Workboard or a model, replaying tools, clearing
+uncertain effects, or affecting any other run. A live owner is refused:
+cancel that exact run through its existing operator control.

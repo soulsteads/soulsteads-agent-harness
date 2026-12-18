@@ -432,6 +432,14 @@ prompts or provider credentials, and they do not execute work, grant an
 approval or signal a process. This is a local polling contract, not a hosted
 status service or a cancellation endpoint.
 
+To let a second local terminal request cancellation, the execution owner
+must opt in by setting `limits.local_run_control = true` before starting the
+run. A client under the same OS account and configured agent can then run
+`cancel-run SESSION RUN`. This queues cancellation for that exact live run
+only. Check the reconnectable status for the eventual result; a request
+can race with completion and cannot undo an effect that already happened.
+There is no PID signaling, remote permission, or approval shortcut.
+
 See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
 
 For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
