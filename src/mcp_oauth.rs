@@ -249,6 +249,7 @@ async fn qualify_internal(
     crate::tls::ensure_provider();
     let mut builder = Client::builder()
         .no_proxy()
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(0)
