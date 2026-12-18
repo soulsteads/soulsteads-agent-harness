@@ -298,6 +298,15 @@ async fn continuation_retains_existing_turn_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_operator_goal_resumes_from_the_same_journal_without_resending_the_write() {
+    killed_goal_resume(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ambiguous_goal_write_blocks_resume_without_refunding_or_replaying() {
+    killed_goal_resume(true).await;
+}
+
+async fn killed_goal_resume(ambiguous: bool) {
     let workboard = board(vec![
         current(epic("in_review", 2)),
         current(epic("done", 3)),
@@ -365,11 +374,71 @@ async fn a_killed_operator_goal_resumes_from_the_same_journal_without_resending_
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }).await.expect("first process durably wrote the fixture");
+    let contender = invoke()
+        .args(["--session", &sid, "Attempt concurrent ownership"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!contender.status.success(), "{contender:?}");
+    assert!(
+        String::from_utf8_lossy(&contender.stdout).contains("session_locked"),
+        "{contender:?}"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert!(workboard.seen.lock().unwrap().requests.is_empty());
     running.kill().await.unwrap();
     assert_eq!(
         std::fs::read_to_string(setup.workspace().join("record.txt")).unwrap(),
         "written once"
     );
+
+    if ambiguous {
+        // Model only the shorter durable prefix that a crash before the tool
+        // result would leave. This is the disposable fixture's journal.
+        let path = home
+            .join("agents/tester/sessions")
+            .join(format!("{sid}.jsonl"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let prefix = raw
+            .lines()
+            .take_while(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["kind"] != "tool_result"
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, format!("{prefix}\n")).unwrap();
+        let uncertain = invoke()
+            .args(["--session", &sid, "Do not replay the unknown write"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!uncertain.status.success(), "{uncertain:?}");
+        let details = String::from_utf8_lossy(&uncertain.stdout);
+        assert!(
+            details.contains("goal_unknown_effect")
+                || details.contains("effect_unknown")
+                || details.contains("interrupted_effect"),
+            "{uncertain:?}"
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 2);
+        assert!(workboard.seen.lock().unwrap().requests.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(setup.workspace().join("record.txt")).unwrap(),
+            "written once"
+        );
+        let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
+        let records = store.records(&sid).unwrap();
+        let goal = soulsteads_harness::journal::goals::progress(&records)
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.requests_reserved, 1);
+        assert_eq!(goal.tools_reserved, 1);
+        assert_eq!(records.iter().filter(|r| matches!(
+            r, soulsteads_harness::journal::Record::ToolAttempt { name, .. } if name == "write_file"
+        )).count(), 1);
+        return;
+    }
 
     let mut check = invoke();
     let waiting = check
@@ -424,4 +493,92 @@ async fn a_killed_operator_goal_resumes_from_the_same_journal_without_resending_
     assert_eq!(records.iter().filter(|r| matches!(
         r, soulsteads_harness::journal::Record::ToolAttempt { name, .. } if name == "write_file"
     )).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canceling_an_admitted_goal_survives_a_fresh_cli_and_keeps_its_reservation() {
+    let workboard = board(vec![]).await;
+    let model = start(vec![Step {
+        status: 200,
+        delay_ms: 20_000,
+        body: text_body("the cancelled response is not applied"),
+    }])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    setup.limits = "max_turns = 5";
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(&home)
+            .arg("run");
+        cmd
+    };
+    let active = invoke()
+        .arg("Wait for the fixture")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sid = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if model.requests.lock().unwrap().len() == 1 {
+                if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
+                    for path in entries.flatten().map(|entry| entry.path()) {
+                        if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                            return path.file_stem().unwrap().to_str().unwrap().to_owned();
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the goal admitted its first request");
+    let signal = Command::new("/bin/kill")
+        .args(["-INT", &active.id().unwrap().to_string()])
+        .status()
+        .await
+        .unwrap();
+    assert!(signal.success());
+    let cancelled =
+        tokio::time::timeout(std::time::Duration::from_secs(7), active.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(cancelled.status.code(), Some(4), "{cancelled:?}");
+    let reopened = invoke()
+        .args(["--session", &sid, "Check the canceled goal"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!reopened.status.success(), "{reopened:?}");
+    assert!(
+        String::from_utf8_lossy(&reopened.stdout).contains("goal_cancelled"),
+        "{reopened:?}"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(workboard.seen.lock().unwrap().requests.is_empty());
+    let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
+    let goal = soulsteads_harness::journal::goals::progress(&store.records(&sid).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.requests_reserved, 1);
+    assert_eq!(goal.tools_reserved, 0);
+    assert_eq!(
+        goal.disposition,
+        soulsteads_harness::journal::goals::Disposition::Cancelled
+    );
 }
