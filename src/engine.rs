@@ -1170,12 +1170,14 @@ impl Engine {
     ) -> Result<RunOutcome, HarnessError> {
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
+        engine.policy.limits.model_context = None;
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
     }
 
-    pub(crate) async fn run_a2a_without_auto_compaction(
+    /// Resume A2A without legacy byte compaction, retaining validated sender metadata.
+    pub(crate) async fn run_a2a_resume(
         &self,
         req: RunRequest,
         metadata: crate::journal::A2aUserMessage,
@@ -1479,6 +1481,7 @@ impl Engine {
 
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
+        let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
         let mcp_selected = self
             .mcp
@@ -1780,6 +1783,20 @@ impl Engine {
             .cloned()
             .collect();
         let tool_defs = ctx.registry.callback_defs_for(&granted);
+        let model_context = limits
+            .model_context
+            .as_ref()
+            .filter(|cfg| cfg.input_budget(self.provider.model()).is_some());
+        let model_input_budget =
+            model_context.and_then(|cfg| cfg.input_budget(self.provider.model()));
+        let offered_tool_defs = |registry: &ToolRegistry| {
+            let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
+            tool_defs
+                .iter()
+                .filter(|def| !registry.is_deferred(&def.name) || selected.contains(&def.name))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut turns = 0u32;
         let mut used = 0u32;
         let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
@@ -1935,15 +1952,17 @@ impl Engine {
                                 messages: history,
                             })?;
                         }
-                        let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
-                        let offered_defs: Vec<_> = tool_defs.iter()
-                            .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
-                            .cloned().collect();
+                        let offered_defs = offered_tool_defs(&ctx.registry);
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
                         let requested_reasoning = reasoning.take_request();
                         let mreq = ModelRequest {
                             reasoning_effort: requested_reasoning.map(|(effort, _)| effort),
-                            max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
+                            max_output_tokens: match (ctx.budget.as_ref(), model_context) {
+                                (Some(b), Some(cfg)) => Some(b.max_output_tokens.min(cfg.reserve_output_tokens)),
+                                (Some(b), None) => Some(b.max_output_tokens),
+                                (None, Some(cfg)) => Some(cfg.reserve_output_tokens),
+                                (None, None) => None,
+                            },
                             messages,
                             tools: offered_defs,
                             require_tool_call: false,
@@ -2441,15 +2460,30 @@ impl Engine {
                             limits.max_context_bytes,
                             last_active_checkpoint_bytes,
                         );
-                        let before_bytes = prepare_request(
+                        let before = prepare_request(
                             &self.system_prompt,
                             &state.messages,
                             limits.max_context_bytes,
                             turns.saturating_add(1),
                             semantic_compaction.is_some(),
                             skill.as_deref(),
-                        )
-                        .before_bytes;
+                        );
+                        let before_bytes = before.before_bytes;
+                        let model_tool_overhead = if model_input_budget.is_some() {
+                            compaction::schema_estimate(&offered_tool_defs(&ctx.registry))?
+                        } else {
+                            0
+                        };
+                        let estimated_overhead = compaction::request_overhead(
+                            model_tool_overhead, state.messages.len().saturating_add(2),
+                        );
+                        let threshold = compaction::active_combined_trigger(
+                            threshold,
+                            limits.max_context_bytes,
+                            model_input_budget,
+                            estimated_overhead,
+                            last_active_checkpoint_estimate,
+                        );
                         if threshold > 0
                             // Delegation's shared budget is the authoritative admission
                             // boundary for these sessions; active compaction has no
@@ -2467,6 +2501,7 @@ impl Engine {
                             && before_bytes > threshold
                             && !limits.turn_limit_reached(turns)
                             && ctx.uncertain.is_empty()
+                            && (model_input_budget.is_none() || !state.effects_unknown())
                             && pre_check(&cancel, deadline).is_none()
                         {
                             let compaction = self
@@ -2497,6 +2532,11 @@ impl Engine {
                                         true,
                                         skill.as_deref(),
                                     ).before_bytes);
+                                    last_active_checkpoint_estimate = last_active_checkpoint_bytes
+                                        .map(|bytes| bytes.saturating_add(compaction::request_overhead(
+                                            model_tool_overhead,
+                                            state.messages.len().saturating_add(2),
+                                        )));
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),
