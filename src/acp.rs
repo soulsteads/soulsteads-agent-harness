@@ -688,6 +688,7 @@ impl Shared {
                 header_name: None,
                 header_value_env: None,
                 ca_file: None,
+                oauth_slot: None,
                 default_approval: crate::policy::ApprovalMode::Ask,
                 tools: Default::default(),
                 // ACP servers can supply arbitrary commands; remote skill

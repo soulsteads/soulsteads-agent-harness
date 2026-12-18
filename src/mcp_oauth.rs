@@ -3,6 +3,8 @@
 mod code;
 mod introspection;
 mod lifecycle;
+pub(crate) mod session;
+pub(crate) mod transport;
 mod vault;
 pub use lifecycle::{Action as CredentialAction, Options as CredentialOptions};
 use reqwest::{Client, Url};

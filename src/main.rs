@@ -675,6 +675,28 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => return fail(&e, jsonl),
     };
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && !matches!(
+            &cli.cmd,
+            Cmd::Run { .. }
+                | Cmd::Chat { .. }
+                | Cmd::Sessions
+                | Cmd::Show { .. }
+                | Cmd::Observe { .. }
+        )
+    {
+        return fail(
+            &HarnessError::Config(
+                "OAuth MCP slots are available only to local run/chat and session inspection"
+                    .into(),
+            ),
+            jsonl,
+        );
+    }
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
