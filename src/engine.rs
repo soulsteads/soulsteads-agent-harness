@@ -1729,12 +1729,16 @@ impl Engine {
         let tool_defs = ctx.registry.callback_defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
+        let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
         // A failed stream can consume unreported tokens. Do not retry it in
         // sessions with a token ceiling or in a shared delegation budget.
         let stream_recovery = limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
-            && self.provider.capabilities().streaming;
+            && self.provider.capabilities().streaming
+            // Do not replay a possibly billed reasoning request or spend
+            // the same adaptive escalation twice on interrupted transport.
+            && self.provider.reasoning_policy().is_none();
         let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
@@ -1883,7 +1887,9 @@ impl Engine {
                             .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
                             .cloned().collect();
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
+                        let requested_reasoning = reasoning.take_request();
                         let mreq = ModelRequest {
+                            reasoning_effort: requested_reasoning.map(|(effort, _)| effort),
                             max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                             messages,
                             tools: offered_defs,
@@ -1923,6 +1929,8 @@ impl Engine {
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
+                                requested_reasoning_effort: mreq.reasoning_effort,
+                                reasoning_effort_reason: requested_reasoning.map(|(_, reason)| reason),
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
@@ -2275,6 +2283,13 @@ impl Engine {
                                     break 'run o;
                                 }
                                 StopFlow::Continue => {
+                                    // A checker can misread a denial as unfinished work.
+                                    // Never increase effort to push past an authorization boundary.
+                                    if !ctx.transcript.iter().chain(&ctx.check_transcript).any(|entry| {
+                                        matches!(entry, Entry::Result { status, .. } if status == "denied")
+                                    }) {
+                                        reasoning.continue_after_check();
+                                    }
                                     driver.continue_after_stop(resp)?;
                                     continue 'run;
                                 }
@@ -3203,6 +3218,7 @@ impl Engine {
                 }
             }
             let mreq = ModelRequest {
+                reasoning_effort: None,
                 max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                 messages,
                 tools: if answer_only { vec![] } else { defs.clone() },
