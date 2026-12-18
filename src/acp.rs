@@ -697,6 +697,7 @@ impl Shared {
                 refresh_before_call: false,
                 defer_tools: false,
                 tasks: false,
+                inline_files: None,
                 source: McpSource::AcpClient,
                 require_single_link: false, // set by effective_mcp_configs
             };
