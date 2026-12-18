@@ -1119,6 +1119,8 @@ pub struct ProviderConfig {
     /// Responses releases its output after validating the completed event.
     /// Default false.
     pub stream: Option<bool>,
+    /// Opt in to same-run, in-memory Responses encrypted tool continuation.
+    pub responses_encrypted_replay: Option<bool>,
     /// Declare that the configured model accepts inline image content in user
     /// messages. Never probed: a wrong claim
     /// surfaces as the server's own error, with no retry and no fallback.
@@ -1615,7 +1617,14 @@ impl Config {
 impl ProviderConfig {
     pub(crate) fn kind(&self) -> Result<ProviderKind, HarnessError> {
         match self.kind.as_deref() {
-            None | Some("openai-compat") => Ok(ProviderKind::ChatCompletions),
+            None | Some("openai-compat") => {
+                if self.responses_encrypted_replay == Some(true) {
+                    return Err(HarnessError::Unsupported(
+                        "provider.responses_encrypted_replay requires openai-responses".into(),
+                    ));
+                }
+                Ok(ProviderKind::ChatCompletions)
+            }
             Some("openai-responses") => {
                 if self
                     .api_key_env

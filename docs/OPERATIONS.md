@@ -399,6 +399,32 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
 
+### Opt-in Responses encrypted tool continuation
+
+For a Responses model whose backend supports encrypted stateless tool
+continuations, explicitly set `responses_encrypted_replay = true` inside
+`[provider]` with `kind = "openai-responses"`. Use a pinned model ID that the
+endpoint returns exactly. This is a declaration, not a compatibility probe.
+The default continues to refuse reasoning items.
+
+Working requests use `store: false` and request
+`include: ["reasoning.encrypted_content"]` as described in the
+[Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning).
+The supported shape is one encrypted leading item with no visible
+reasoning content, then one completed plain-text message or ordinary local
+function. A function continues with the original encrypted item, exact
+function item and tool call IDs, and the engine's corresponding tool
+result; this does not execute a tool a second time. A function without its
+opaque item, a replayed call identity, or changed tool history is refused rather than sending detached continuation state.
+
+Opaque items exist only in memory during the working run, for at most eight
+function rounds and 64 KiB combined. They are not journaled, printed,
+restored across runs, or sent by checker or compaction requests. Interrupted
+streams are never retried in this mode. Tool grants and approvals still apply.
+Do not enable it for an unverified backend or rely on it for Codex or
+cross-run reasoning continuity. The local protocol fixture is
+`python3 tests/fixtures/responses_encrypted.py PATH_TO_HARNESS`.
+
 ### Reconnect to one run's recorded status
 
 For a terminal view of one exact run, use `watch SESSION --run RUN`.
