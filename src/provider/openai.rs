@@ -545,6 +545,7 @@ async fn read_sse_inner(
     let mut skip_initial_lf = false;
     let mut total = 0usize;
     let mut content = String::new();
+    let mut content_fragments = Vec::new();
     let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
     let mut finish: Option<String> = None;
     let mut refusal = false;
@@ -684,8 +685,9 @@ async fn read_sse_inner(
         refusal |= has_refusal(delta);
         match delta.get("content") {
             Some(Value::String(t)) if !t.is_empty() => {
+                let start = content.len();
                 content.push_str(t);
-                on_text(t);
+                content_fragments.push((start, content.len()));
             }
             None | Some(Value::Null) | Some(Value::String(_)) => {}
             Some(_) => {
@@ -766,6 +768,11 @@ async fn read_sse_inner(
             "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
     }
+    if let Some(error) =
+        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
+    {
+        return Err(error);
+    }
     let mut tool_calls = vec![];
     for (i, pc) in calls.into_values().enumerate() {
         if pc.name.is_empty() {
@@ -787,14 +794,13 @@ async fn read_sse_inner(
             },
         });
     }
+    for (start, end) in content_fragments {
+        on_text(&content[start..end]);
+    }
     Ok(ModelResponse {
         content: (!content.is_empty()).then_some(content),
         tool_calls,
-        finish_reason: if refusal {
-            Some("refusal".into())
-        } else {
-            finish
-        },
+        finish_reason: finish,
         usage,
         served_model: served,
     })
@@ -1109,6 +1115,26 @@ fn has_refusal(message: &Value) -> bool {
     }
 }
 
+fn withheld_response(
+    finish: Option<&str>,
+    refusal: bool,
+    served: Option<String>,
+    usage: Usage,
+) -> Option<HarnessError> {
+    let detail = if finish == Some("content_filter") {
+        "finish_reason=content_filter: the provider withheld output"
+    } else if refusal || finish == Some("refusal") {
+        "the provider returned a refusal; its content is withheld"
+    } else {
+        return None;
+    };
+    Some(
+        HarnessError::provider_at("response_validation", "response_refusal", detail)
+            .with_served_model(served)
+            .with_usage(usage),
+    )
+}
+
 pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> {
     let v: Value = serde_json::from_slice(buf).map_err(|e| {
         HarnessError::provider(
@@ -1126,6 +1152,31 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
         .ok_or_else(|| {
             HarnessError::provider("malformed_response", "missing choices[0].message")
         })?;
+    let wire_usage = v.get("usage");
+    let usage = Usage {
+        details: wire_usage.map_or_else(Default::default, |u| {
+            super::UsageDetails::from_wire(u, "prompt_tokens_details", "completion_tokens_details")
+        }),
+        prompt_tokens: wire_usage
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64),
+        completion_tokens: wire_usage
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64),
+    };
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let served_model = v.get("model").and_then(Value::as_str).map(str::to_string);
+    if let Some(error) = withheld_response(
+        finish_reason.as_deref(),
+        has_refusal(msg),
+        served_model.clone(),
+        usage.clone(),
+    ) {
+        return Err(error);
+    }
     let content = match msg.get("content") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1183,33 +1234,11 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             ))
         }
     }
-    let usage = v.get("usage");
     Ok(ModelResponse {
         content,
         tool_calls: calls,
-        finish_reason: if has_refusal(msg) {
-            Some("refusal".into())
-        } else {
-            choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        },
-        usage: Usage {
-            details: usage.map_or_else(Default::default, |u| {
-                super::UsageDetails::from_wire(
-                    u,
-                    "prompt_tokens_details",
-                    "completion_tokens_details",
-                )
-            }),
-            prompt_tokens: usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_u64),
-            completion_tokens: usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_u64),
-        },
-        served_model: v.get("model").and_then(Value::as_str).map(str::to_string),
+        finish_reason,
+        usage,
+        served_model,
     })
 }
