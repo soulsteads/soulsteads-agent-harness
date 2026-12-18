@@ -2485,14 +2485,11 @@ impl Engine {
                             last_active_checkpoint_estimate,
                         );
                         if threshold > 0
-                            // Delegation's shared budget is the authoritative admission
-                            // boundary for these sessions; active compaction has no
-                            // delegation charge, so it is not admitted here.
-                            && self.delegation.is_none()
                             && self.goal.is_none()
-                            // Child runs carry their authoritative shared delegation
-                            // envelope in the context rather than in `self`.
-                            && ctx.budget.is_none()
+                            // An exact-model opt-in is required in shared runs. The
+                            // legacy byte-only mode does not request shared summaries.
+                            && ((self.delegation.is_none() && ctx.budget.is_none())
+                                || (model_input_budget.is_some() && ctx.budget.is_some()))
                             // Keep the complete four-message tail plus at least one
                             // earlier complete exchange; a shorter history is left to
                             // the existing pre-resume trigger rather than churning a
@@ -2504,6 +2501,12 @@ impl Engine {
                             && (model_input_budget.is_none() || !state.effects_unknown())
                             && pre_check(&cancel, deadline).is_none()
                         {
+                            let shared = ctx.budget.clone();
+                            let checkpoint_budget = shared.as_deref().map(|budget| compaction::CheckpointBudget {
+                                budget,
+                                run_id: &run_id,
+                                ordinals: &mut ctx.provider_requests,
+                            });
                             let compaction = self
                                 .compact_active_round(
                                     &session_id,
@@ -2511,6 +2514,7 @@ impl Engine {
                                     &mut ctx.journal,
                                     &cancel,
                                     deadline,
+                                    checkpoint_budget,
                                 )
                                 .await;
                             // A rejected summary can still have consumed tokens. Use

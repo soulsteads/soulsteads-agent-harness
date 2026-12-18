@@ -554,5 +554,13 @@ configuration applies. CLI and ACP use the estimate on resume and between
 completed tool rounds. Resume conservatively counts granted schemas; active
 rounds count only schemas that would be offered on the next request. A2A opts in between completed tool rounds only, after
 durable run admission. The legacy byte-only trigger still does not apply to
-A2A. Delegated sessions retain their existing no-automatic-checkpoint rule
-while compaction is outside the shared delegation ledger.
+A2A. An exact matching model opt-in also lets an active delegated parent or
+owned child compact at a complete tool-round boundary. It first reserves one
+request from the existing shared allowance, uses the shared provider slot and
+remaining deadline, and records its allowance and provider-reported tokens in
+the parent ledger before another shared request can proceed. Unknown usage
+still blocks admission when a session token ceiling is configured. Summaries
+never change tool grants, replay calls, reconcile effects, or enter a parent's
+history from a child. Byte-only delegation, explicit compaction of delegated
+sessions, and compaction before a delegated run acquires its shared allowance
+remain unsupported.
