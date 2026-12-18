@@ -429,10 +429,9 @@ A request records that effective policy reached the existing approver, not
 that there is a live human prompt now. A decision and a run finish are
 separate metadata events. Exact run and attempt IDs let a reader correlate
 them; arguments, tool names, decision reasons, provider call IDs and outputs
-are not included. The session writer sample is advisory and can be stale:
-another run may have taken the lock, or the owner may have exited without
-recording a decision. Treat unanswered requests after owner loss or a
-terminal record as historical, never as permission.
+are not included. Pages report an `unknown` writer sample; these readers never
+take the execution lock to test for liveness. An unanswered request is
+historical metadata, never proof of a live prompt or permission.
 
 A watcher disconnect does not end or approve anything. Only the existing
 owning terminal/editor or configured approver can answer; these flags and

@@ -735,7 +735,7 @@ async fn approval_observation_resume_reports_owner_cancellation_without_executio
             "--include-approvals",
         ],
     );
-    assert_eq!(first["approval_writer_sample"], "present");
+    assert_eq!(first["approval_writer_sample"], "unknown");
     let events = first["events"].as_array().unwrap();
     assert_eq!(events.len(), 1, "{first}");
     assert_eq!(events[0]["kind"], "approval_requested");
@@ -786,7 +786,7 @@ async fn approval_observation_resume_reports_owner_cancellation_without_executio
             &cursor,
         ],
     );
-    assert_eq!(terminal["approval_writer_sample"], "absent");
+    assert_eq!(terminal["approval_writer_sample"], "unknown");
     let events = terminal["events"].as_array().unwrap();
     assert_eq!(events.len(), 3, "{terminal}");
     assert_eq!(events[0]["kind"], "approval_decision");
@@ -825,13 +825,97 @@ fn an_approval_request_without_a_writer_is_metadata_not_active_authority() {
             "--include-approvals",
         ],
     );
-    assert_eq!(result["approval_writer_sample"], "absent");
+    assert_eq!(result["approval_writer_sample"], "unknown");
     assert_eq!(result["events"][0]["effect"], "unknown");
     let text = cli(&setup, &["watch", SID, "--run", run, "--include-approvals"]);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("may be stale"));
+    assert!(text.contains("do not assume a live prompt"));
     assert!(!text.contains("untrusted-control"));
     assert!(!text.contains("Approval decision"));
     assert_eq!(fs::read(source).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_watch_does_not_contend_with_owner_admission() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("first")), ok(text_body("resumed"))]).await;
+    let setup = Setup::new(tmp.path(), &provider.url);
+    let (engine, _) = setup.engine();
+    let first = engine
+        .run(
+            RunRequest {
+                task: "establish a real session".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, RunStatus::Completed);
+    let sid = &first.session_id;
+    let journal = setup.session_path(sid);
+    let before = fs::read(&journal).unwrap();
+    let owner_lock = journal.with_extension("lock");
+    let lock_before = fs::read(&owner_lock).unwrap();
+    // An exact run without a finish keeps this reader polling, rather than
+    // returning immediately on the prior completed run.
+    let observed = "01234567-89ab-4cde-8123-456789abcdea";
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(setup.config_path())
+        .arg("--home")
+        .arg(setup.home())
+        .args([
+            "watch",
+            sid.as_str(),
+            "--run",
+            observed,
+            "--include-approvals",
+            "--wait-secs",
+            "3",
+        ])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(watch.stdout.take().unwrap()).lines();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(line) = reader.next_line().await.unwrap() {
+            if line.starts_with("Reconnect cursor: ") {
+                return;
+            }
+        }
+        panic!("approval watch ended before catching up");
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    assert_eq!(fs::read(&owner_lock).unwrap(), lock_before);
+
+    let resumed = engine
+        .run(
+            RunRequest {
+                task: "resume while watch is polling".into(),
+                session_id: Some(sid.clone()),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_id, *sid);
+    assert_eq!(resumed.status, RunStatus::Completed);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    while let Some(line) = reader.next_line().await.unwrap() {
+        assert!(!line.contains("Run finished:"), "{line}");
+    }
+    assert!(watch.wait().await.unwrap().success());
 }

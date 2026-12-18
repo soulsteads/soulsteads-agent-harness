@@ -105,9 +105,9 @@ pub async fn run(
             if caught_up {
                 if let Some(sample) = writer_sample {
                     let note = match sample {
-                        ApprovalWriterSample::Present => "Session writer observed; a recorded request does not establish a live prompt.\n",
-                        ApprovalWriterSample::Absent => "No session writer observed; an unresolved recorded approval may be stale.\n",
-                        ApprovalWriterSample::Unknown => "Session writer could not be checked; do not assume a live prompt.\n",
+                        ApprovalWriterSample::Unknown => {
+                            "Session writer is not checked; do not assume a live prompt.\n"
+                        }
                     };
                     text.push_str(note);
                 }

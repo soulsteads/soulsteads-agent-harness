@@ -33,12 +33,10 @@ pub struct Page {
     approval_writer_sample: Option<ApprovalWriterSample>,
 }
 
-/// Advisory session lock observation, not ownership or evidence of a live prompt.
+/// Version 1 compatibility marker; observation does not sample the owner lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalWriterSample {
-    Present,
-    Absent,
     Unknown,
 }
 
@@ -531,11 +529,9 @@ impl SessionStore {
             });
         }
         if include_approvals {
-            page.approval_writer_sample = Some(match self.writer_live(session) {
-                Ok(true) => ApprovalWriterSample::Present,
-                Ok(false) => ApprovalWriterSample::Absent,
-                Err(_) => ApprovalWriterSample::Unknown,
-            });
+            // Taking even a short shared lock here could deny a concurrent
+            // run's non-blocking exclusive lock acquisition.
+            page.approval_writer_sample = Some(ApprovalWriterSample::Unknown);
         }
         Ok(page)
     }
