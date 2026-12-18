@@ -422,3 +422,53 @@ async fn ctrl_c_during_startup_cleans_up_the_connecting_mcp_server_and_exits_130
 async fn sigterm_during_startup_also_cleans_up_an_already_connected_earlier_server() {
     startup_signal("-TERM", 143, true).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_stop_cancels_only_current_turn_and_never_reaches_model_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let (srv, started, _release) = start_with_response_gate(
+        vec![
+            ok(text_body("late cancelled answer")),
+            ok(text_body("second answer")),
+        ],
+        0,
+    )
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    // Idle /stop is harmless, and sending /stop while the model is gated
+    // must unblock the second turn without the provider releasing the first.
+    let mut child = spawn(&s.config_path(), &s.home(), b"/stop\nturn one\n");
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/stop\nturn two\n")
+        .unwrap();
+    wait_requests(&srv, 2);
+    child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+    let (code, err) = wait_exit(child, 10);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("[stop] no turn is running"), "{err}");
+    assert!(
+        err.contains("[cancelled]") && err.contains("[completed]"),
+        "{err}"
+    );
+    assert!(srv
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.contains("/stop")));
+    let sid = err
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("session: "))
+        .unwrap();
+    let raw = std::fs::read_to_string(s.session_path(sid)).unwrap();
+    assert!(!raw.contains("/stop"), "{raw}");
+    assert!(raw.contains("turn one") && raw.contains("turn two"));
+}

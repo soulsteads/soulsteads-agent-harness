@@ -121,6 +121,15 @@ impl Pty {
 
 /// `chat` with the pty as controlling terminal; stdin is a pipe (task lines).
 fn spawn_chat(pty: &Pty, cfg: &std::path::Path, home: &std::path::Path) -> Child {
+    spawn_chat_with_input(pty, cfg, home, false)
+}
+
+fn spawn_chat_with_input(
+    pty: &Pty,
+    cfg: &std::path::Path,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     c.arg("--config")
@@ -140,6 +149,9 @@ fn spawn_chat(pty: &Pty, cfg: &std::path::Path, home: &std::path::Path) -> Child
                 return Err(std::io::Error::last_os_error());
             }
             libc::ioctl(fd, libc::TIOCSCTTY as _, 0);
+            if terminal_stdin && libc::dup2(fd, libc::STDIN_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -484,4 +496,36 @@ async fn read_only_approval_watch_never_answers_the_owning_terminal() {
         "Approval decision (recorded): denied · attempt {attempt}"
     )));
     assert!(text.contains("Run finished: completed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_stop_at_permission_prompt_cancels_without_approving_the_tool() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(calls_body(&[(
+            "write",
+            "write_file",
+            r#"{"path":"must-not-exist.txt","content":"no"}"#,
+        )])),
+        ok(text_body("back at the prompt")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    s.grants_extra = r#"approval = { write_file = "ask" }"#;
+    let pty = open_pty();
+    let mut child = spawn_chat_with_input(&pty, &s.config_path(), &s.home(), true);
+    wait_header(&mut child);
+    pty.type_bytes(b"first turn\n");
+    assert!(pty.wait_for("allow? ", 15));
+    pty.type_bytes(b"/stop\nsecond turn\n/exit\n");
+    let (code, err) = finish(child, 10);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        err.contains("[cancelled]") && err.contains("[completed]"),
+        "{err}"
+    );
+    assert!(!s.workspace().join("must-not-exist.txt").exists());
+    let wire = fake.requests.lock().unwrap();
+    assert_eq!(wire.len(), 2);
+    assert!(wire.iter().all(|r| !r.contains("/stop")));
 }

@@ -463,3 +463,15 @@ historical metadata, never proof of a live prompt or permission.
 A watcher disconnect does not end or approve anything. Only the existing
 owning terminal/editor or configured approver can answer; these flags and
 cursors cannot send a decision or mutate the run.
+
+### Stop an interactive turn
+
+In `soulsteads-harness chat`, type `/stop` and press Enter to cancel the active
+turn or manual compaction. This returns to the chat instead of exiting. At a
+tool approval question, `/stop` cancels the turn without granting approval.
+At an idle prompt it reports that there is no active turn. It is a local
+command: the text is not sent to the model or saved as a user message.
+
+Cancellation does not undo completed effects. An interrupted tool may still
+have an unknown result; inspect it before acknowledging or retrying it.
+ACP clients can continue to use the existing `session/cancel` notification.

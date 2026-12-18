@@ -15,7 +15,7 @@ use soulsteads_harness::{
     build_engine, build_engine_with, connect_mcp, permitted_workspace, Engine, EngineOptions,
     HarnessError, RunRequest, RunStatus,
 };
-use std::io::BufRead;
+mod chat_input;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -1617,28 +1617,7 @@ async fn prepare(
     }
 }
 
-const CHAT_HELP: &str = "commands: /help  /session (print the session id)  /compact (summarize older history)  /skill <name> <task> (use a configured skill for one turn)  /ack <attempt_id> (acknowledge an interrupted tool attempt for the next turn; it is recorded as uncertain, never replayed)  /exit\nCtrl-C cancels the running turn or compaction; at the prompt it exits (130). SIGTERM cancels active work and exits (143) without starting another turn. A line ending in \\ continues on the next line.";
-
-/// Read one (possibly continued) input line; `None` at end of input.
-fn read_input(stdin: &mut std::io::StdinLock<'_>) -> Option<String> {
-    let mut out = String::new();
-    loop {
-        let mut line = String::new();
-        match stdin.read_line(&mut line) {
-            Ok(0) => return if out.is_empty() { None } else { Some(out) },
-            Ok(_) => {}
-            Err(_) => return None,
-        }
-        let l = line.trim_end_matches(['\n', '\r']);
-        if let Some(cont) = l.strip_suffix('\\') {
-            out.push_str(cont);
-            out.push('\n');
-            continue;
-        }
-        out.push_str(l);
-        return Some(out);
-    }
-}
+const CHAT_HELP: &str = "commands: /help  /session (print the session id)  /compact (summarize older history)  /skill <name> <task> (use a configured skill for one turn)  /ack <attempt_id> (acknowledge an interrupted tool attempt for the next turn; it is recorded as uncertain, never replayed)  /stop (cancel active work)  /exit\n/stop or Ctrl-C cancels the running turn or compaction; Ctrl-C at the prompt exits (130). SIGTERM cancels active work and exits (143) without starting another turn. A line ending in \\ continues on the next line.";
 
 #[allow(clippy::too_many_arguments)]
 async fn chat(
@@ -1650,10 +1629,12 @@ async fn chat(
     mut allow_instruction_change: bool,
     mut allow_grants_change: bool,
 ) -> ExitCode {
+    let input_gate: chat_input::InputGate = Arc::default();
+    let mut input = chat_input::ChatInput::new(input_gate.clone());
     let approver: Arc<dyn Approver> = if approve_ask {
         Arc::new(ApproveAll)
     } else {
-        TtyApprover::new()
+        TtyApprover::with_chat_input_gate(input_gate)
     };
     // Signals, ONE handler for the whole chat, installed BEFORE anything
     // owned (an MCP child) can start: both streams are created (and so
@@ -1761,17 +1742,15 @@ async fn chat(
         if interactive {
             eprint!("> ");
         }
-        // The blocking stdin read cannot be interrupted; on termination it is
-        // abandoned (the process exits explicitly after cleanup below).
-        let read = tokio::task::spawn_blocking(|| {
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            read_input(&mut lock)
-        });
         let line = tokio::select! {
-            r = read => match r {
-                Ok(Some(l)) => l,
-                _ => break,
+            r = input.next() => match r {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("[input] {}", terminal_safe(&error.to_string(), false));
+                    last_status = RunStatus::Failed;
+                    break;
+                }
             },
             _ = wake.cancelled() => break,
         };
@@ -1790,6 +1769,14 @@ async fn chat(
             }
             "/session" => {
                 eprintln!("session: {}", session.as_deref().unwrap_or("(none yet)"));
+                continue;
+            }
+            "/stop" => {
+                if t == "/stop" {
+                    eprintln!("[stop] no turn is running");
+                } else {
+                    eprintln!("usage: /stop");
+                }
                 continue;
             }
             "/compact" => {
@@ -1848,18 +1835,17 @@ async fn chat(
             // Use the same manual checkpoint operation as `context compact`.
             // Neither pending acknowledgements nor permission to change session
             // pins are consumed by chat commands; those belong to the next turn.
-            let result = engine
-                .compact(
-                    RunRequest {
-                        task: String::new(),
-                        session_id: session.clone(),
-                        ack_interrupted: vec![],
-                        allow_instruction_change: false,
-                        allow_grants_change: false,
-                    },
-                    tok,
-                )
-                .await;
+            let work = engine.compact(
+                RunRequest {
+                    task: String::new(),
+                    session_id: session.clone(),
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                tok.clone(),
+            );
+            let result = input.during(work, &tok).await;
             ctl.lock().unwrap().current = None;
             match result {
                 Ok(s) => eprintln!(
@@ -1887,12 +1873,15 @@ async fn chat(
             allow_instruction_change,
             allow_grants_change,
         };
-        let r = if let Some(name) = skill {
-            eprintln!("[skill] requested {}", terminal_safe(name, false));
-            engine.run_with_skill(request, name, tok).await
-        } else {
-            engine.run(request, tok).await
+        let turn = async {
+            if let Some(name) = skill {
+                eprintln!("[skill] requested {}", terminal_safe(name, false));
+                engine.run_with_skill(request, name, tok.clone()).await
+            } else {
+                engine.run(request, tok.clone()).await
+            }
         };
+        let r = input.during(turn, &tok).await;
         ctl.lock().unwrap().current = None;
         match r {
             Ok(o) => {
@@ -1934,8 +1923,7 @@ async fn chat(
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        // Explicit exit AFTER cleanup: an abandoned blocking stdin read would
-        // otherwise keep the runtime (and the process) alive.
+        // Explicit signal exit after owned resource cleanup.
         std::process::exit(code);
     }
     ExitCode::from(exit_code(last_status))

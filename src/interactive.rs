@@ -473,12 +473,23 @@ impl EventSink for TextSink {
 /// with source `tty_always`.
 pub struct TtyApprover {
     always: Mutex<BTreeSet<String>>,
+    chat_input_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl TtyApprover {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             always: Mutex::new(BTreeSet::new()),
+            chat_input_gate: None,
+        })
+    }
+
+    /// Coordinate with the chat stdin reader before claiming the controlling
+    /// terminal. Approvals still only come from /dev/tty, never a pipe.
+    pub fn with_chat_input_gate(gate: Arc<Mutex<()>>) -> Arc<Self> {
+        Arc::new(Self {
+            always: Mutex::new(BTreeSet::new()),
+            chat_input_gate: Some(gate),
         })
     }
 }
@@ -489,6 +500,7 @@ enum Answer {
     Always,
     NoTty(String),
     Cancelled,
+    StopRequested,
 }
 
 /// Characters of rendered arguments an approval may show. Anything longer is
@@ -519,7 +531,7 @@ pub fn approval_details(req: &ApprovalRequest) -> Result<String, String> {
 /// the rest of a pasted block) is counted and DISCARDED, and only then is the
 /// question written and an answer read. Failure to establish that boundary
 /// (not a terminal, drain/flush error) denies (fail closed).
-fn ask_tty(details: &str, stop: &AtomicBool) -> Answer {
+fn ask_tty(details: &str, stop: &AtomicBool, chat: bool) -> Answer {
     use std::os::fd::AsRawFd;
     let mut tty = match std::fs::OpenOptions::new()
         .read(true)
@@ -563,6 +575,9 @@ fn ask_tty(details: &str, stop: &AtomicBool) -> Answer {
             "  ({pending} bytes typed before this request were discarded; answer below)"
         );
     }
+    if chat {
+        let _ = tty.write_all(b"  type /stop to cancel the turn\n");
+    }
     let _ = tty.write_all(b"  allow? [y]es / [N]o / [a]lways for this tool in this session: ");
     let _ = tty.flush();
     let mut line = Vec::new();
@@ -591,6 +606,9 @@ fn ask_tty(details: &str, stop: &AtomicBool) -> Answer {
             break;
         }
         line.push(b[0]);
+    }
+    if chat && String::from_utf8_lossy(&line).trim() == "/stop" {
+        return Answer::StopRequested;
     }
     match String::from_utf8_lossy(&line)
         .trim()
@@ -631,7 +649,11 @@ impl Approver for TtyApprover {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
-        let h = tokio::task::spawn_blocking(move || ask_tty(&details, &s2));
+        let gate = self.chat_input_gate.clone();
+        let h = tokio::task::spawn_blocking(move || {
+            let _reader = gate.as_ref().map(|g| g.lock().unwrap());
+            ask_tty(&details, &s2, gate.is_some())
+        });
         let ans = tokio::select! {
             r = h => r.unwrap_or(Answer::NoTty("approval prompt failed".into())),
             _ = cancel.cancelled() => {
@@ -659,6 +681,13 @@ impl Approver for TtyApprover {
                     "approval needed but no terminal is available ({why}); denied (fail closed)"
                 ),
             },
+            Answer::StopRequested => {
+                eprintln!("[cancelling the current turn]");
+                cancel.cancel();
+                ApprovalDecision::Cancelled {
+                    source: "tty".into(),
+                }
+            }
             Answer::Cancelled => ApprovalDecision::Cancelled {
                 source: "tty".into(),
             },
