@@ -82,7 +82,7 @@ pub struct Config {
     pub hooks: HooksConfig,
     /// Optional authoritative goal check; does not grant tools.
     #[serde(default)]
-    pub goal: Option<crate::goal::WorkboardGoalConfig>,
+    pub goal: Option<crate::goal::GoalConfig>,
     #[serde(default)]
     pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
@@ -1344,6 +1344,24 @@ impl Config {
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
+            if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))
+                && (self.grants.workspace.is_none()
+                    || self.grants.tools.is_empty()
+                    || self.grants.tools.iter().any(|tool| {
+                        !matches!(
+                            tool.as_str(),
+                            "read_file" | "write_file" | "edit_file" | "list_dir" | "search_files"
+                        )
+                    })
+                    || !self.mcp_servers.is_empty()
+                    || !self.plugins.is_empty()
+                    || self.delegation.as_ref().is_some_and(|d| d.enabled))
+            {
+                return Err(HarnessError::Config(
+                    "local [goal] requires only scoped file tools, with no MCP, plugins or delegation".into(),
+                ));
+            }
+
             if self
                 .hooks
                 .before_stop

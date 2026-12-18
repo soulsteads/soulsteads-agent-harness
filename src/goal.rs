@@ -1,7 +1,11 @@
-//! Goal mode verifies operator-selected Workboard state without granting tools.
+//! Goal mode verifies operator-selected evidence without granting tools.
+mod local;
+
 use crate::error::HarnessError;
+use local::{LocalArtifact, LocalArtifactConfig};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::{collections::BTreeMap, time::Duration};
 
 const BODY_LIMIT: usize = 512 * 1024;
@@ -14,6 +18,83 @@ pub enum GoalDecision {
     Finish,
     Continue { next_step: String },
     Pause { reason: String },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GoalConfig {
+    Workboard(WorkboardGoalConfig),
+    LocalArtifact(LocalArtifactConfig),
+}
+
+impl GoalConfig {
+    pub(crate) fn validate(&self) -> Result<(), HarnessError> {
+        match self {
+            Self::Workboard(config) => config.validate(),
+            Self::LocalArtifact(config) => config.validate(),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        match self {
+            Self::Workboard(config) => config.identity(),
+            Self::LocalArtifact(config) => config.identity(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum GoalVerifier {
+    Workboard(WorkboardGoal),
+    LocalArtifact(LocalArtifact),
+}
+
+impl GoalVerifier {
+    pub(crate) fn new(
+        config: GoalConfig,
+        workspace: Option<Arc<crate::tools::Workspace>>,
+    ) -> Result<Self, HarnessError> {
+        Ok(match config {
+            GoalConfig::Workboard(config) => Self::Workboard(WorkboardGoal::new(config)?),
+            GoalConfig::LocalArtifact(config) => Self::LocalArtifact(LocalArtifact::new(
+                config,
+                workspace.ok_or_else(|| {
+                    HarnessError::Config(
+                        "a local goal requires a configured file-tool workspace".into(),
+                    )
+                })?,
+            )),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        match self {
+            Self::Workboard(goal) => goal.identity(),
+            Self::LocalArtifact(goal) => goal.identity(),
+        }
+    }
+
+    pub(crate) fn completion_reason(&self) -> &'static str {
+        match self {
+            Self::Workboard(_) => {
+                "goal_verified_done: Workboard epic has an approved independent review"
+            }
+            Self::LocalArtifact(_) => {
+                "goal_verified_done: local artifact matches the operator-pinned digest"
+            }
+        }
+    }
+
+    pub(crate) async fn check(&self, state: &mut GoalState) -> GoalDecision {
+        match self {
+            Self::Workboard(goal) => goal.check(state).await,
+            Self::LocalArtifact(goal) => {
+                let (decision, digest) = goal.check().await;
+                state.local_sha256 = digest;
+                decision
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -99,6 +180,8 @@ pub struct WorkboardGoal {
 pub struct GoalState {
     revisions: BTreeMap<String, (i64, IssueState)>,
     last_step: Option<(String, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ impl Workspace {
         &self.root
     }
 
-    pub(super) fn base(&self) -> &Dir {
+    pub(crate) fn base(&self) -> &Dir {
         &self.base
     }
 
