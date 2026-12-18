@@ -3564,7 +3564,16 @@ impl Engine {
                 }
                 _ => GoalDisposition::Blocked,
             };
-            durable_goal::transition(ctx, next)?;
+            let code = match status {
+                RunStatus::Completed => Some(crate::journal::goals::Reason::Verified),
+                RunStatus::Cancelled => Some(crate::journal::goals::Reason::Cancelled),
+                RunStatus::Uncertain => Some(crate::journal::goals::Reason::UnknownEffect),
+                RunStatus::LimitExceeded => Some(crate::journal::goals::Reason::CumulativeLimit),
+                _ => reason
+                    .as_deref()
+                    .map(crate::journal::goals::Reason::classify),
+            };
+            durable_goal::transition(ctx, next, code)?;
         }
         ctx.emit(Event::RunFinished {
             status: status.as_str().into(),

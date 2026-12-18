@@ -94,6 +94,8 @@ pub enum Record {
     GoalDisposition {
         disposition: goals::Disposition,
         revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<goals::Reason>,
     },
     /// Immutable aggregate allowance, persisted before any parent/child call.
     DelegationEnvelope {

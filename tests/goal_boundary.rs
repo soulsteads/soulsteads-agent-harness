@@ -474,6 +474,46 @@ async fn killed_goal_resume(ambiguous: bool) {
     assert!(!waiting.status.success());
     assert_eq!(model.requests.lock().unwrap().len(), 2);
 
+    let snapshot = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["goal-status", &sid])
+        .output()
+        .await
+        .unwrap();
+    assert!(snapshot.status.success(), "{snapshot:?}");
+    let seen: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    assert_eq!(seen["reason"], "independent_review");
+    assert_eq!(seen["disposition"], "waiting");
+    assert_eq!(seen.get("owner_live"), Some(&Value::Null));
+    assert!(seen["last_readback_at_ms"].is_number());
+    assert!(seen["recorded_open_run_id"].is_null());
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert!(!String::from_utf8_lossy(&snapshot.stdout).contains("wbv_fixture_viewer"));
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["goal-status", &sid, "--watch-secs", "5"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let waiting: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(waiting["reason"], "independent_review");
+    assert_eq!(waiting.get("owner_live"), Some(&Value::Null));
+
     let done = invoke()
         .args(["--session", &sid, "Check review again"])
         .output()
@@ -501,6 +541,20 @@ async fn killed_goal_resume(ambiguous: bool) {
         String::from_utf8_lossy(&fork.stdout).contains("durable goal sessions cannot be forked"),
         "{fork:?}"
     );
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["disposition"] == "verified" {
+                return value;
+            }
+        }
+        panic!("watch ended without a verified goal");
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal["reason"], "verified");
+    assert!(watch.wait().await.unwrap().success());
+    assert!(lines.next_line().await.unwrap().is_none());
     assert_eq!(model.requests.lock().unwrap().len(), 2);
     let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
     let records = store.records(&sid).unwrap();
@@ -604,4 +658,75 @@ async fn canceling_an_admitted_goal_survives_a_fresh_cli_and_keeps_its_reservati
         goal.disposition,
         soulsteads_harness::journal::goals::Disposition::Cancelled
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Ready for review"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let goal_config = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &goal_config;
+    let file = setup.config_path();
+    let home = setup.home();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&file)
+            .arg("--home")
+            .arg(&home);
+        cmd
+    };
+    let initial = invoke()
+        .args(["run", "Check the work"])
+        .output()
+        .await
+        .unwrap();
+    let lines: Vec<Value> = String::from_utf8(initial.stdout)
+        .unwrap()
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    let sid = lines
+        .iter()
+        .find_map(|event| event["session_id"].as_str())
+        .unwrap();
+    let status = invoke().args(["goal-status", sid]).output().await.unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let state: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["disposition"], "waiting");
+    let id = state["goal_id"].as_str().unwrap();
+    let wrong = uuid::Uuid::new_v4().to_string();
+    let refused = invoke()
+        .args(["cancel-goal", sid, &wrong])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    let first = invoke()
+        .args(["cancel-goal", sid, id])
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let again = invoke()
+        .args(["cancel-goal", sid, id])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(again.stdout, first.stdout);
+    let resume = invoke()
+        .args(["run", "--session", sid, "Do not run again"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!resume.status.success());
+    assert!(String::from_utf8_lossy(&resume.stdout).contains("goal_cancelled"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
 }
