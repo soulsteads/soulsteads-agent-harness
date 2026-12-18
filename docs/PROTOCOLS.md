@@ -343,3 +343,18 @@ approval. Bundled scripts are never executed by skill activation.
 
 These supported paths are narrower than full protocol conformance. Check the
 source tests for specific compatibility and limits.
+
+### A2A task list pagination
+
+`ListTasks` orders tasks by latest status timestamp, newest first. With equal
+timestamps, newest admissions come first. `statusTimestampAfter` is inclusive
+and accepts a ProtoJSON timestamp string, including numeric UTC offsets.
+Omitting it or sending null leaves the filter off; wrong types are rejected.
+
+Pass the returned `nextPageToken` unchanged with the same filters. It resumes
+strictly after the last task's returned timestamp and admission order, even if
+that task has been evicted. This is a live list, not a snapshot: new or updated
+tasks that now sort ahead of that boundary are visible on a fresh walk, and
+tasks that have been evicted or no longer match are absent. `totalSize` is the
+current count before applying the cursor. A server restart or changed filters
+invalidate the token; restart the list without `pageToken`.
