@@ -163,7 +163,7 @@ pub fn build_engine_with(
     sink: Arc<dyn events::EventSink>,
     opts: EngineOptions,
 ) -> Result<Engine, HarnessError> {
-    let provider = provider::from_config(&loaded.config.provider)?;
+    let provider = provider::from_config(&loaded.config.provider, loaded.config.memory.is_some())?;
     build_engine_from(loaded, home, sink, opts, provider)
 }
 
@@ -337,19 +337,7 @@ fn build_engine_from(
                     "memory file must be outside the granted workspace".into(),
                 ));
             }
-            let destination =
-                reqwest::Url::parse(&cfg.provider.resolve_base_url()?).map_err(|_| {
-                    HarnessError::Config("memory model recipient is not a valid URL".into())
-                })?;
-            if !destination.username().is_empty()
-                || destination.password().is_some()
-                || destination.query().is_some()
-                || destination.fragment().is_some()
-            {
-                return Err(HarnessError::Config(
-                    "memory model recipient must not have URL userinfo, query, or fragment".into(),
-                ));
-            }
+            tools::local_memory::validate_recipient(&cfg.provider.resolve_base_url()?)?;
             let source = tools::local_memory::LocalMemory::new(
                 &dir,
                 memory.clone(),

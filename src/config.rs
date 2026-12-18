@@ -1334,6 +1334,7 @@ impl Config {
         }
         if let Some(memory) = &self.memory {
             memory.validate()?;
+            crate::tools::local_memory::validate_recipient(&self.provider.resolve_base_url()?)?;
         }
         if self
             .grants

@@ -24,8 +24,25 @@ fn config(s: &Setup<'_>) -> String {
 }
 
 async fn cli(s: &Setup<'_>, args: &[&str]) -> std::process::Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
-        .arg("--config")
+    cli_with_proxy(s, args, None).await
+}
+
+async fn cli_with_proxy(s: &Setup<'_>, args: &[&str], proxy: Option<&str>) -> std::process::Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+    if let Some(proxy) = proxy {
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            cmd.env(name, proxy);
+        }
+    }
+    cmd.arg("--config")
         .arg(s.config_path())
         .arg("--home")
         .arg(s.home())
@@ -157,4 +174,62 @@ async fn no_approval_and_other_model_recipient_never_get_data() {
     assert!(!refused.status.success(), "{refused:?}");
     assert!(format!("{refused:?}").contains("memory recipient"));
     assert_eq!(requests(&server).len(), 2);
+}
+
+#[tokio::test]
+async fn memory_only_sends_to_https_or_direct_numeric_http_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = start(vec![note_call("direct"), ok(text_body("Done."))]).await;
+    let proxy = start(vec![]).await;
+    let mut s = Setup::new(dir.path(), &model.url);
+    let scoped = config(&s);
+    s.extra_toml = &scoped;
+    s.tools = &["memory_recall"];
+    memory(dir.path(), s.agent, "project");
+
+    let run = cli_with_proxy(
+        &s,
+        &["--approve-ask"],
+        Some(proxy.url.trim_end_matches("/v1")),
+    )
+    .await;
+    assert!(run.status.success(), "{run:?}");
+    let captured = requests(&model);
+    assert_eq!(captured.len(), 2);
+    assert!(captured[1].to_string().contains(MARKER));
+    assert!(requests(&proxy).is_empty());
+
+    // A refused route must fail admission, not merely time out on a network
+    // request. The hostnames are synthetic and the proxy points only locally.
+    for invalid in ["http://remote.invalid/v1", "http://localhost:9/v1"] {
+        let remote_pin = scoped.replace(&model.url, invalid);
+        for (endpoint, memory_config) in [
+            (model.url.as_str(), remote_pin.as_str()),
+            (invalid, scoped.as_str()),
+        ] {
+            let mut denied = Setup::new(dir.path(), endpoint);
+            denied.tools = &["memory_recall"];
+            denied.extra_toml = memory_config;
+            let run = cli_with_proxy(
+                &denied,
+                &["--approve-ask"],
+                Some(proxy.url.trim_end_matches("/v1")),
+            )
+            .await;
+            assert!(!run.status.success(), "{run:?}");
+            assert!(
+                format!("{run:?}").contains("memory recipient requires HTTPS"),
+                "{run:?}"
+            );
+        }
+    }
+    assert_eq!(requests(&model).len(), 2);
+    assert!(requests(&proxy).is_empty());
+}
+
+#[test]
+fn unconfigured_memory_does_not_change_legacy_provider_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup::new(dir.path(), "http://remote.invalid/v1");
+    assert!(soulsteads_harness::config::Config::load(&s.config_path()).is_ok());
 }

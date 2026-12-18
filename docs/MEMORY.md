@@ -30,8 +30,10 @@ hard links are refused. The source is a small JSON document:
 
 The principal must match `agent.id`; the effective workspace must match the
 configured workspace. The recipient URL and model must exactly match the
-configured provider identity. If you're using a hosted model, that provider
-receives matched excerpts. Only add notes you want sent there. The grant
+configured provider identity. This mode connects directly, ignoring ambient
+HTTP(S) proxies. It requires HTTPS for remote recipients; plain HTTP is allowed
+only at a numeric loopback IP, not a hostname such as `localhost`. If you're
+using a hosted model, that provider receives matched excerpts. Only add notes you want sent there. The grant
 defaults to per-call approval. Use the normal CLI/ACP approval mechanism;
 you can also set the existing `grants.approval.memory_recall` policy
 explicitly. No external memory service receives the query.

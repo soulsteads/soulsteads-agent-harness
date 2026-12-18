@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
+use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,11 +41,36 @@ fn identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
+/// Admission for both the operator-pinned recipient and the exact URL used by
+/// the provider. Private recall requires TLS except for numeric loopback,
+/// which must be reached directly (without ambient proxies).
+pub(crate) fn validate_recipient(raw: &str) -> Result<(), HarnessError> {
+    let invalid = || {
+        HarnessError::Config(
+            "memory recipient requires HTTPS or literal HTTP loopback, without userinfo, query, or fragment"
+                .into(),
+        )
+    };
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Config {
     pub(crate) fn validate(&self) -> Result<(), HarnessError> {
-        let endpoint = reqwest::Url::parse(&self.provider_endpoint).map_err(|_| {
-            HarnessError::Config("memory provider_endpoint is not a valid URL".into())
-        })?;
+        validate_recipient(&self.provider_endpoint)?;
         if !identifier(&self.file)
             || !self.file.ends_with(".json")
             || self.file.starts_with('.')
@@ -56,14 +82,11 @@ impl Config {
                 .chars()
                 .any(|ch| ch.is_control() || ch.is_whitespace())
             || !(1..=2000).contains(&self.timeout_ms)
-            || !matches!(endpoint.scheme(), "https" | "http")
-            || endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
         {
-            return Err(HarnessError::Config("memory requires one JSON basename, simple scope, model, plain HTTP(S) provider_endpoint without credentials/query/fragment, and timeout_ms 1-2000".into()));
+            return Err(HarnessError::Config(
+                "memory requires one JSON basename, simple scope and model, and timeout_ms 1-2000"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -360,5 +383,32 @@ mod tests {
         assert!(
             matches!(result, Err(ToolError::Failed(reason)) if reason == "memory recall timed out; no data returned")
         );
+    }
+}
+
+#[cfg(test)]
+mod recipient_tests {
+    use super::validate_recipient;
+
+    #[test]
+    fn accepts_only_https_or_numeric_loopback_for_memory() {
+        for valid in [
+            "https://example.invalid/v1",
+            "http://127.0.0.1:81/v1",
+            "http://[::1]/v1",
+        ] {
+            assert!(validate_recipient(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "http://localhost/v1",
+            "http://192.0.2.1/v1",
+            "http://[::]/v1",
+            "ftp://127.0.0.1/v1",
+            "https://test@example.invalid/v1",
+            "https://example.invalid/v1?token=test",
+            "https://example.invalid/v1#fragment",
+        ] {
+            assert!(validate_recipient(invalid).is_err(), "{invalid}");
+        }
     }
 }
