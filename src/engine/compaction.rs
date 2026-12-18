@@ -624,6 +624,28 @@ pub(super) fn combined_trigger(
     }
 }
 
+/// Re-arm the model trigger against total estimated input, so fixed context
+/// overhead cannot turn each small tool round into another paid summary. Keep
+/// the combined threshold below a tighter hard byte cap as before.
+pub(super) fn active_combined_trigger(
+    byte_threshold: usize,
+    hard_cap: usize,
+    model_input_budget: Option<usize>,
+    overhead: usize,
+    checkpoint_estimate: Option<usize>,
+) -> usize {
+    let Some(budget) = model_input_budget else {
+        return byte_threshold;
+    };
+    let model = active_trigger(budget, 0, checkpoint_estimate);
+    let threshold = combined_trigger(byte_threshold, Some(model), overhead);
+    if hard_cap == 0 {
+        threshold
+    } else {
+        threshold.min(hard_cap.saturating_sub(1).max(1))
+    }
+}
+
 pub(super) fn active_trigger(trigger: usize, hard_cap: usize, checkpoint: Option<usize>) -> usize {
     if trigger == 0 {
         return 0;
@@ -676,7 +698,27 @@ fn active_attempt_covers_attempts(attempts: &[Attempt], covered_records: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{active_attempt_covers_attempts, active_trigger, Attempt};
+    use super::{active_attempt_covers_attempts, active_combined_trigger, active_trigger, Attempt};
+
+    #[test]
+    fn model_only_checkpoint_rearms_after_real_growth_despite_fixed_overhead() {
+        let budget = Some(3_000);
+        let overhead = 3_500;
+        assert_eq!(active_combined_trigger(0, 0, budget, overhead, None), 1);
+        let checkpoint = Some(4_000); // 500 bytes plus the fixed overhead
+        for (extra_framing, history) in [(16, 570), (32, 610), (48, 680)] {
+            let threshold =
+                active_combined_trigger(0, 0, budget, overhead + extra_framing, checkpoint);
+            assert!(history <= threshold, "small round re-triggered a summary");
+        }
+        let rearmed = active_combined_trigger(0, 0, budget, overhead + 64, checkpoint);
+        assert!(1_300 > rearmed);
+        assert_eq!(
+            active_combined_trigger(2_000, 900, budget, overhead, checkpoint),
+            899
+        );
+        assert!(active_combined_trigger(0, 0, budget, overhead + 900, checkpoint) < 500);
+    }
 
     #[test]
     fn active_checkpoint_rearms_after_growth_without_deferring_past_the_hard_cap() {
