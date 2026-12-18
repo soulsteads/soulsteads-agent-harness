@@ -79,6 +79,22 @@ source. The default local fixture suite also exercises catalog search with a
 synthetic HTTPS source; run `python3 -B tests/fixtures/pinned_search_unit.py`
 for no-network schema and dispatch controls.
 
+### Manually qualify public research on GitHub
+
+Once GitHub registers the workflow on the default branch, choose **Qualify
+pinned public research** under Actions, select the trusted candidate ref, and
+run it manually. It is not part of the default CI, release, or install path.
+No custom URL, search provider, account, proxy, or browser session is used.
+
+The hosted check builds a candidate from that ref, passes all local controls,
+then uses the candidate's real pinned HTTPS transport for the two fixed CPython
+documents. Its verifier requires both recorded citation excerpts to match
+independent Git-blob digest pins, including the disclosed truncation of
+`graphlib`. The model driving the trial remains scripted on loopback.
+The result is not a general search or browser qualification. A connectivity
+failure leaves an explicit failure report; it never silently switches
+transport or treats an independent lookup as a successful installed read.
+
 ### Verify citations offline
 
 Pass the installed journey's single-run CLI capture, its pinned catalog and the citation packet to the verifier. The script reads local files and exits with status 1 if any citation fails.
