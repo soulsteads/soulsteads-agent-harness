@@ -149,6 +149,7 @@ pub struct Engine {
     pub sink: Arc<dyn EventSink>,
     /// Decides `ask` tools. Defaults to fail-closed [`DenyAsk`].
     pub approver: Arc<dyn Approver>,
+    pub(crate) record_approval_waits: bool,
     pub grants: GrantsIdentity,
     /// MCP connections whose tools are in `registry` (owned by the caller,
     /// which shuts them down; the engine only reports them).
@@ -3720,6 +3721,16 @@ impl Engine {
                         arguments: args.clone(),
                         effect,
                     };
+                    if self.record_approval_waits {
+                        // Metadata only. This is not an effect attempt and
+                        // does not change which approver can decide it.
+                        ctx.journal.append(&Record::ApprovalRequested {
+                            run_id: run_id.into(),
+                            attempt_id: attempt_id.into(),
+                            effect: effect.into(),
+                            check_id: cr.check_id.map(str::to_string),
+                        })?;
+                    }
                     match guarded(self.approver.approve(&areq, cancel), cancel, deadline).await {
                         Err(s) => {
                             let (st, why) = (stop_status(s), stop_reason(s));

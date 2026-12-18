@@ -483,6 +483,7 @@ fn build_engine_from(
             .collect(),
         sink,
         approver: opts.approver.unwrap_or_else(|| Arc::new(policy::DenyAsk)),
+        record_approval_waits: cfg.observation.approval_waits,
         grants: GrantsIdentity {
             workspace: grants,
             tools: tool_names,

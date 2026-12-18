@@ -627,6 +627,7 @@ impl Engine {
                 // Child conversation must never be projected as parent ACP text.
                 sink: Arc::new(crate::events::NullSink),
                 approver: self.approver.clone(),
+                record_approval_waits: self.record_approval_waits,
                 grants: GrantsIdentity {
                     workspace: Some(workspace.display().to_string()),
                     tools: child_tool_pins,

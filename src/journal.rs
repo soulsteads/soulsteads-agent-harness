@@ -305,6 +305,15 @@ pub enum Record {
         skills: Vec<serde_json::Value>,
         diagnostics: serde_json::Value,
     },
+    /// Optional, informational record written before the existing approver is
+    /// invoked. Not a tool attempt, a decision or replay authority.
+    ApprovalRequested {
+        run_id: String,
+        attempt_id: String,
+        effect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_id: Option<String>,
+    },
     /// The approval decision for an `ask` tool (or a policy denial), made
     /// durable BEFORE the effect (before the `tool_attempt`, which only follows
     /// an `allow`).
@@ -1666,6 +1675,27 @@ fn apply(
             st.grants_recorded = true;
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
+        }
+        Record::ApprovalRequested {
+            run_id,
+            attempt_id,
+            check_id,
+            ..
+        } => {
+            if st.open_run.as_deref() != Some(run_id.as_str())
+                || !scan.pending.iter().rev().any(|entry| {
+                    entry.run_id == run_id
+                        && entry.attempt_id == attempt_id
+                        && entry.check_id == check_id
+                })
+                || scan.attempted.contains(&attempt_id)
+                || scan.resolved.contains(&attempt_id)
+            {
+                return Err(corrupt(
+                    offset,
+                    "approval_requested does not identify an open pending attempt",
+                ));
+            }
         }
         Record::ApprovalDecision { attempt_id, .. } => {
             if !scan.known.contains(&attempt_id) {
