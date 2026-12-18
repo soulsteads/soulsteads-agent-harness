@@ -1334,6 +1334,7 @@ impl Engine {
 
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
+        let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
         registry.bind_a2a_reads(&self.store, &session_id);
         // Freeze search evidence before this run's messages or results exist.
@@ -2169,8 +2170,12 @@ impl Engine {
                         let estimated_overhead = compaction::request_overhead(
                             model_tool_overhead, state.messages.len().saturating_add(2),
                         );
-                        let threshold = compaction::combined_trigger(
-                            threshold, model_input_budget, estimated_overhead,
+                        let threshold = compaction::active_combined_trigger(
+                            threshold,
+                            limits.max_context_bytes,
+                            model_input_budget,
+                            estimated_overhead,
+                            last_active_checkpoint_estimate,
                         );
                         if threshold > 0
                             // Delegation's shared budget is the authoritative admission
@@ -2219,6 +2224,11 @@ impl Engine {
                                         true,
                                         skill.as_deref(),
                                     ).before_bytes);
+                                    last_active_checkpoint_estimate = last_active_checkpoint_bytes
+                                        .map(|bytes| bytes.saturating_add(compaction::request_overhead(
+                                            model_tool_overhead,
+                                            state.messages.len().saturating_add(2),
+                                        )));
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),
