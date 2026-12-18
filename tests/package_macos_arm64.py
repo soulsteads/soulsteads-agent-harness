@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -21,8 +22,11 @@ def run(argv: list[str], *, env: dict[str, str] | None = None) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
-        fail("usage: package_macos_arm64.py DISTRIBUTION VERSION")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--qualify-isolation"):
+        fail("usage: package_macos_arm64.py DISTRIBUTION VERSION [--qualify-isolation]")
+    qualify_isolation = len(sys.argv) == 4
+    if qualify_isolation and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        fail("installed macOS isolation qualification requires native arm64 macOS")
     dist = pathlib.Path(sys.argv[1]).resolve(strict=True)
     version = sys.argv[2]
     repo = pathlib.Path(__file__).resolve().parents[1]
@@ -94,6 +98,10 @@ def main() -> None:
         state = root / "state"
         if state.exists() and any(state.rglob("*")):
             fail("read-only installed sessions smoke unexpectedly wrote state")
+        if qualify_isolation:
+            fixture = repo / "tests" / "fixtures" / "command_isolation.py"
+            subprocess.run([sys.executable, "-B", str(fixture), str(installed)], env=env, check=True)
+
     print(f"verified {archive_name}: checksum, normalized payload, arm64 installed CLI --version and sessions")
 
 
