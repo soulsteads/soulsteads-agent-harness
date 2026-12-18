@@ -319,6 +319,13 @@ enum A2aCmd {
         /// Existing session ID for the configured agent.
         session: String,
     },
+    /// Reconcile one independent send attempt from a stopped coordinator.
+    Reconcile {
+        /// Existing coordinator session ID; live coordinator sessions are refused.
+        session: String,
+        /// Exact local a2a_send attempt UUID from `a2a receipts`.
+        attempt: String,
+    },
     /// Fetch one current task snapshot. Peer text in the JSON result is untrusted.
     GetTask {
         /// Alias from [a2a_peers].
@@ -639,6 +646,40 @@ async fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, false),
+            }
+        }
+        Cmd::A2a {
+            cmd: A2aCmd::Reconcile { session, attempt },
+        } => {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
+                }
+                signal_cancel.cancel();
+            });
+            match soulsteads_harness::a2a::reconcile_peer_task(
+                &loaded.config,
+                &home,
+                &session,
+                &attempt,
+                &cancel,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    println!("{}", json!(snapshot));
+                    ExitCode::from(if snapshot.peer_reported_completed() {
+                        0
+                    } else {
+                        6
+                    })
+                }
+                Err(error) => fail(&error, true),
             }
         }
         Cmd::A2a {

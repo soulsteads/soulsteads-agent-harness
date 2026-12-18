@@ -1026,6 +1026,24 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
+    /// Hold a stopped session's existing lock against concurrent runs. This
+    /// opens read-only and does not create, truncate or change its PID marker.
+    pub(crate) fn lock_existing_for_read(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionLock, HarnessError> {
+        let path = self.path(session_id)?.with_extension("lock");
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(SessionLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(HarnessError::SessionLocked(holder_pid(&mut file)))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     /// Exclusive advisory lock (`flock`, via `File::try_lock`) held for the
     /// lifetime of the returned guard, so two live runs cannot interleave one
     /// journal. The kernel releases it when the process exits, so there is no

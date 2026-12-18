@@ -639,10 +639,25 @@ async fn fetch_task_snapshot(
     task_id: &str,
     max: usize,
 ) -> Result<TaskSnapshot, CallError> {
+    fetch_task_with_context(peer, token, task_id, max, None).await
+}
+
+async fn fetch_task_with_context(
+    peer: &A2aPeerConfig,
+    token: &str,
+    task_id: &str,
+    max: usize,
+    expected_context_sha256: Option<&str>,
+) -> Result<TaskSnapshot, CallError> {
     let id = uuid::Uuid::new_v4().to_string();
     let params = json!({"id": task_id, "historyLength": 0});
     let body = request(peer, token, &id, "GetTask", params).await?;
     let task: PeerTask = decode_receipt(&body, &id)?;
+    if expected_context_sha256.is_some_and(|expected| expected != context_pin(&task.context_id)) {
+        return Err(interrupted(
+            "peer_context_changed: task context did not match the send receipt",
+        ));
+    }
     let terminal = is_terminal(&task.status.state);
     let json = project_receipt(task, Some(task_id), token, max)?;
     Ok(TaskSnapshot { json, terminal })
@@ -698,6 +713,7 @@ fn project_receipt(
         _ => return Err(invalid_receipt()),
     };
     if task_id.contains(token)
+        || task.context_id.contains(token)
         || state.contains(token)
         || text.is_some_and(|value| value.contains(token))
     {
@@ -705,7 +721,9 @@ fn project_receipt(
     }
     let base = match expected_id {
         Some(_) => json!({"state":state}),
-        None => json!({"task_id":task_id,"state":state}),
+        None => {
+            json!({"task_id":task_id,"state":state,"peer_context_sha256": context_pin(&task.context_id)})
+        }
     };
     if let Some(text) = text {
         let mut with_text = base.clone();
@@ -716,6 +734,24 @@ fn project_receipt(
         }
     }
     Ok(base.to_string())
+}
+
+fn context_pin(id: &str) -> String {
+    crate::instructions::sha256_hex(format!("a2a-context:v1:{id}").as_bytes())
+}
+
+pub(super) async fn reconcile_task(
+    config: &Config,
+    alias: &str,
+    task: &str,
+    context_sha256: &str,
+) -> Result<String, HarnessError> {
+    let reader = TaskRead::new(config, alias, task)?;
+    let max = config.limits.tool_output_max_bytes.min(OUTPUT_BYTES);
+    let snapshot =
+        fetch_task_with_context(reader.peer, &reader.token, task, max, Some(context_sha256))
+            .await?;
+    Ok(snapshot.json)
 }
 
 pub(super) fn valid_task_state(state: &str) -> bool {
@@ -824,23 +860,24 @@ mod tests {
 
     #[test]
     fn receipt_has_bounded_untrusted_text_and_keeps_task_id() {
+        let expected_pin = context_pin("peer-context");
         let normal = task("Quoted \"instruction\" from the peer.");
         assert_eq!(
             project(&normal, 4096).unwrap(),
-            json!({"task_id":"peer-task","state":"TASK_STATE_COMPLETED",
+            json!({"task_id":"peer-task","state":"TASK_STATE_COMPLETED","peer_context_sha256":expected_pin,
                    "untrusted_peer_text":"Quoted \"instruction\" from the peer."})
         );
         let large = task(&"🦀\n".repeat(512));
         assert_eq!(
             project(&large, MIN_SEND_OUTPUT).unwrap(),
-            json!({"task_id":"peer-task","state":"TASK_STATE_COMPLETED"})
+            json!({"task_id":"peer-task","state":"TASK_STATE_COMPLETED","peer_context_sha256":expected_pin})
         );
         let working = json!({"jsonrpc":"2.0","id":"rpc-test","result":{
             "task":{"id":"working","contextId":"peer-context","status":{"state":"TASK_STATE_WORKING"}}
         }});
         assert_eq!(
             project(&working, 4096).unwrap(),
-            json!({"task_id":"working","state":"TASK_STATE_WORKING"})
+            json!({"task_id":"working","state":"TASK_STATE_WORKING","peer_context_sha256":expected_pin})
         );
         let mut failed = working;
         failed["result"]["task"]["status"] = json!({
@@ -850,7 +887,7 @@ mod tests {
         });
         assert_eq!(
             project(&failed, 4096).unwrap(),
-            json!({"task_id":"working","state":"TASK_STATE_FAILED",
+            json!({"task_id":"working","state":"TASK_STATE_FAILED","peer_context_sha256":expected_pin,
                    "untrusted_peer_text":"Review failed."})
         );
     }
