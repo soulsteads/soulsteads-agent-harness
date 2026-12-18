@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct IntrospectionPins {
     pub endpoint: String,
     pub(super) client_id: String,
-    subject: String,
+    pub(super) subject: String,
 }
 
 impl IntrospectionPins {

@@ -71,6 +71,7 @@ impl Manifest {
             header_name: None,
             header_value_env: None,
             ca_file: None,
+            oauth_slot: None,
             default_approval: ApprovalMode::Deny,
             tools,
             skills: false,
