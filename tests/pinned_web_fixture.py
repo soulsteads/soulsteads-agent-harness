@@ -9,10 +9,13 @@ from pathlib import Path
 import signal
 import ssl
 import subprocess
+import sys
 from threading import Event, Thread
 import time
 
 TOOL = "mcp__docs__read_source"
+SEARCH = "mcp__docs__search_sources"
+PUBLIC_CASES = ("public", "public-search")
 SOURCE_URLS = {
     name: ("https://raw.githubusercontent.com/python/cpython/"
            "8183fa5e3f78ca6ab862de7fb8b14f3d929421e0/Doc/library/" + name + ".rst")
@@ -71,7 +74,7 @@ else:
     peer.worker_command = lambda path, digest, name: [
         sys.executable, "-I", "-B", __file__, helper, path, digest, port, cert, pid, dns, name
     ]
-    peer.serve(catalog, pin)
+    peer.serve(catalog, pin, os.environ.get("PINNED_WEB_TEST_SEARCH") == "1")
 """
 
 
@@ -144,6 +147,28 @@ def extract(message):
     return result
 
 
+def public_citations(results, allow_inaccessible=False):
+    report = {"citations": [], "inaccessible_sources": [], "truncated_sources": []}
+    excerpts = []
+    for result, name in zip(results, SOURCE_URLS, strict=True):
+        if result.startswith("ERROR:") and allow_inaccessible:
+            report["inaccessible_sources"].append({
+                "source_id": name, "url": SOURCE_URLS[name], "reason": result,
+            })
+            continue
+        passage = extract(result)
+        assert passage["source_id"] == name and passage["url"] == SOURCE_URLS[name]
+        excerpts.append(passage)
+        if passage["truncated"]:
+            report["truncated_sources"].append(name)
+        assert QUOTES[name] in passage["text"]
+        report["citations"].append({
+            "source_id": name, "url": passage["url"], "quote": QUOTES[name],
+            "excerpt_sha256": passage["excerpt_sha256"],
+        })
+    return report, excerpts
+
+
 class Model(Handler):
     def do_POST(self):
         s = self.server
@@ -155,22 +180,33 @@ class Model(Handler):
             s.trace.append(request)
             step = len(s.trace)
             assert request["model"] == "web-scripted"
-            assert [t["function"]["name"] for t in request.get("tools", [])] == ([] if s.case == "off" else [TOOL])
-            citations = []
+            tools = {t["function"]["name"] for t in request.get("tools", [])}
+            searching = s.case in ("read-search", "public-search")
+            source_case = "read" if s.case == "read-search" else s.case
+            public = s.case in PUBLIC_CASES
+            assert tools == (set() if s.case == "off" else {TOOL, SEARCH} if searching else {TOOL})
+            report = {"citations": []}
             results = [m["content"] for m in request["messages"] if m["role"] == "tool"]
-            if s.case == "public" and step == 3:
-                for result, name in zip(results, SOURCE_URLS, strict=True):
-                    passage = extract(result)
-                    assert passage["source_id"] == name and passage["url"] == SOURCE_URLS[name]
-                    assert QUOTES[name] in passage["text"]
-                    citations.append({"source_id": name, "url": passage["url"], "quote": QUOTES[name],
-                                      "excerpt_sha256": passage["excerpt_sha256"]})
-                s.public_excerpts = [extract(result) for result in results]
-            elif step == 2 and s.case != "public":
+            if searching and step >= 2:
+                search_output = results.pop(0)
+                before, typed = search_output.rsplit("\n[structuredContent] ", 1)
+                assert "not citations until read" in before
+                found = json.loads(typed)
+                urls = SOURCE_URLS if public else {"read": "https://docs.example.test/read"}
+                assert found == {"kind": "pinned_source_search", "scope": "operator_catalog",
+                                 "matches": len(urls), "truncated": False,
+                                 "results": [{"source_id": name, "url": urls[name]}
+                                             for name in sorted(urls)]}
+            read_step = step - searching
+            if public and read_step == 3:
+                report, s.public_excerpts = public_citations(results, allow_inaccessible=searching)
+                if not searching:
+                    report = {"citations": report["citations"]}
+            elif read_step == 2 and not public:
                 result, = results
-                if s.case in ("read", "large"):
+                if source_case in ("read", "large"):
                     passage = extract(result)
-                    assert passage["source_id"] == s.case
+                    assert passage["source_id"] == source_case
                     if s.case == "large":
                         assert passage["truncated"] and passage["text"] == "x" * 8191
                     else:
@@ -184,15 +220,19 @@ class Model(Handler):
                             "bare-cr": "malformed response headers",
                             "bad-encoding": "content encoding", "redirect": "no redirect was followed"}[s.case] in result
                     assert "sentinel" not in result
-            if step == 1 and s.case != "off" or s.case == "public" and step == 2:
-                args = {"source_id": ("tomllib" if step == 1 else "graphlib") if s.case == "public" else s.case}
+            if searching and step == 1:
+                message = {"role": "assistant", "tool_calls": [{"id": "discover", "type": "function",
+                           "function": {"name": SEARCH, "arguments": json.dumps({"query": "library" if public else "read"})}}]}
+                stop = "tool_calls"
+            elif (read_step == 1 and s.case != "off") or (public and read_step == 2):
+                args = {"source_id": ("tomllib" if read_step == 1 else "graphlib") if public else source_case}
                 if s.case == "url":
                     args = {"source_id": "read", "url": "http://127.0.0.1/forbidden"}
                 message = {"role": "assistant", "tool_calls": [{"id": f"read-{step}", "type": "function",
                            "function": {"name": TOOL, "arguments": json.dumps(args)}}]}
                 stop = "tool_calls"
             else:
-                message, stop = {"role": "assistant", "content": json.dumps({"citations": citations})}, "stop"
+                message, stop = {"role": "assistant", "content": json.dumps(report)}, "stop"
             self.send_bytes(200, json.dumps({"model": "web-scripted", "choices": [{"message": message, "finish_reason": stop}],
                             "usage": {"prompt_tokens": 10, "completion_tokens": 5}}).encode())
         except Exception as error:
@@ -232,9 +272,11 @@ def run(binary, helper, out, case):
     proc = None
     try:
         catalog = out / "sources.json"
-        if case == "public":
+        if case in PUBLIC_CASES:
             write_json(catalog, SOURCE_URLS)
             invocation = ["/usr/bin/python3", "-I", "-B", str(helper), str(catalog), sha256(catalog.read_bytes()).hexdigest()]
+            if case == "public-search":
+                invocation.append("--search")
         else:
             paths = ("read", "redirect", "large", "hold", "bad-type", "short", "bad-framing", "bad-encoding",
                      "hidden-length", "chunk-space", "bare-cr")
@@ -266,15 +308,17 @@ model = "web-scripted"
 workspace = {json.dumps(str(work))}
 tools = []
 [limits]
-max_turns = 4
-max_tool_calls = 2
-deadline_secs = 16
+max_turns = {5 if case == "public-search" else 4}
+max_tool_calls = {3 if case == "public-search" else 2}
+deadline_secs = 20
 mcp_call_timeout_secs = 7
 """)
         netrc = work / ".netrc"
         netrc.write_text("machine docs.example.test login synthetic password netrc-secret\n")
         env = {"HOME": str(work), "PATH": os.defpath, "https_proxy": "".join(("http:", "//pro", "xy-us", "er:pr", "oxy-s", "ecret", "@127.", "0.0.1", ":1")),
                "SSLKEYLOGFILE": str(out / "should-not-exist.keys"), "AWS_SESSION_TOKEN": "ambient-secret"}
+        if case == "read-search":
+            env["PINNED_WEB_TEST_SEARCH"] = "1"
         if case != "off":
             with config.open("a") as file:
                 file.write(f"""
@@ -286,8 +330,15 @@ args = {json.dumps(invocation[1:])}
 [mcp_servers.tools]
 read_source = "allow"
 """)
-            if case != "public":
-                text = config.read_text().replace("[mcp_servers.tools]", 'env_pass = ["HOME", "https_proxy", "SSLKEYLOGFILE", "AWS_SESSION_TOKEN"]\n[mcp_servers.tools]')
+            if case in ("read-search", "public-search"):
+                with config.open("a") as file:
+                    file.write('search_sources = "allow"\n')
+            if case not in PUBLIC_CASES:
+                env_pass = ["HOME", "https_proxy", "SSLKEYLOGFILE", "AWS_SESSION_TOKEN"]
+                if case == "read-search":
+                    env_pass.append("PINNED_WEB_TEST_SEARCH")
+                text = config.read_text().replace("[mcp_servers.tools]",
+                                                  f'env_pass = {json.dumps(env_pass)}\n[mcp_servers.tools]')
                 config.write_text(text)
         launched = time.monotonic()
         with (out / "CLI.jsonl").open("wb") as stdout, (out / "CLI.stderr").open("wb") as stderr:
@@ -315,14 +366,16 @@ read_source = "allow"
             return
         assert status == (4 if case == "hold" else 0), events
         assert events[-1]["status"] == ("cancelled" if case == "hold" else "completed")
-        assert len(model.trace) == (1 if case in ("hold", "off") else 3 if case == "public" else 2)
+        assert len(model.trace) == (1 if case in ("hold", "off") else 4 if case == "public-search"
+                                    else 3 if case in ("public", "read-search") else 2)
         if case == "hold":
             assert elapsed < 5 and any(e["type"] == "tool_interrupted" for e in events)
             assert not any(e["type"] == "tool_result" for e in events)
         if case == "stall":
             assert wall_seconds < 7
         if origin:
-            expected_paths = [f"/{case}"] if case in paths else []
+            expected_case = "read" if case == "read-search" else case
+            expected_paths = [f"/{expected_case}"] if expected_case in paths else []
             assert [r["path"] for r in origin.trace] == expected_paths
             dns = (out / "DNS.log").read_text().splitlines() if (out / "DNS.log").exists() else []
             assert dns == ([f"{case}.example.test."] if case in names else ["docs.example.test."] if expected_paths else [])
@@ -336,18 +389,25 @@ read_source = "allow"
             else:
                 assert not Path(f"/proc/{int(pid_file.read_text())}").exists()
             worker = out / "peer.pid.worker"
-            if case in (*paths, *names):
+            if expected_case in (*paths, *names):
                 assert worker.is_file() and not Path(f"/proc/{int(worker.read_text())}").exists()
             else:
                 assert not worker.exists()
-        if case == "public":
+        passed = True
+        if case in PUBLIC_CASES:
             write_json(out / "EXCERPTS.json", model.public_excerpts)
-            write_json(out / "CITATIONS.json", json.loads(events[-1]["final_text"]))
-        write_json(out / "RESULT.json", {"passed": True, "case": case, "exit": status,
+            report = json.loads(events[-1]["final_text"])
+            write_json(out / "CITATIONS.json", {"citations": report["citations"]})
+            if case == "public-search":
+                write_json(out / "RESEARCH.json", report)
+                passed = not report["inaccessible_sources"]
+        write_json(out / "RESULT.json", {"passed": passed, "case": case, "exit": status,
                    "scripted_requests": len(model.trace), "upstream_model_requests": 0,
                    "cancel_exit_seconds": elapsed, "wall_seconds": wall_seconds,
-                   "origin_requests": len(origin.trace) if origin else 2,
+                   "origin_requests": len(origin.trace) if origin else
+                       (None if case in PUBLIC_CASES else 0),
                    "cli_pid": proc.pid})
+        return passed
     finally:
         if origin:
             origin.release.set()
@@ -366,13 +426,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--public", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--public", action="store_true")
+    mode.add_argument("--public-search", action="store_true")
     parser.add_argument("--helper", type=Path, default=Path(__file__).resolve().parents[1] / "extras/pinned_web.py")
     args = parser.parse_args()
     os.umask(0o077)
     root = args.output.resolve()
     root.mkdir(mode=0o700)
-    for case in (("public",) if args.public else ("read", "unknown", "url", "mixed", "special", "stall", "redirect",
+    for case in (("public-search",) if args.public_search else ("public",) if args.public else ("read", "read-search", "unknown", "url", "mixed", "special", "stall", "redirect",
                  "bad-type", "short", "bad-framing", "bad-encoding", "hidden-length", "chunk-space", "bare-cr",
                  "large", "bad-pin", "off", "hold")):
-        run(args.binary.resolve(strict=True), args.helper.resolve(strict=True), root / case, case)
+        if run(args.binary.resolve(strict=True), args.helper.resolve(strict=True), root / case, case) is False:
+            print("Public research qualification incomplete; see RESEARCH.json.", file=sys.stderr)
+            sys.exit(1)

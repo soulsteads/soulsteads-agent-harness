@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional stdio MCP peer for a fixed catalog of public UTF-8 documents."""
+"""Optional stdio MCP peer for discovery and reading of pinned public documents."""
 
 import codecs
 from hashlib import sha256
@@ -24,6 +24,13 @@ CONTENT_TYPE = re.compile(r'text/(?:plain|markdown|x-rst)[ \t]*(?:;[ \t]*charset
 # Older Python ipaddress tables class parts of these special-use ranges as global.
 SPECIAL_USE = (IPv4Network("192.0.0.0/24"), IPv4Network("192.88.99.0/24"))
 TOOL = "read_source"
+SEARCH_TOOL = "search_sources"
+MAX_QUERY = 128
+MAX_TERMS = 8
+DEFAULT_RESULTS = 5
+MAX_RESULTS = 10
+QUERY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_. -]{0,127}")
+QUERY_TERM = re.compile(r"[a-z0-9]+")
 
 
 class Refused(ValueError):
@@ -223,7 +230,69 @@ def invoke(params, sources, path, digest):
             child.stdout.close()
 
 
-def serve(path, digest):
+def search_sources(params, sources):
+    args = params.get("arguments")
+    if not isinstance(args, dict) or not {"query"} <= args.keys() <= {"query", "limit"}:
+        return error_result("search accepts only a query and optional result limit")
+    query = args["query"]
+    limit = args.get("limit", DEFAULT_RESULTS)
+    if (not isinstance(query, str) or len(query) > MAX_QUERY or not QUERY.fullmatch(query)
+            or type(limit) is not int or not 1 <= limit <= MAX_RESULTS):
+        return error_result("invalid catalog search query or result limit")
+    terms = sorted(set(QUERY_TERM.findall(query.lower())))
+    if not 1 <= len(terms) <= MAX_TERMS:
+        return error_result("catalog search requires 1 to 8 distinct terms")
+
+    ranked = []
+    for source_id, url in sources.items():
+        # Search only the operator catalog's ID and path, never page text.
+        # The host name is intentionally omitted (e.g. every result would
+        # match 'github'). Ranking and capped output are deterministic.
+        path = PUBLIC_URL.fullmatch(url)[2]
+        name = source_id.lower()
+        haystack = name + " " + path.lower()
+        if all(term in haystack for term in terms):
+            ranked.append((-sum(term in name for term in terms), source_id, url))
+    ranked.sort()
+    value = {
+        "kind": "pinned_source_search",
+        "scope": "operator_catalog",
+        "matches": len(ranked),
+        "truncated": len(ranked) > limit,
+        "results": [{"source_id": source_id, "url": url}
+                    for _, source_id, url in ranked[:limit]],
+    }
+    return {
+        "content": [{"type": "text", "text":
+                     "Pinned catalog results. These URLs are not citations until read."}],
+        "structuredContent": value,
+    }
+
+
+def tools_list(sources, search_enabled):
+    tools = [{
+        "name": TOOL, "description": "Read a bounded excerpt of an operator-pinned public text document.",
+        "inputSchema": {"type": "object", "properties": {
+            "source_id": {"type": "string", "enum": sorted(sources)}},
+            "required": ["source_id"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True},
+    }]
+    if search_enabled:
+        tools.append({
+            "name": SEARCH_TOOL,
+            "description": "Search only the operator-pinned source IDs and URL paths, without network access. "
+                           "Read a selected source before citing it. Not general web search.",
+            "inputSchema": {"type": "object", "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RESULTS,
+                          "default": DEFAULT_RESULTS}},
+                "required": ["query"], "additionalProperties": False},
+            "annotations": {"readOnlyHint": True},
+        })
+    return tools
+
+
+def serve(path, digest, search_enabled=False):
     sources = catalog(path, digest)
     incoming = sys.stdin.buffer
     while frame := incoming.readline(MAX_FRAME + 1):
@@ -240,15 +309,13 @@ def serve(path, digest):
         elif method == "ping":
             response["result"] = {}
         elif method == "tools/list":
-            response["result"] = {"tools": [{
-                "name": TOOL, "description": "Read a bounded excerpt of an operator-pinned public text document.",
-                "inputSchema": {"type": "object", "properties": {
-                    "source_id": {"type": "string", "enum": sorted(sources)}},
-                    "required": ["source_id"], "additionalProperties": False},
-                "annotations": {"readOnlyHint": True},
-            }]}
+            response["result"] = {"tools": tools_list(sources, search_enabled)}
         elif method == "tools/call" and isinstance(request.get("params"), dict):
-            response["result"] = invoke(request["params"], sources, path, digest)
+            params = request["params"]
+            if search_enabled and params.get("name") == SEARCH_TOOL:
+                response["result"] = search_sources(params, sources)
+            else:
+                response["result"] = invoke(params, sources, path, digest)
         else:
             response["error"] = {"code": -32601, "message": "Method not found"}
         print(json.dumps(response), flush=True)
@@ -258,10 +325,11 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--read":
         print(json.dumps(worker(*sys.argv[2:])))
         sys.exit(0)
-    if len(sys.argv) != 3:
-        sys.exit("usage: pinned_web.py /absolute/path/to/sources.json SHA256")
+    search_enabled = len(sys.argv) == 4 and sys.argv[3] == "--search"
+    if len(sys.argv) != 3 and not search_enabled:
+        sys.exit("usage: pinned_web.py /absolute/path/to/sources.json SHA256 [--search]")
     try:
-        serve(sys.argv[1], sys.argv[2])
+        serve(sys.argv[1], sys.argv[2], search_enabled)
     except (Refused, OSError, ValueError) as error:
         # Decode errors may contain fragments of external input. Keep stderr
         # useful for catalog validation without dumping arbitrary bytes.

@@ -637,6 +637,7 @@ fn coverage_does_not_infer_http_status_or_match_an_earlier_ordinal() {
         check_id: None,
         prompt_tokens: None,
         completion_tokens: None,
+        details: Default::default(),
         served_model: None,
     };
     let error = HarnessError::provider_at("send", "transport", "fixture");
@@ -660,6 +661,7 @@ fn coverage_does_not_infer_http_status_or_match_an_earlier_ordinal() {
         check_id: None,
         prompt_tokens: Some(0),
         completion_tokens: Some(0),
+        details: Default::default(),
         served_model: None,
     };
     let (coverage, by_run) =
@@ -686,6 +688,7 @@ fn run_usage_coverage_keeps_response_evidence_separate_from_an_unknown_tail() {
             check_id: check_id.map(str::to_owned),
             prompt_tokens,
             completion_tokens,
+            details: Default::default(),
             served_model: None,
         };
     let finished = |run_id: &str, status: &str, reason: Option<&str>| Record::RunFinished {
@@ -785,4 +788,50 @@ async fn a_compaction_that_hits_its_deadline_is_not_counted_as_unknown_usage() {
         reported["compaction_coverage"]["reservations_without_result"],
         0
     );
+}
+
+#[tokio::test]
+async fn reported_zero_optional_breakdown_is_distinct_from_missing_without_double_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first: Value = serde_json::from_str(&text_body("first")).unwrap();
+    first["usage"] = json!({
+        "prompt_tokens": 10, "completion_tokens": 20,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 4}
+    });
+    let mut third: Value = serde_json::from_str(&text_body("third")).unwrap();
+    third["usage"] = json!({
+        "prompt_tokens": 8, "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 3},
+        "completion_tokens_details": {"reasoning_tokens": 0}
+    });
+    let server = start(vec![
+        ok(first.to_string()),
+        text_used("unspecified", 5, 6),
+        ok(third.to_string()),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let (engine, _) = setup.engine();
+    let first = engine
+        .run(request(None, "first"), CancellationToken::new())
+        .await
+        .unwrap();
+    for task in ["second", "third"] {
+        engine
+            .run(
+                request(Some(&first.session_id), task),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let usage = usage_of(&setup, &first.session_id);
+    let details = &usage.worker.reported_breakdowns;
+    assert_eq!(usage.worker.requests, 3);
+    assert_eq!(details.cached_input_reported, 2);
+    assert_eq!(details.cached_input_tokens, 3);
+    assert_eq!(details.reasoning_output_reported, 2);
+    assert_eq!(details.reasoning_output_tokens, 4);
+    assert_eq!(usage.known_tokens(), 51);
 }

@@ -126,6 +126,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: A2aCmd,
     },
+    /// Read an exact session's durable goal state without inference or a Workboard request.
+    GoalStatus { session: String },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -138,12 +140,28 @@ enum Cmd {
         #[arg(long)]
         human: bool,
     },
+    /// Create a separate conversation from a stable source record. No tools,
+    /// provider requests, or workspace changes. Prints lineage as JSON.
+    Fork {
+        session: String,
+        /// One-based source journal record (inclusive). Defaults to the end.
+        #[arg(long)]
+        at_record: Option<usize>,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Page through recorded tool results and run endings (metadata-only JSON).
     Observe {
         session: String,
         /// Start at 0 or continue from this journal's next_offset.
         #[arg(long, default_value_t = 0)]
         from_offset: u64,
+        /// Emit a run-bound cursor and optionally resume from an earlier one.
+        #[arg(long, requires = "run_id", conflicts_with_all = ["from_offset", "event"])]
+        reconnectable: bool,
+        /// Cursor JSON from last reconnectable page (also needs --run).
+        #[arg(long, requires = "reconnectable")]
+        cursor: Option<String>,
         /// Filter by recorded event kind. Omit to include both kinds.
         #[arg(long, value_enum)]
         event: Option<ObservedEvent>,
@@ -302,6 +320,13 @@ enum A2aCmd {
     Receipts {
         /// Existing session ID for the configured agent.
         session: String,
+    },
+    /// Reconcile one independent send attempt from a stopped coordinator.
+    Reconcile {
+        /// Existing coordinator session ID; live coordinator sessions are refused.
+        session: String,
+        /// Exact local a2a_send attempt UUID from `a2a receipts`.
+        attempt: String,
     },
     /// Fetch one current task snapshot. Peer text in the JSON result is untrusted.
     GetTask {
@@ -626,6 +651,40 @@ async fn main() -> ExitCode {
             }
         }
         Cmd::A2a {
+            cmd: A2aCmd::Reconcile { session, attempt },
+        } => {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
+                }
+                signal_cancel.cancel();
+            });
+            match soulsteads_harness::a2a::reconcile_peer_task(
+                &loaded.config,
+                &home,
+                &session,
+                &attempt,
+                &cancel,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    println!("{}", json!(snapshot));
+                    ExitCode::from(if snapshot.peer_reported_completed() {
+                        0
+                    } else {
+                        6
+                    })
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
+        Cmd::A2a {
             cmd:
                 A2aCmd::GetTask {
                     peer,
@@ -693,6 +752,8 @@ async fn main() -> ExitCode {
         Cmd::Observe {
             session,
             from_offset,
+            reconnectable,
+            cursor,
             event,
             run_id,
             limit,
@@ -702,15 +763,79 @@ async fn main() -> ExitCode {
                 ObservedEvent::RunFinished => observation::Kind::RunFinished,
             });
             let store = SessionStore::new(&home, &loaded.config.agent.id);
-            match store
-                .observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
-                .and_then(|page| {
-                    serde_json::to_string(&page).map_err(|_| {
-                        HarnessError::Journal("could not encode observation page".into())
-                    })
-                }) {
+            let observed = if reconnectable {
+                let cursor = cursor
+                    .as_deref()
+                    .map(observation::Cursor::parse)
+                    .transpose();
+                cursor.and_then(|c| {
+                    store.observe_reconnectable(
+                        &session,
+                        run_id.as_deref().expect("clap requires --run"),
+                        limit,
+                        c.as_ref(),
+                    )
+                })
+            } else {
+                store.observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
+            };
+            match observed.and_then(|page| {
+                serde_json::to_string(&page)
+                    .map_err(|_| HarnessError::Journal("could not encode observation page".into()))
+            }) {
                 Ok(page) => {
                     println!("{page}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::Fork {
+            session,
+            at_record,
+            sel,
+        } => {
+            let workspace = match apply_selection(&mut loaded, &home, &sel) {
+                Ok(w) => w,
+                Err(e) => return fail(&e, true),
+            };
+            let engine = match soulsteads_harness::build_offline_engine(&loaded, &home, workspace) {
+                Ok(e) => e,
+                Err(e) => return fail(&e, true),
+            };
+            match engine.fork_session(&session, at_record) {
+                Ok((id, lineage)) => {
+                    println!(
+                        "{}",
+                        json!({"kind":"session_forked","session_id":id,
+                        "forked_from":lineage,"tools_replayed":false,"workspace_restored":false})
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::GoalStatus { session } => {
+            use soulsteads_harness::journal::{goals, Record};
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            let result = store.records_with_ts(&session).and_then(|records| {
+                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let ts = records.iter().rev().find_map(|(ts, record)| {
+                    matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
+                });
+                Ok(json!({
+                    "type": "durable_goal_status", "version": 1, "session_id": session,
+                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                    "last_readback_at_ms": ts,
+                }))
+            });
+            match result {
+                Ok(snapshot) => {
+                    println!("{snapshot}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
@@ -753,6 +878,10 @@ async fn main() -> ExitCode {
                                 &store.loose_state(Some(&session))
                             )
                         );
+                        if let Some(fork) = &st.forked_from {
+                            println!("forked from {} at record {} (no tools replayed or workspace restored)",
+                                fork.parent_session_id, fork.parent_record);
+                        }
                         for m in &st.messages {
                             if let soulsteads_harness::provider::Message::UserImages {
                                 images,
@@ -846,6 +975,7 @@ async fn main() -> ExitCode {
                         "{}",
                         json!({"agent_id": st.agent_id, "session_id": st.session_id, "provider": st.provider, "model": st.model, "records": st.records,
                                "status": runs.last().map_or("no_runs", |r| r.status),
+                               "forked_from": st.forked_from,
                                "runs": runs.iter().map(|r| json!({"run_id": r.run_id, "status": r.status, "engine_status": r.engine_status, "reason": r.reason,
                                    "legacy_no_admission_record": r.legacy_no_admission_record, "unknown_effect_attempts": r.unknown_effect_attempts, "tool_results": r.tool_results,
                                    "tool_outcomes": r.tool_outcomes, "provider_failure": r.provider_failure, "context_limit": r.context_limit,
