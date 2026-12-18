@@ -1,5 +1,10 @@
 //! Operator-only readiness check for one explicitly pinned OAuth resource.
-//! No token handling, sign-in, automatic redirects, or MCP tool operations.
+//! No automatic redirects, credential persistence, or MCP tool operations.
+mod code;
+mod introspection;
+mod lifecycle;
+mod vault;
+pub use lifecycle::{Action as CredentialAction, Options as CredentialOptions};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, path::Path, time::Duration};
@@ -17,6 +22,8 @@ struct Pins {
     token_endpoint: String,
     revocation_endpoint: String,
     scopes: Vec<String>,
+    introspection: Option<introspection::IntrospectionPins>,
+    probe_tool: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +43,9 @@ struct IssuerMetadata {
     code_challenge_methods_supported: Vec<String>,
     response_types_supported: Vec<String>,
     grant_types_supported: Vec<String>,
+    introspection_endpoint: Option<String>,
+    authorization_response_iss_parameter_supported: Option<bool>,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +54,12 @@ pub struct Qualification {
     pub issuer_metadata_verified: bool,
     pub sign_in_tested: bool,
     pub tools_dispatched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_binding_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_code_verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_action: Option<&'static str>,
 }
 
 fn refused(reason: &str) -> io::Error {
@@ -140,7 +156,111 @@ pub async fn qualify(
     ca: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> io::Result<Qualification> {
-    let config_bytes = bounded_file(config, MAX_METADATA)?;
+    qualify_with_binding(config, ca, None, cancel).await
+}
+
+/// Optionally attest the binding of a token already obtained by the operator.
+/// Credential files are input-only; neither token is persisted or returned.
+pub async fn qualify_with_binding(
+    config: &Path,
+    ca: Option<&Path>,
+    token_paths: Option<(&Path, &Path)>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> io::Result<Qualification> {
+    qualify_internal(
+        config,
+        ca,
+        token_paths,
+        None,
+        None,
+        None,
+        cancel,
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// Qualify an operator-mediated public-client authorization code with S256,
+/// attesting the resulting access token before reporting success. The link
+/// callback is operator-facing only and receives no token or authorization code.
+pub async fn qualify_authorization_code(
+    config: &Path,
+    ca: Option<&Path>,
+    issuer_credential: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    publish_link: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<Qualification> {
+    qualify_internal(
+        config,
+        ca,
+        None,
+        Some(issuer_credential),
+        None,
+        None,
+        cancel,
+        publish_link,
+    )
+    .await
+}
+
+/// Explicit encrypted credential action for one pinned issuer, account and resource.
+pub async fn qualify_credential_lifecycle(
+    config: &Path,
+    ca: &Path,
+    opts: &CredentialOptions<'_>,
+    cancel: &tokio_util::sync::CancellationToken,
+    publish_link: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<Qualification> {
+    if matches!(&opts.action, CredentialAction::Revoke) {
+        let slot = vault::LockedSlot::open(opts.home, opts.slot)?;
+        let pins = bounded_file(config, MAX_METADATA).ok();
+        let ca_bytes = bounded_file(ca, 1024 * 1024).ok();
+        let bytes = pins.as_deref().zip(ca_bytes.as_deref());
+        let (_slot, tokens) = slot.read_then_retire(opts.key_file, bytes)?;
+        let unconfirmed =
+            || refused("local credential cleared; issuer revocation could not be confirmed");
+        let (pins, ca_bytes) = bytes.ok_or_else(unconfirmed)?;
+        let tokens = tokens.ok_or_else(unconfirmed)?;
+        return qualify_internal(
+            config,
+            Some(ca),
+            None,
+            None,
+            Some(opts),
+            Some((pins, ca_bytes, &tokens)),
+            cancel,
+            publish_link,
+        )
+        .await
+        .map_err(|_| unconfirmed());
+    }
+    qualify_internal(
+        config,
+        Some(ca),
+        None,
+        None,
+        Some(opts),
+        None,
+        cancel,
+        publish_link,
+    )
+    .await
+}
+
+async fn qualify_internal(
+    config: &Path,
+    ca: Option<&Path>,
+    token_paths: Option<(&Path, &Path)>,
+    authorization_credential: Option<&Path>,
+    credential_options: Option<&CredentialOptions<'_>>,
+    retirement: Option<(&[u8], &[u8], &vault::Credentials)>,
+    cancel: &tokio_util::sync::CancellationToken,
+    publish_link: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<Qualification> {
+    let config_bytes = match retirement {
+        Some((pins, _, _)) => pins.to_vec(),
+        None => bounded_file(config, MAX_METADATA)?,
+    };
     let raw = std::str::from_utf8(&config_bytes).map_err(|_| refused("pins file must be UTF-8"))?;
     let pins: Pins = toml::from_str(raw).map_err(|_| refused("invalid pins file"))?;
 
@@ -165,6 +285,23 @@ pub async fn qualify(
             ));
         }
     }
+    let introspection = if let Some(binding) = &pins.introspection {
+        let endpoint = pinned(&binding.endpoint)?;
+        if endpoint.origin() != issuer.origin() || !binding.valid() {
+            return Err(refused("invalid issuer introspection pins"));
+        }
+        Some((endpoint, binding))
+    } else {
+        if token_paths.is_some()
+            || authorization_credential.is_some()
+            || credential_options.is_some()
+        {
+            return Err(refused(
+                "token binding requires explicit introspection pins",
+            ));
+        }
+        None
+    };
     let scopes: BTreeSet<_> = pins.scopes.iter().collect();
     if scopes.is_empty()
         || scopes.len() > 32
@@ -182,18 +319,25 @@ pub async fn qualify(
     crate::tls::ensure_provider();
     let mut builder = Client::builder()
         .no_proxy()
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(0)
         .https_only(true);
+    let mut ca_bytes = None;
     if let Some(ca) = ca {
-        let pem =
-            bounded_file(ca, 1024 * 1024).map_err(|_| refused("invalid pinned TLS CA file"))?;
+        let pem = match retirement {
+            Some((_, trust, _)) => trust.to_vec(),
+            None => {
+                bounded_file(ca, 1024 * 1024).map_err(|_| refused("invalid pinned TLS CA file"))?
+            }
+        };
         let certs = reqwest::Certificate::from_pem_bundle(&pem)
             .ok()
             .filter(|list| !list.is_empty())
             .ok_or_else(|| refused("invalid pinned TLS CA file"))?;
         builder = builder.tls_certs_only(certs);
+        ca_bytes = Some(pem);
     }
     let client = builder
         .build()
@@ -240,10 +384,91 @@ pub async fn qualify(
         ));
     }
 
+    let mut token_binding_verified = None;
+    let mut authorization_code_verified = None;
+    let mut credential_action = None;
+    let mut tools_dispatched = false;
+    if let Some((endpoint, binding)) = introspection {
+        if a.introspection_endpoint.as_ref() != Some(&binding.endpoint) {
+            return Err(refused(
+                "issuer introspection endpoint differs from the operator pin",
+            ));
+        }
+        if let Some(opts) = credential_options {
+            if a.token_endpoint_auth_methods_supported
+                .as_ref()
+                .is_none_or(|methods| !contains(methods, "none"))
+            {
+                return Err(refused(
+                    "issuer must advertise public-client token exchange",
+                ));
+            }
+            if matches!(opts.action, CredentialAction::Enroll)
+                && a.authorization_response_iss_parameter_supported != Some(true)
+            {
+                return Err(refused(
+                    "issuer must advertise RFC 9207 callback issuer identification",
+                ));
+            }
+            if let Some((_, _, tokens)) = retirement {
+                lifecycle::revoke_retired(&client, &pins, binding, tokens, cancel).await?;
+                credential_action = Some("revoked");
+            } else {
+                let ca = ca_bytes.as_deref().ok_or_else(|| {
+                    refused("encrypted credential actions require a pinned CA file")
+                })?;
+                let vault =
+                    vault::Vault::open(opts.home, opts.slot, opts.key_file, &config_bytes, ca)?;
+                let (outcome, called) = lifecycle::run(
+                    &client,
+                    &pins,
+                    (endpoint, binding),
+                    opts,
+                    &vault,
+                    cancel,
+                    publish_link,
+                )
+                .await?;
+                credential_action = Some(outcome);
+                tools_dispatched = called;
+                token_binding_verified = Some(true);
+                if outcome == "enrolled" {
+                    authorization_code_verified = Some(true);
+                }
+            }
+        } else if let Some(paths) = token_paths {
+            introspection::check(&client, endpoint, &pins, binding, paths, cancel).await?;
+            token_binding_verified = Some(true);
+        } else if let Some(credential) = authorization_credential {
+            if a.authorization_response_iss_parameter_supported != Some(true)
+                || a.token_endpoint_auth_methods_supported
+                    .as_ref()
+                    .is_none_or(|methods| !contains(methods, "none"))
+            {
+                return Err(refused("issuer must advertise RFC 9207 callback issuer and public-client token exchange"));
+            }
+            code::check(
+                &client,
+                &pins,
+                binding,
+                endpoint,
+                credential,
+                cancel,
+                publish_link,
+            )
+            .await?;
+            token_binding_verified = Some(true);
+            authorization_code_verified = Some(true);
+        }
+    }
+
     Ok(Qualification {
         resource_metadata_verified: true,
         issuer_metadata_verified: true,
-        sign_in_tested: false,
-        tools_dispatched: false,
+        sign_in_tested: authorization_code_verified.is_some(),
+        tools_dispatched,
+        token_binding_verified,
+        authorization_code_verified,
+        credential_action,
     })
 }

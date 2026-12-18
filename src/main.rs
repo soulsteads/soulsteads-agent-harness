@@ -52,6 +52,14 @@ enum ObservedEvent {
     RunFinished,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OAuthCredentialCommand {
+    Enroll,
+    Refresh,
+    Revoke,
+    Probe,
+}
+
 #[derive(Subcommand)]
 enum WorkspaceCheckpointCmd {
     /// Capture existing files; does not include Git history or remote effects.
@@ -78,7 +86,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkspaceCheckpointCmd,
     },
-    /// Verify pinned MCP OAuth discovery metadata, without sign-in or tool calls.
+    /// Check pinned MCP OAuth metadata and optionally an existing token binding.
     McpOauthQualify {
         /// TOML file with the exact operator-approved URLs and scopes.
         #[arg(long)]
@@ -86,6 +94,29 @@ enum Cmd {
         /// Optional dedicated certificate authority for both HTTPS metadata origins.
         #[arg(long)]
         ca_file: Option<PathBuf>,
+        /// Owner-only file containing an access token already obtained from this issuer.
+        #[arg(long, requires = "introspection_bearer_file")]
+        access_token_file: Option<PathBuf>,
+        /// Owner-only file with a separate credential for the issuer introspection endpoint.
+        #[arg(long)]
+        introspection_bearer_file: Option<PathBuf>,
+        /// Open an authorization transaction; manually visit the displayed issuer link.
+        #[arg(
+            long,
+            requires = "introspection_bearer_file",
+            conflicts_with = "access_token_file"
+        )]
+        authorize: bool,
+        /// Explicitly manage one private encrypted slot (never used by automatic routes).
+        #[arg(long, value_enum, conflicts_with_all = ["authorize", "access_token_file"], requires_all = ["credential_slot", "vault_key_file", "introspection_bearer_file", "ca_file"])]
+        credential_action: Option<OAuthCredentialCommand>,
+        #[arg(long, requires = "credential_action")]
+        credential_slot: Option<String>,
+        #[arg(long, requires = "credential_action")]
+        vault_key_file: Option<PathBuf>,
+        /// Exact separately pinned closed-world read-only tool. No input arguments.
+        #[arg(long, requires = "credential_action")]
+        probe_tool: Option<String>,
     },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
@@ -520,7 +551,18 @@ async fn main() -> ExitCode {
             }
         };
     }
-    if let Cmd::McpOauthQualify { pins, ca_file } = &cli.cmd {
+    if let Cmd::McpOauthQualify {
+        pins,
+        ca_file,
+        access_token_file,
+        introspection_bearer_file,
+        authorize,
+        credential_action,
+        credential_slot,
+        vault_key_file,
+        probe_tool,
+    } = &cli.cmd
+    {
         let cancel = CancellationToken::new();
         let signal = cancel.clone();
         let watch = tokio::spawn(async move {
@@ -528,8 +570,71 @@ async fn main() -> ExitCode {
                 signal.cancel();
             }
         });
-        let result =
-            soulsteads_harness::mcp_oauth::qualify(pins, ca_file.as_deref(), &cancel).await;
+        let publish_link = |url: &str| {
+            use std::io::Write;
+            let mut stderr = std::io::stderr().lock();
+            writeln!(
+                stderr,
+                "Open this pinned issuer authorization link locally:\n{url}"
+            )?;
+            stderr.flush()
+        };
+        let result = if let Some(action) = credential_action {
+            use soulsteads_harness::mcp_oauth::{CredentialAction, CredentialOptions};
+            let action = match (action, probe_tool.as_deref()) {
+                (OAuthCredentialCommand::Enroll, None) => Ok(CredentialAction::Enroll),
+                (OAuthCredentialCommand::Refresh, None) => Ok(CredentialAction::Refresh),
+                (OAuthCredentialCommand::Revoke, None) => Ok(CredentialAction::Revoke),
+                (OAuthCredentialCommand::Probe, Some(tool)) => Ok(CredentialAction::Probe { tool }),
+                _ => Err(std::io::Error::other("only a probe requires --probe-tool")),
+            };
+            match action {
+                Ok(action) => {
+                    soulsteads_harness::mcp_oauth::qualify_credential_lifecycle(
+                        pins,
+                        ca_file.as_deref().expect("Clap requires pinned CA"),
+                        &CredentialOptions {
+                            home: &home,
+                            slot: credential_slot.as_deref().expect("Clap requires slot"),
+                            key_file: vault_key_file.as_deref().expect("Clap requires key file"),
+                            issuer_credential: introspection_bearer_file
+                                .as_deref()
+                                .expect("Clap requires issuer credential"),
+                            action,
+                        },
+                        &cancel,
+                        publish_link,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else if *authorize {
+            soulsteads_harness::mcp_oauth::qualify_authorization_code(
+                pins,
+                ca_file.as_deref(),
+                introspection_bearer_file
+                    .as_deref()
+                    .expect("Clap requires issuer credential"),
+                &cancel,
+                publish_link,
+            )
+            .await
+        } else if introspection_bearer_file.is_some() && access_token_file.is_none() {
+            Err(std::io::Error::other(
+                "--introspection-bearer-file requires --access-token-file or --authorize",
+            ))
+        } else {
+            soulsteads_harness::mcp_oauth::qualify_with_binding(
+                pins,
+                ca_file.as_deref(),
+                access_token_file
+                    .as_deref()
+                    .zip(introspection_bearer_file.as_deref()),
+                &cancel,
+            )
+            .await
+        };
         watch.abort();
         return match result {
             Ok(summary) => {
