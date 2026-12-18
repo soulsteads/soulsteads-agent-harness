@@ -564,6 +564,11 @@ async fn read_sse_inner(
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
             usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+            usage.details = super::UsageDetails::from_wire(
+                u,
+                "prompt_tokens_details",
+                "completion_tokens_details",
+            );
         }
         let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return Ok(false);
@@ -1159,6 +1164,13 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             .and_then(Value::as_str)
             .map(str::to_string),
         usage: Usage {
+            details: usage.map_or_else(Default::default, |u| {
+                super::UsageDetails::from_wire(
+                    u,
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                )
+            }),
             prompt_tokens: usage
                 .and_then(|u| u.get("prompt_tokens"))
                 .and_then(Value::as_u64),

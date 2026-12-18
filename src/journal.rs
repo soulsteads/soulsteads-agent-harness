@@ -200,6 +200,11 @@ pub enum Record {
         check_id: Option<String>,
         prompt_tokens: Option<u64>,
         completion_tokens: Option<u64>,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::provider::UsageDetails::is_empty"
+        )]
+        details: crate::provider::UsageDetails,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         served_model: Option<String>,
     },

@@ -635,8 +635,14 @@ max_model_response_bytes = {1024 if case in {"oversize", "sse-limit", "sse-trail
                 shown = command("show", "show", journal.stem, with_key=False)
                 assert shown.returncode == 0 and journal.read_bytes() == before, shown
                 usage = json.loads(shown.stdout)["usage"]["worker"]
-                assert usage == {"requests": 3, "prompt_tokens": 17, "completion_tokens": 11,
-                                 "unknown_requests": 2}
+                assert usage == {
+                    "requests": 3, "prompt_tokens": 17, "completion_tokens": 11,
+                    "unknown_requests": 2,
+                    "reported_breakdowns": {
+                        "cached_input_tokens": 5, "cached_input_reported": 1,
+                        "reasoning_output_tokens": 0, "reasoning_output_reported": 0,
+                    },
+                }
                 preview = command("preview", "context", "preview", "--session", journal.stem,
                                   "Offline inspection.", with_key=False)
                 assert preview.returncode == 0 and journal.read_bytes() == before, preview

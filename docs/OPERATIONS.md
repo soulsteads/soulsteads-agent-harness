@@ -267,6 +267,14 @@ threshold for recorded prompt and completion tokens across the session,
 including prior runs, checker, compaction and delegated work. The next model
 request is refused when recorded usage reaches the threshold or the harness
 cannot verify it. An admitted response can cross the threshold and finish.
+
+The session usage view can also show provider-reported cached input and
+reasoning output for decoded worker/checker responses. Each optional total
+has a separate reporting count, so a reported zero differs from missing
+data. These are breakdowns of input and output, not additional tokens; they
+do not change the session token ceiling, estimate billing, or count
+unreported work. Compaction and delegated-child breakdowns are not included.
+
 `limits.retry_interrupted_stream = true` permits one retry per run when a
 stream is cut short. The harness resends the same model request without
 replaying any tools, counts the retry against `max_turns`, and keeps the

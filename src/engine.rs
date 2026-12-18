@@ -1905,6 +1905,7 @@ impl Engine {
                             check_id: None,
                             prompt_tokens: resp.usage.prompt_tokens,
                             completion_tokens: resp.usage.completion_tokens,
+                            details: resp.usage.details,
                             served_model: resp.served_model.clone(),
                         };
                         let response_event = Event::ModelResponse {
@@ -3070,6 +3071,7 @@ impl Engine {
                 check_id: Some(check_id.to_string()),
                 prompt_tokens: resp.usage.prompt_tokens,
                 completion_tokens: resp.usage.completion_tokens,
+                details: resp.usage.details,
                 served_model: resp.served_model.clone(),
             };
             if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
