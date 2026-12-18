@@ -1669,7 +1669,8 @@ impl Engine {
         let stream_recovery = limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
-            && self.provider.capabilities().streaming;
+            && self.provider.capabilities().streaming
+            && self.provider.allows_interrupted_stream_retry();
         let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
@@ -1681,6 +1682,7 @@ impl Engine {
             // Admission is pinned to the exact outbound definition subset per
             // request, not whichever selectors have run since its response.
             let mut offered = BTreeSet::new();
+            let mut working_run = crate::provider::WorkingRun::new();
             let outcome = 'run: loop {
                 match driver.next().await? {
                     Callback::Model => {
@@ -1746,7 +1748,7 @@ impl Engine {
                         } = prepare_request(
                             &self.system_prompt,
                             &state.messages,
-                            limits.max_context_bytes,
+                            working_run.message_budget(limits.max_context_bytes),
                             turns,
                             semantic_compaction.is_some(),
                             skill.as_deref(),
@@ -1892,7 +1894,7 @@ impl Engine {
                                             status: "started".into(),
                                         })?;
                                     }
-                                    let response = self.provider.complete_streaming(&mreq, &on_text).await;
+                                    let response = self.provider.complete_working(&mreq, &on_text, &mut working_run).await;
                                     if let Some(b) = &budget {
                                         b.append(&Record::ProviderDispatch {
                                             session_id: ctx.session_id.clone(),
