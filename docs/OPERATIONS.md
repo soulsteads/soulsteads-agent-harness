@@ -374,6 +374,24 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
 
 ### Reconnect to one run's recorded status
 
+For a terminal view of one exact run, use `watch SESSION --run RUN`.
+Add `--wait-secs 15` to poll for new recorded tool results or a terminal
+record. This is a bounded local reader, not a second runner. It displays
+recorded status, timestamps, attempt IDs and whether a tool result was
+truncated; it never shows task text, tool arguments, tool output, or a model's
+reasoning. An empty or caught-up view does not mean the selected run is still
+active, waiting for approval, or stopped. Durable goal waiting and child
+progress are not shown by this view.
+
+To reconnect, pass the last printed JSON to `--cursor 'JSON'` for the same
+agent, session and run. A replaced journal expires it. On a terminal record
+the watch stops without advancing the last reconnect cursor past that record,
+so a disconnected reader can see it again. Ctrl-C or closing the watcher
+only stops observation. Return to the run's owning CLI or authenticated
+editor/peer client for cancellation or approvals; the reconnect cursor
+cannot grant either. Use the existing `steer` flow separately for active
+session corrections after you verify the intended session is still current.
+
 Use `observe SESSION --run RUN --reconnectable` for metadata-only pages.
 Pass the returned `next_cursor` JSON back unchanged as `--cursor` on the
 same command. After reaching the end, the same cursor can be polled while
