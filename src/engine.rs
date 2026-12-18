@@ -2125,6 +2125,7 @@ impl Engine {
                                     Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage}))).await?;
                             }
                         };
+                        let mut router_retry_available = true;
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
@@ -2164,7 +2165,9 @@ impl Engine {
                                             status: "started".into(),
                                         })?;
                                     }
-                                    let response = self.provider.complete_working(&mreq, &on_text, &mut working_run).await;
+                                    let (response, delay) = crate::provider::capture_router_admission_delay(
+                                        self.provider.complete_working(&mreq, &on_text, &mut working_run),
+                                    ).await;
                                     if let Some(b) = &budget {
                                         b.append(&Record::ProviderDispatch {
                                             session_id: ctx.session_id.clone(),
@@ -2173,7 +2176,7 @@ impl Engine {
                                             status: "returned".into(),
                                         })?;
                                     }
-                                    response
+                                    Ok::<_, HarnessError>((response, delay))
                                 },
                                 &cancel,
                                 deadline,
@@ -2193,7 +2196,30 @@ impl Engine {
                                         None,
                                     ).await?
                                 }
-                                Ok(Err(e)) => {
+                                Ok(Ok((Err(HarnessError::Provider { kind: crate::error::ROUTER_ADMISSION_RATE_LIMIT, .. }), Some(delay))))
+                                    if router_retry_available && delay < deadline.saturating_duration_since(Instant::now()) =>
+                                {
+                                    // Retry only a marked pre-dispatch rejection, with the exact
+                                    // same request. The next loop iteration reserves and journals
+                                    // a separate model attempt; tools are never replayed here.
+                                    router_retry_available = false;
+                                    if let Err(stop) = guarded(tokio::time::sleep(delay), &cancel, deadline).await {
+                                        drop(slot);
+                                        break 'run self.finish(&mut ctx, &run_id, stop_status(stop),
+                                            Some(stop_reason(stop)), None, turns, used, None).await?;
+                                    }
+                                    if let Some(b) = &budget {
+                                        if !b.charge("request", &ctx.session_id, &run_id)? {
+                                            drop(slot);
+                                            break 'run self.finish(
+                                                &mut ctx, &run_id, RunStatus::LimitExceeded,
+                                                Some("shared_request_limit".into()), None, turns, used, None,
+                                            ).await?;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Ok(Err(e)) | Ok(Ok((Err(e), _))) => {
                                     if stream_retry_available && !limits.turn_limit_reached(turns) {
                                         if let HarnessError::Provider { kind: "transport", facts: Some(facts), .. } = &e {
                                             if matches!(facts.stage, "stream_read" | "stream_incomplete") {
@@ -2283,7 +2309,7 @@ impl Engine {
                                         Some(e.to_json()),
                                     ).await?;
                                 }
-                                Ok(Ok(r)) => {
+                                Ok(Ok((Ok(r), _))) => {
                                     let text = buffered_text.into_inner().unwrap();
                                     if !text.is_empty() && !matches!(r.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
                                         ctx.emit(Event::AssistantDelta { text });
