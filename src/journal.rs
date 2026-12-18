@@ -18,6 +18,7 @@
 //! newline-terminated line or complete JSON value that cannot be decoded as a
 //! record is corruption. The journal is left untouched and the session refused.
 
+pub mod cancel_control;
 pub mod children;
 pub mod compaction;
 pub mod consumer;
@@ -336,6 +337,10 @@ pub enum Record {
     /// interrupted work reconciled. Written before anything of the run runs.
     /// Absent in journals written before M6a (legacy; see [`derive_runs`]).
     RunAdmitted {
+        run_id: String,
+    },
+    /// The operator opted this exact run into local cooperative cancellation.
+    RunControlEnabled {
         run_id: String,
     },
     /// The run is about to make its first model request (written after
@@ -1578,6 +1583,7 @@ fn apply(
         | Record::GoalReserved { .. }
         | Record::GoalDisposition { .. }
         | Record::ProviderDispatch { .. }
+        | Record::RunControlEnabled { .. }
         | Record::GroupState { .. }
         | Record::DelegationEnvelope { .. }
         | Record::DelegationCharge { .. }
