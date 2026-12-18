@@ -1,0 +1,325 @@
+//! Real coordinator CLI restart, controlled model, and a separate loopback peer.
+mod common;
+use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
+use common::*;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+    sync::Notify,
+};
+
+const TOKEN: &str = "synthetic-recovery-key-local-only";
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Peer {
+    address: std::net::SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    notify_on_send: Arc<Notify>,
+    change_context: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn peer(hold_ack: bool) -> Peer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let wait = Arc::new(Notify::new());
+    let change_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (requests, notify, context) = (seen.clone(), wait.clone(), change_context.clone());
+    let app = Router::new().route("/a2a", post(move |headers: HeaderMap, body: Bytes| {
+        let (requests, notify, context) = (requests.clone(), notify.clone(), context.clone());
+        async move {
+            assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+            let rpc: Value = serde_json::from_slice(&body).unwrap();
+            let method = rpc["method"].as_str().unwrap();
+            requests.lock().unwrap().push(method.into());
+            let mut task = json!({"id":"test-task","contextId":"stable-context","status":{"state":"TASK_STATE_WORKING"}});
+            let result = match method {
+                "SendMessage" => {
+                    notify.notify_one();
+                    assert_eq!(rpc["params"]["configuration"]["returnImmediately"], true);
+                    if hold_ack {
+                        std::future::pending::<()>().await;
+                    }
+                    json!({"task":task})
+                }
+                "GetTask" => {
+                    assert_eq!(rpc["params"]["id"], "test-task");
+                    if context.load(std::sync::atomic::Ordering::Relaxed) {
+                        task["contextId"] = "wrong-context".into();
+                    }
+                    task["status"]["state"] = "TASK_STATE_COMPLETED".into();
+                    task["artifacts"] = json!([{"artifactId":"report", "parts":[{"text":"Independent peer report."}]}]);
+                    task
+                }
+                _ => panic!("unexpected method {method}"),
+            };
+            ([("content-type","application/json")], json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}).to_string())
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Peer {
+        address,
+        seen,
+        notify_on_send: wait,
+        change_context,
+    }
+}
+
+fn config(
+    dir: &Path,
+    model: &FakeServer,
+    address: std::net::SocketAddr,
+    tools: &[&str],
+    approval: &str,
+) -> PathBuf {
+    let mut setup = Setup::new(dir, &model.url);
+    let extra =
+        format!("[a2a_peers.reviewer]\naddress = '{address}'\ntoken_env = 'RECOVERY_PEER_TOKEN'\n");
+    setup.extra_toml = &extra;
+    setup.tools = tools;
+    setup.grants_extra = approval;
+    let file = dir.join("agent.toml");
+    std::fs::write(&file, setup.toml()).unwrap();
+    file
+}
+
+fn cli(dir: &Path, cfg: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+    command.args([
+        "--config",
+        cfg.to_str().unwrap(),
+        "--home",
+        dir.join("home").to_str().unwrap(),
+    ]);
+    command.env("RECOVERY_PEER_TOKEN", TOKEN);
+    command
+}
+
+fn model_schedule() -> Vec<Step> {
+    vec![
+        ok(calls_body(&[(
+            "send-review",
+            "a2a_send",
+            r#"{"peer":"reviewer","brief":"Review the local fixture only.","return_immediately":true}"#,
+        )])),
+        ok(text_body("The peer is independent.")),
+    ]
+}
+
+async fn coordinator(dir: &Path, cfg: &Path) -> (Child, String) {
+    let mut child = cli(dir, cfg)
+        .args([
+            "run",
+            "--approve-ask",
+            "Ask the independent peer to review this fixture.",
+        ])
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let first = tokio::time::timeout(ACK_TIMEOUT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let value: Value = serde_json::from_str(&first).unwrap();
+    let session = value["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no session: {first}"))
+        .to_owned();
+    tokio::spawn(async move { while matches!(lines.next_line().await, Ok(Some(_))) {} });
+    (child, session)
+}
+
+async fn receipt(dir: &Path, cfg: &Path, session: &str) -> Value {
+    let output = cli(dir, cfg)
+        .args(["a2a", "receipts", session])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    value["attempts"][0].clone()
+}
+
+async fn reconcile(dir: &Path, cfg: &Path, session: &str, attempt: &str) -> (bool, Value) {
+    let output = cli(dir, cfg)
+        .args(["a2a", "reconcile", session, attempt])
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains(TOKEN) && !text.contains("stable-context"));
+    (
+        output.status.success(),
+        serde_json::from_str(&text)
+            .unwrap_or_else(|_| panic!("{text}; stderr={:?}", output.stderr)),
+    )
+}
+
+fn assert_reason(result: (bool, Value), reason: &str) {
+    assert!(!result.0, "{:?}", result.1);
+    assert!(
+        result.1["message"].as_str().unwrap().contains(reason),
+        "{:?}",
+        result.1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let grants = ["a2a_send", "a2a_get_task"];
+    let cfg = config(dir.path(), &model, peer.address, &grants, "");
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = receipt(dir.path(), &cfg, &session).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    assert_eq!(sent["task_id"], "test-task");
+    assert_reason(
+        reconcile(dir.path(), &cfg, &session, attempt).await,
+        "locked",
+    );
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    let journal = dir
+        .path()
+        .join("home/agents/tester/sessions")
+        .join(format!("{session}.jsonl"));
+    let lock = journal.with_extension("lock");
+    let before_journal = std::fs::read(&journal).unwrap();
+    let before_lock = std::fs::read(&lock).unwrap();
+    let (success, result) = reconcile(dir.path(), &cfg, &session, attempt).await;
+    assert!(success, "{result}");
+    assert_eq!(result["task_id"], "test-task");
+    assert_eq!(result["run_id"], sent["run_id"]);
+    assert_eq!(result["receipt_sha256"], sent["result"]["record_sha256"]);
+    assert_eq!(
+        result["observation"]["untrusted_peer_text"],
+        "Independent peer report."
+    );
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(std::fs::read(&journal).unwrap(), before_journal);
+    assert_eq!(std::fs::read(&lock).unwrap(), before_lock);
+
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let changed = config(dir.path(), &model, other.local_addr().unwrap(), &grants, "");
+    assert_reason(
+        reconcile(dir.path(), &changed, &session, attempt).await,
+        "peer_changed",
+    );
+    let revoked = config(dir.path(), &model, peer.address, &["a2a_send"], "");
+    assert_reason(
+        reconcile(dir.path(), &revoked, &session, attempt).await,
+        "grant_revoked",
+    );
+    let needs_approval = config(
+        dir.path(),
+        &model,
+        peer.address,
+        &grants,
+        "approval = { a2a_get_task = 'ask' }",
+    );
+    assert_reason(
+        reconcile(dir.path(), &needs_approval, &session, attempt).await,
+        "read_permission_required",
+    );
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+
+    let cfg = config(dir.path(), &model, peer.address, &grants, "");
+    peer.change_context
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_reason(
+        reconcile(dir.path(), &cfg, &session, attempt).await,
+        "peer_context_changed",
+    );
+    assert_eq!(
+        *peer.seen.lock().unwrap(),
+        ["SendMessage", "GetTask", "GetTask"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(true).await;
+    let model = start(model_schedule()).await;
+    let cfg = config(
+        dir.path(),
+        &model,
+        peer.address,
+        &["a2a_send", "a2a_get_task"],
+        "",
+    );
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, peer.notify_on_send.notified())
+        .await
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    let sent = receipt(dir.path(), &cfg, &session).await;
+    assert_eq!(sent["outcome"], "unknown");
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    assert_reason(
+        reconcile(dir.path(), &cfg, &session, attempt).await,
+        "dispatch_unknown",
+    );
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_parent_refuses_recovery_even_with_a_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = config(
+        dir.path(),
+        &model,
+        peer.address,
+        &["a2a_send", "a2a_get_task"],
+        "",
+    );
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = receipt(dir.path(), &cfg, &session).await["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pid = child.id().unwrap().to_string();
+    assert!(std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        tokio::time::timeout(ACK_TIMEOUT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(4)
+    );
+    assert_reason(
+        reconcile(dir.path(), &cfg, &session, &attempt).await,
+        "parent_cancelled",
+    );
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+}
