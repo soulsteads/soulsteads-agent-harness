@@ -165,6 +165,8 @@ struct RunInputs {
     skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// Protocol-only projection; never present on CLI/ACP runs.
+    a2a_user_message: Option<crate::journal::A2aUserMessage>,
 }
 
 #[derive(Clone)]
@@ -1083,6 +1085,7 @@ impl Engine {
                 images: vec![],
                 skill: Some(skill),
                 deadline: Some(deadline),
+                ..RunInputs::default()
             },
         )
         .await
@@ -1172,6 +1175,27 @@ impl Engine {
             .await
     }
 
+    pub(crate) async fn run_a2a_without_auto_compaction(
+        &self,
+        req: RunRequest,
+        metadata: crate::journal::A2aUserMessage,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine
+            .run_owned(
+                req,
+                cancel,
+                None,
+                RunInputs {
+                    a2a_user_message: Some(metadata),
+                    ..RunInputs::default()
+                },
+            )
+            .await
+    }
+
     /// Offline diagnostic of the same native retrieval tools. No repair,
     /// acknowledgement, approval override, provider or journal mutation.
     pub async fn inspect_evidence(
@@ -1237,6 +1261,33 @@ impl Engine {
             .await
     }
 
+    pub(crate) async fn run_a2a_new_session(
+        &self,
+        session_id: String,
+        req: RunRequest,
+        metadata: crate::journal::A2aUserMessage,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        if req.session_id.is_some() {
+            return Err(HarnessError::SessionInvalid(
+                "A2A new-session run needs a request without a session id".into(),
+            ));
+        }
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine
+            .run_owned(
+                req,
+                cancel,
+                Some(session_id),
+                RunInputs {
+                    a2a_user_message: Some(metadata),
+                    ..RunInputs::default()
+                },
+            )
+            .await
+    }
+
     // Dropping a surface future requests cancellation, but does not abort the
     // owned Engine. It keeps the session lock until child cleanup has joined.
     async fn run_owned(
@@ -1295,6 +1346,7 @@ impl Engine {
             images,
             skill,
             deadline,
+            a2a_user_message,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1648,6 +1700,7 @@ impl Engine {
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
+            a2a: a2a_user_message,
             images: images.clone(),
         })?;
         if limits.local_run_control {

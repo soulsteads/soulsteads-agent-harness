@@ -35,6 +35,7 @@ fn initial() -> Vec<Step> {
 fn long_history_compaction_planning_cost() {
     use soulsteads_harness::journal::compaction;
     let user = |content: &str| Record::UserMessage {
+        a2a: None,
         run_id: "run".into(),
         content: content.into(),
         images: vec![],
@@ -77,6 +78,7 @@ fn long_history_compaction_planning_cost() {
 fn compaction_source_admits_exact_serialized_cap_without_truncating() {
     use soulsteads_harness::journal::compaction::{source, INPUT_MAX};
     let record = |content| Record::UserMessage {
+        a2a: None,
         run_id: "r".into(),
         content,
         images: vec![],
