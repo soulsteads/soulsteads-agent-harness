@@ -75,6 +75,7 @@ impl Manifest {
             tools,
             skills: false,
             refresh_before_call: false,
+            defer_tools: false,
             source: Default::default(),
             require_single_link: false,
         }
