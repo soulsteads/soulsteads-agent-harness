@@ -386,3 +386,5 @@ is not an authorization token. Pages never contain commands, tool output,
 prompts or provider credentials, and they do not execute work, grant an
 approval or signal a process. This is a local polling contract, not a hosted
 status service or a cancellation endpoint.
+
+For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
