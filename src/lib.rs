@@ -164,7 +164,7 @@ pub fn build_engine_with(
     sink: Arc<dyn events::EventSink>,
     opts: EngineOptions,
 ) -> Result<Engine, HarnessError> {
-    let provider = provider::from_config(&loaded.config.provider)?;
+    let provider = provider::from_config(&loaded.config.provider, loaded.config.memory.is_some())?;
     build_engine_from(loaded, home, sink, opts, provider)
 }
 
@@ -298,6 +298,67 @@ fn build_engine_from(
             None
         };
     let mut tool_names: Vec<String> = cfg.grants.tools.clone();
+    const MEMORY: &str = tools::local_memory::NAME;
+    let memory_approval = cfg
+        .grants
+        .approval
+        .get(MEMORY)
+        .copied()
+        .unwrap_or(policy::ApprovalMode::Ask);
+    let memory = cfg
+        .memory
+        .as_ref()
+        .filter(|_| cfg.grants.tools.iter().any(|tool| tool == MEMORY))
+        .map(|memory| -> Result<_, HarnessError> {
+            // Pin the exact configured endpoint/model and effective workspace.
+            let config_dir = if loaded.config_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                loaded.config_dir.as_path()
+            };
+            let dir = config_dir
+                .canonicalize()
+                .map_err(|_| HarnessError::Config("memory config directory unavailable".into()))?;
+            let source_path = memory.path(&dir);
+            let workspace = grants
+                .as_deref()
+                .ok_or_else(|| HarnessError::Config("memory requires a workspace".into()))?;
+            let configured = cfg
+                .grants
+                .workspace
+                .as_ref()
+                .and_then(|path| path.canonicalize().ok());
+            if configured.as_deref() != Some(Path::new(workspace)) {
+                return Err(HarnessError::Config(
+                    "memory recall is unavailable with a different effective workspace".into(),
+                ));
+            }
+            if source_path.starts_with(workspace) || resolved(&source_path).starts_with(workspace) {
+                return Err(HarnessError::Config(
+                    "memory file must be outside the granted workspace".into(),
+                ));
+            }
+            tools::local_memory::validate_recipient(&cfg.provider.resolve_base_url()?)?;
+            let source = tools::local_memory::LocalMemory::new(
+                &dir,
+                memory.clone(),
+                &cfg.agent.id,
+                cfg.limits.tool_output_max_bytes,
+            )?;
+            if !source.admits(&provider.endpoint_id(), provider.model()) {
+                return Err(HarnessError::Config(
+                    "memory recipient does not match the configured model endpoint and name".into(),
+                ));
+            }
+            tool_names.push(memory.identity(
+                &source_path,
+                &cfg.agent.id,
+                workspace,
+                memory_approval.as_str(),
+            ));
+            Ok(source)
+        })
+        .transpose()?;
     // The discovered skill set (names + SKILL.md hashes) is pinned like grants.
     if let Some(set) = &skill_set {
         tool_names.extend(set.pins());
@@ -338,6 +399,10 @@ fn build_engine_from(
     let mut registry = registry;
     let mut policy = policy::Policy::new(&cfg.grants, &cfg.limits);
     policy.before_tool = cfg.hooks.before_tool;
+    if let Some(memory) = memory {
+        registry.register_local_memory(memory);
+        policy.approval.insert(MEMORY.into(), memory_approval);
+    }
     // run_command defaults to `ask` (a human decides each command) unless the
     // operator set its mode explicitly.
     if cfg.grants.tools.iter().any(|t| t == "run_command") {
@@ -578,6 +643,16 @@ pub fn check_command_authority(
                 format!("ca_file of mcp server `{}`", m.name),
                 loaded.config_dir.join(ca),
             ));
+        }
+    }
+    if let Some(memory) = &cfg.memory {
+        if cfg
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == tools::local_memory::NAME)
+        {
+            files.push(("memory source".into(), memory.path(&loaded.config_dir)));
         }
     }
     let refuse = |what: &str, wname: &str, w: &Path| {

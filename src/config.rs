@@ -16,6 +16,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "run_command",
     "session_search",
     "session_read",
+    crate::tools::local_memory::NAME,
     "delegate",
     "delegate_group",
     "child_start",
@@ -36,6 +37,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
 /// granted together or not at all.
 pub const JOB_TOOLS: [&str; 4] = ["job_start", "job_status", "job_wait", "job_cancel"];
 const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
+
+pub use crate::tools::local_memory::Config as MemoryConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,9 @@ pub struct Config {
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
     pub commands: Option<CommandsConfig>,
+    /// Explicit local recall only. No memory writer is supported.
+    #[serde(default)]
+    pub memory: Option<MemoryConfig>,
     /// Opt-in kernel identity isolation for the foreground command path.
     #[serde(default)]
     pub trusted_launch: Option<crate::trusted_launch::TrustedLaunch>,
@@ -1348,6 +1354,21 @@ impl Config {
                     "grants.approval names `{t}`, which is not in grants.tools"
                 )));
             }
+        }
+        if let Some(memory) = &self.memory {
+            memory.validate()?;
+            crate::tools::local_memory::validate_recipient(&self.provider.resolve_base_url()?)?;
+        }
+        if self
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::tools::local_memory::NAME)
+            && self.memory.is_none()
+        {
+            return Err(HarnessError::Config(
+                "memory_recall grant requires [memory]".into(),
+            ));
         }
         if !self.grants.tools.is_empty() {
             let ws = self.grants.workspace.as_ref().ok_or_else(|| {

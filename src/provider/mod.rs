@@ -4,6 +4,7 @@ mod openai;
 mod responses;
 pub(crate) mod strands;
 
+pub(crate) use openai::endpoint_hash;
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
 pub use crate::error::RouterErrorCategory;
@@ -17,9 +18,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) fn from_config(cfg: &ProviderConfig) -> Result<Arc<dyn Provider>, HarnessError> {
+pub(crate) fn from_config(
+    cfg: &ProviderConfig,
+    memory_enabled: bool,
+) -> Result<Arc<dyn Provider>, HarnessError> {
     match cfg.kind()? {
-        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config(cfg)?)),
+        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config_for_memory(
+            cfg,
+            memory_enabled,
+        )?)),
         ProviderKind::Responses => Ok(Arc::new(responses::Responses::from_config(cfg)?)),
     }
 }
