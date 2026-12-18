@@ -2098,6 +2098,7 @@ fn used(step: (u64, Step), p: u64, c: u64) -> (u64, Step) {
         Box::new(move |req| {
             let mut r = f(req)?;
             r.usage = Usage {
+                details: Default::default(),
                 prompt_tokens: Some(p),
                 completion_tokens: Some(c),
             };

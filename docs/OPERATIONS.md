@@ -267,6 +267,14 @@ threshold for recorded prompt and completion tokens across the session,
 including prior runs, checker, compaction and delegated work. The next model
 request is refused when recorded usage reaches the threshold or the harness
 cannot verify it. An admitted response can cross the threshold and finish.
+
+The session usage view can also show provider-reported cached input and
+reasoning output for decoded worker/checker responses. Each optional total
+has a separate reporting count, so a reported zero differs from missing
+data. These are breakdowns of input and output, not additional tokens; they
+do not change the session token ceiling, estimate billing, or count
+unreported work. Compaction and delegated-child breakdowns are not included.
+
 `limits.retry_interrupted_stream = true` permits one retry per run when a
 stream is cut short. The harness resends the same model request without
 replaying any tools, counts the retry against `max_turns`, and keeps the
@@ -363,3 +371,68 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    Download and verify the assets before publishing the draft. If a retry finds
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
+
+### Reconnect to one run's recorded status
+
+For a terminal view of one exact run, use `watch SESSION --run RUN`.
+Add `--wait-secs 15` to poll for new recorded tool results or a terminal
+record. This is a bounded local reader, not a second runner. It displays
+recorded status, timestamps, attempt IDs and whether a tool result was
+truncated; it never shows task text, tool arguments, tool output, or a model's
+reasoning. An empty or caught-up view does not mean the selected run is still
+active, waiting for approval, or stopped. Durable goal waiting and child
+progress are not shown by this view.
+
+To reconnect, pass the last printed JSON to `--cursor 'JSON'` for the same
+agent, session and run. A replaced journal expires it. On a terminal record
+the watch stops without advancing the last reconnect cursor past that record,
+so a disconnected reader can see it again. Ctrl-C or closing the watcher
+only stops observation. Return to the run's owning CLI or authenticated
+editor/peer client for cancellation or approvals; the reconnect cursor
+cannot grant either. Use the existing `steer` flow separately for active
+session corrections after you verify the intended session is still current.
+
+Use `observe SESSION --run RUN --reconnectable` for metadata-only pages.
+Pass the returned `next_cursor` JSON back unchanged as `--cursor` on the
+same command. After reaching the end, the same cursor can be polled while
+the writer is active. A partial final record is not emitted or skipped.
+Scope is the configured agent, exact session, exact run and installation;
+replaced journals or invalid cursors require starting from a fresh page.
+
+The local operator already needs access to the private agent state. A cursor
+is not an authorization token. Pages never contain commands, tool output,
+prompts or provider credentials, and they do not execute work, grant an
+approval or signal a process. This is a local polling contract, not a hosted
+status service or a cancellation endpoint.
+
+See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
+
+For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
+
+### Observe approval waits without taking control
+
+To record approval waits, opt in on the **owning** agent process before the
+run starts:
+
+```toml
+[observation]
+approval_waits = true
+```
+
+Use `watch SESSION --run RUN --include-approvals` for a terminal view, or
+`observe SESSION --run RUN --reconnectable --include-approvals` for pages.
+Keep the approval flag unchanged when resuming from its cursor. Enabling
+wait recording adds a journal record that older binaries do not understand;
+leave it off if the journal must remain readable by those binaries.
+
+A request records that effective policy reached the existing approver, not
+that there is a live human prompt now. A decision and a run finish are
+separate metadata events. Exact run and attempt IDs let a reader correlate
+them; arguments, tool names, decision reasons, provider call IDs and outputs
+are not included. Pages report an `unknown` writer sample; these readers never
+take the execution lock to test for liveness. An unanswered request is
+historical metadata, never proof of a live prompt or permission.
+
+A watcher disconnect does not end or approve anything. Only the existing
+owning terminal/editor or configured approver can answer; these flags and
+cursors cannot send a decision or mutate the run.

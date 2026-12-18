@@ -2328,3 +2328,137 @@ async fn interrupted_agent_task_reads_do_not_block_resume() {
         }
     }
 }
+
+#[tokio::test]
+async fn invalid_history_length_rejected_before_sending_or_creating_a_task() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("fixture answer"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    for bad in [
+        json!(true),
+        json!(0.5),
+        json!([0]),
+        json!({"value": 0}),
+        json!(-1),
+        json!("-1"),
+        json!(" 1"),
+        json!(2147483648_u64),
+        json!("2147483648"),
+    ] {
+        for config in [json!({"historyLength":bad}), json!({"history_length":bad})] {
+            let params = json!({"message": user_msg("invalid history"),"configuration":config});
+            for method in ["SendMessage", "SendStreamingMessage"] {
+                let (_, error) = t.rpc(method, params.clone()).await;
+                assert_eq!(code(&error), -32602, "{method} with {bad}: {error}");
+            }
+        }
+    }
+    let config = json!({"historyLength":null,"history_length":0});
+    let (_, error) = t
+        .rpc(
+            "SendMessage",
+            json!({"message":user_msg("duplicate"),"configuration":config}),
+        )
+        .await;
+    assert_eq!(code(&error), -32602, "{error}");
+    let (_, list) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(list["result"]["totalSize"], 0, "{list}");
+    assert!(
+        fake.requests.lock().unwrap().is_empty(),
+        "invalid limits may not call the provider"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_length_accepts_decimal_strings_and_preserves_artifacts() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start((0..10).map(|_| ok(text_body("fixture answer"))).collect()).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    for (configuration, length) in [
+        (json!({}), 2),
+        (json!({"historyLength": null}), 2),
+        (json!({"historyLength": 0}), 0),
+        (json!({"historyLength": "0"}), 0),
+        (json!({"history_length": "0"}), 0),
+        (json!({"historyLength": 1}), 1),
+        (json!({"historyLength": "1"}), 1),
+        (json!({"historyLength": i32::MAX}), 2),
+        (json!({"historyLength": "2147483647"}), 2),
+    ] {
+        let (_, response) = t
+            .rpc("SendMessage", json!({"message": user_msg("fixture prompt"),"configuration":configuration.clone()}))
+            .await;
+        let task = &response["result"]["task"];
+        let check = |result: &Value| {
+            assert_eq!(
+                result["status"]["state"], "TASK_STATE_COMPLETED",
+                "{result}"
+            );
+            assert_eq!(result["artifacts"][0]["parts"][0]["text"], "fixture answer");
+            let messages = result["history"].as_array().unwrap();
+            assert_eq!(messages.len(), length, "{configuration}: {result}");
+            if length != 0 {
+                assert_eq!(
+                    messages.last().unwrap()["parts"][0]["text"],
+                    "fixture answer"
+                );
+            }
+        };
+        check(task);
+
+        let mut get = configuration.clone();
+        get["id"] = task["id"].clone();
+        let (_, response) = t.rpc("GetTask", get).await;
+        check(&response["result"]);
+        let mut list = configuration.clone();
+        list["contextId"] = task["contextId"].clone();
+        list["includeArtifacts"] = true.into();
+        let (_, response) = t.rpc("ListTasks", list).await;
+        check(&response["result"]["tasks"][0]);
+
+        for bad in [
+            json!(true),
+            json!(0.5),
+            json!(-1),
+            json!(2147483648_u64),
+            json!("2147483648"),
+        ] {
+            let (_, error) = t
+                .rpc("GetTask", json!({"id":task["id"],"historyLength":bad}))
+                .await;
+            assert_eq!(code(&error), -32602, "{error}");
+            let (_, error) = t
+                .rpc(
+                    "ListTasks",
+                    json!({"contextId":task["contextId"],"historyLength":bad}),
+                )
+                .await;
+            assert_eq!(code(&error), -32602, "{error}");
+        }
+    }
+
+    let (status, content_type, body) = t
+        .stream(
+            "SendStreamingMessage",
+            json!({"message":user_msg("fixture stream"),"configuration":{"historyLength":"0"}}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("text/event-stream"));
+    let events = sse_events(&body);
+    let task = &events[0]["result"]["task"];
+    assert_eq!(task["history"], json!([]), "{body}");
+    let (_, completed) = t.rpc("GetTask", json!({"id":task["id"]})).await;
+    assert_eq!(
+        completed["result"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert_eq!(completed["result"]["history"].as_array().unwrap().len(), 2);
+    assert_eq!(fake.requests.lock().unwrap().len(), 10);
+    t.srv.shutdown().await;
+}

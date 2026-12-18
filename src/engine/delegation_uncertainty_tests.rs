@@ -64,6 +64,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         instruction_provenance: vec![],
         sink: Arc::new(VecSink::default()),
         approver: Arc::new(crate::policy::DenyAsk),
+        record_approval_waits: false,
         grants: GrantsIdentity {
             workspace: None,
             tools: grants.tools,
@@ -72,6 +73,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         mcp_expected: false,
         skills: None,
         before_stop: None,
+        goal: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
@@ -91,6 +93,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         )
         .unwrap();
     Ctx {
+        goal_progress: None,
         child: None,
         jobs: None,
         budget: None,
@@ -103,6 +106,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         keep: false,
         transcript: vec![],
         uncertain: vec![],
+        goal_permission_denied: false,
         check_id: None,
         check_transcript: vec![],
         check_attempts: vec![],
