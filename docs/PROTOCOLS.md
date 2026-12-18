@@ -110,6 +110,14 @@ Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
 names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
 OAuth, sampling, elicitation, or prompt browsing surface.
+For operator-configured servers, opt into `refresh_before_call = true` to
+recheck the exact advertised definition on the same bounded MCP connection
+immediately before sending each call. A removed, changed, duplicate or
+inaccessible definition is not dispatched. The startup catalog and its
+approval modes stay fixed; newly listed tools are never picked up mid-run.
+This is a best-effort check against server drift, not an atomic server-side
+assertion: use this only with servers you trust to execute the listed tool.
+Omit the option to retain the existing direct-mode behavior.
 
 ### Skills-over-MCP (read-only preview)
 
