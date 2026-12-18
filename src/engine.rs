@@ -1378,6 +1378,10 @@ impl Engine {
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
         let mut registry = self.registry.clone();
+        let mcp_selected = self
+            .mcp
+            .as_ref()
+            .map(|host| host.bind_selection(&mut registry));
         registry.bind_a2a_reads(&self.store, &session_id);
         registry.bind_local_memory(&self.provider.endpoint_id(), self.provider.model());
         // Freeze search evidence before this run's messages or results exist.
@@ -1657,7 +1661,7 @@ impl Engine {
             .filter(|n| ctx.registry.get(n).is_some())
             .cloned()
             .collect();
-        let tool_defs = ctx.registry.defs_for(&granted);
+        let tool_defs = ctx.registry.callback_defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
         // A failed stream can consume unreported tokens. Do not retry it in
@@ -1674,6 +1678,9 @@ impl Engine {
         // schedule model calls or execute tools.
         let outcome = crate::provider::strands::drive(tool_defs.clone(), async |mut driver| {
             let mut pending = None;
+            // Admission is pinned to the exact outbound definition subset per
+            // request, not whichever selectors have run since its response.
+            let mut offered = BTreeSet::new();
             let outcome = 'run: loop {
                 match driver.next().await? {
                     Callback::Model => {
@@ -1806,10 +1813,15 @@ impl Engine {
                                 messages: history,
                             })?;
                         }
+                        let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
+                        let offered_defs: Vec<_> = tool_defs.iter()
+                            .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
+                            .cloned().collect();
+                        offered = offered_defs.iter().map(|def| def.name.clone()).collect();
                         let mreq = ModelRequest {
                             max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                             messages,
-                            tools: tool_defs.clone(),
+                            tools: offered_defs,
                             require_tool_call: false,
                             max_response_bytes: limits.max_model_response_bytes,
                         };
@@ -2194,6 +2206,7 @@ impl Engine {
                                 &mut used,
                                 &cancel,
                                 deadline,
+                                Some(&offered),
                             )
                             .await?
                         {
@@ -3264,6 +3277,7 @@ impl Engine {
                         used,
                         cancel,
                         tool_deadline,
+                        None,
                     )
                     .await?
                 {
@@ -3567,6 +3581,7 @@ impl Engine {
         used: &mut u32,
         cancel: &CancellationToken,
         deadline: Instant,
+        offered: Option<&BTreeSet<String>>,
     ) -> Result<Option<(RunStatus, String)>, HarnessError> {
         let chk = ctx.check_id.clone();
         let cr = CallRef {
@@ -3588,6 +3603,29 @@ impl Engine {
                 )?;
                 return Ok(Some((RunStatus::LimitExceeded, "shared_tool_limit".into())));
             }
+        }
+        if ctx.registry.is_deferred(&call.name)
+            && !offered.is_some_and(|names| names.contains(&call.name))
+        {
+            let reason = "deferred MCP tool was not offered with its schema on this request";
+            ctx.emit(Event::ToolDenied {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                reason: reason.into(),
+            });
+            self.append_result(ctx, messages, &cr, "denied", reason, false)?;
+            return Ok(None);
+        }
+        if ctx.check_id.is_some() && call.name.starts_with("mcp_discover__") {
+            self.append_result(
+                ctx,
+                messages,
+                &cr,
+                "denied",
+                "deferred MCP discovery is not a checker tool",
+                false,
+            )?;
+            return Ok(None);
         }
         let parsed_args: Option<Value> = serde_json::from_str(&call.arguments).ok();
         let granted = self.policy.authorize_tool(&call.name).is_ok();

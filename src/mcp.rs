@@ -102,6 +102,8 @@ pub struct McpReport {
     pub server_version: Option<String>,
     pub tools_listed: usize,
     pub tools_exposed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_deferred: Vec<String>,
     pub tools_rejected: Vec<Rejected>,
     /// Configured tool names the server does not offer.
     pub unknown_configured_tools: Vec<String>,
@@ -200,6 +202,7 @@ struct Server {
     tools_changed: Arc<AtomicBool>,
     peer: Peer<RoleClient>,
     refresh_limits: Option<Arc<Limits>>,
+    defer_tools: bool,
 }
 
 /// All MCP connections of one agent (CLI run) or one ACP session.
@@ -605,22 +608,34 @@ impl McpHost {
             .any(|s| s.tools_changed.load(Ordering::SeqCst))
     }
 
+    /// Rebind selector tools to a fresh, private selection set per run.
+    pub(crate) fn bind_selection(&self, registry: &mut ToolRegistry) -> Arc<DeferredSelection> {
+        let selection = Arc::new(DeferredSelection::default());
+        for server in self.servers.iter().filter(|server| server.defer_tools) {
+            if let Some(selector) = server.selector(&self.limits, Some(selection.clone())) {
+                registry.register(Arc::new(selector));
+            }
+        }
+        selection
+    }
+
     /// Add the exposed MCP tools to the registry and the per-tool decisions to
     /// the policy.
     pub fn register_into(&self, registry: &mut ToolRegistry, policy: &mut Policy) {
         for s in &self.servers {
             policy.denied_by_policy.extend(s.denied.iter().cloned());
+            if let Some(selector) = s.selector(&self.limits, None) {
+                policy.granted_tools.insert(selector.name.clone());
+                policy
+                    .approval
+                    .insert(selector.name.clone(), ApprovalMode::Allow);
+                registry.register(Arc::new(selector));
+            }
             for t in &s.tools {
-                registry.register(Arc::new(McpTool {
-                    full_name: t.full_name.clone(),
-                    server_tool: t.server_tool.clone(),
-                    description: t.description.clone(),
-                    schema: t.schema.clone(),
-                    peer: s.peer.clone(),
-                    call_timeout: Duration::from_secs(self.limits.mcp_call_timeout_secs),
-                    max_result_bytes: self.limits.mcp_max_result_bytes,
-                    refresh: s.refresh_limits.clone().zip(t.remote_def.clone()),
-                }));
+                if s.defer_tools {
+                    registry.defer(&t.full_name);
+                }
+                registry.register(Arc::new(s.runtime_tool(&self.limits, t)));
                 policy.granted_tools.insert(t.full_name.clone());
                 policy.approval.insert(t.full_name.clone(), t.mode);
             }
@@ -914,7 +929,16 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         server_name,
         server_version,
         tools_listed: listed_count,
-        tools_exposed: tools.iter().map(|t| t.full_name.clone()).collect(),
+        tools_exposed: if cfg.defer_tools && !tools.is_empty() {
+            vec![format!("mcp_discover__{name}")]
+        } else {
+            tools.iter().map(|t| t.full_name.clone()).collect()
+        },
+        tools_deferred: if cfg.defer_tools {
+            tools.iter().map(|t| t.full_name.clone()).collect()
+        } else {
+            vec![]
+        },
         tools_rejected: rejected.into_iter().take(20).collect(),
         unknown_configured_tools: configured_unknown,
         tool_set_sha256,
@@ -931,7 +955,9 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         identity: cfg.identity(),
         tools_changed: changed,
         peer,
-        refresh_limits: cfg.refresh_before_call.then(|| Arc::new(limits.clone())),
+        refresh_limits: (cfg.refresh_before_call || cfg.defer_tools)
+            .then(|| Arc::new(limits.clone())),
+        defer_tools: cfg.defer_tools,
     })
 }
 
@@ -1249,7 +1275,7 @@ fn build_entries(
             server_tool: tname,
             description: format!("[MCP server `{}`, untrusted description] {desc}", cfg.name),
             schema,
-            remote_def: cfg.refresh_before_call.then_some(t),
+            remote_def: (cfg.refresh_before_call || cfg.defer_tools).then_some(t),
             mode,
         });
     }
@@ -1313,6 +1339,167 @@ struct McpTool {
     call_timeout: Duration,
     max_result_bytes: usize,
     refresh: Option<(Arc<Limits>, rmcp::model::Tool)>,
+}
+
+impl Server {
+    fn runtime_tool(&self, limits: &Limits, t: &ToolEntry) -> McpTool {
+        McpTool {
+            full_name: t.full_name.clone(),
+            server_tool: t.server_tool.clone(),
+            description: t.description.clone(),
+            schema: t.schema.clone(),
+            peer: self.peer.clone(),
+            call_timeout: Duration::from_secs(limits.mcp_call_timeout_secs),
+            max_result_bytes: limits.mcp_max_result_bytes,
+            refresh: self.refresh_limits.clone().zip(t.remote_def.clone()),
+        }
+    }
+
+    fn selector(
+        &self,
+        limits: &Limits,
+        selection: Option<Arc<DeferredSelection>>,
+    ) -> Option<McpDiscover> {
+        if !self.defer_tools || self.tools.is_empty() {
+            return None;
+        }
+        Some(McpDiscover {
+            name: format!("mcp_discover__{}", self.name),
+            tools: self
+                .tools
+                .iter()
+                .map(|t| (t.full_name.clone(), self.runtime_tool(limits, t)))
+                .collect(),
+            selection,
+        })
+    }
+}
+
+/// A new scope is allocated for each run. Changes only reach the next request.
+#[derive(Default)]
+pub(crate) struct DeferredSelection(Mutex<BTreeMap<String, usize>>);
+
+impl DeferredSelection {
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        self.0
+            .lock()
+            .expect("deferred tool selection lock poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn select(&self, tool: &McpTool) -> Result<(), ToolError> {
+        const MAX_ACTIVE: usize = 8;
+        const MAX_SCHEMA_BYTES: usize = 32 * 1024;
+        let bytes = tool
+            .schema
+            .to_string()
+            .len()
+            .saturating_add(tool.description.len())
+            .saturating_add(tool.full_name.len())
+            .saturating_add(128);
+        let mut selected = self
+            .0
+            .lock()
+            .expect("deferred tool selection lock poisoned");
+        if selected.contains_key(&tool.full_name) {
+            return Ok(());
+        }
+        if selected.len() >= MAX_ACTIVE
+            || selected
+                .values()
+                .fold(bytes, |sum, bytes| sum.saturating_add(*bytes))
+                > MAX_SCHEMA_BYTES
+        {
+            return Err(ToolError::Denied(
+                "deferred MCP schema allowance reached for this run".into(),
+            ));
+        }
+        selected.insert(tool.full_name.clone(), bytes);
+        Ok(())
+    }
+}
+
+struct McpDiscover {
+    name: String,
+    tools: BTreeMap<String, McpTool>,
+    selection: Option<Arc<DeferredSelection>>,
+}
+
+#[async_trait]
+impl Tool for McpDiscover {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        "List the names of already-authorized tools on this server (paginate with offset). To request one exact schema, call again with tool set to its full name. The selected tool is offered from the next model request."
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type":"object", "properties":{
+                "tool":{"type":"string","maxLength":MAX_FULL_NAME},
+                "offset":{"type":"integer","minimum":0}
+            },
+            "additionalProperties":false
+        })
+    }
+    fn effect(&self) -> Effect {
+        Effect::ReadOnly
+    }
+    async fn call(
+        &self,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput, ToolError> {
+        let Some(selection) = &self.selection else {
+            return Err(ToolError::Denied(
+                "MCP discovery is only available in an active working-agent run".into(),
+            ));
+        };
+        let map = args.as_object().filter(|m| m.len() <= 1);
+        match map {
+            Some(map) if map.is_empty() || map.contains_key("offset") => {
+                let offset = match map.get("offset") {
+                    None => 0,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n <= self.tools.len())
+                        .ok_or_else(|| {
+                            ToolError::Denied("invalid MCP catalog page offset".into())
+                        })?,
+                };
+                const PAGE: usize = 24;
+                let tools: Vec<_> = self.tools.keys().skip(offset).take(PAGE).collect();
+                let next = offset.saturating_add(tools.len());
+                let next_offset = (next < self.tools.len()).then_some(next);
+                Ok(ToolOutput {
+                    text: serde_json::json!({"tools":tools,"next_offset":next_offset}).to_string(),
+                })
+            }
+            Some(map) => {
+                let tool = map
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .and_then(|name| self.tools.get(name))
+                    .ok_or_else(|| {
+                        ToolError::Denied("tool is not in this server's approved catalog".into())
+                    })?;
+                tool.verify_live_definition(cancel).await?;
+                selection.select(tool)?;
+                Ok(ToolOutput {
+                    text: format!(
+                        "Selected {} for the next model request. Do not call it in this response.",
+                        tool.full_name
+                    ),
+                })
+            }
+            None => Err(ToolError::Denied(
+                "supply optional offset to list names, or one exact tool name to select".into(),
+            )),
+        }
+    }
 }
 
 impl McpTool {
