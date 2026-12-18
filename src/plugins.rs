@@ -80,6 +80,7 @@ impl Manifest {
             // HTTP Tasks is intentionally unavailable until exact routing
             // identity/header propagation is qualified.
             tasks: false,
+            inline_files: None,
             source: Default::default(),
             require_single_link: false,
         }

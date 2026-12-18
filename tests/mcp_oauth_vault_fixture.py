@@ -447,6 +447,14 @@ tool="fixture_read"
     assert blocked.returncode != 0 and state["model_requests"] == 0
     assert "MCP tasks are excluded" in (blocked.stdout + blocked.stderr).decode(errors="replace")
     assert not state["paths"]
+    inline_config = root/"oauth-inline-files.toml"
+    inline_config.write_text(config.read_text().replace("[mcp_servers.oauth_slot]",
+        "inline_files={enabled=true,max_inline_bytes=1024}\n[mcp_servers.oauth_slot]"))
+    state.update(paths=[], mode="resume_ok", model_requests=0)
+    blocked = subprocess.run([binary,"--home",root/"oauth-inline-home","--config",
+        inline_config,"run","Must not offer OAuth inline files."],capture_output=True,timeout=20)
+    assert blocked.returncode != 0 and state["model_requests"] == 0
+    assert "inline files" in (blocked.stdout + blocked.stderr).decode(errors="replace") and not state["paths"]
     # Existing static HTTPS and stdio both traverse the same engine unchanged.
     oauth_config = config.read_text()
     base_config = oauth_config.split("[[mcp_servers]]",1)[0]
