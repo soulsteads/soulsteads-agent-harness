@@ -241,15 +241,11 @@ impl Engine {
         let Ok(preview) = self.preview_next(req) else {
             return;
         };
-        let overhead = if model_budget.is_some() {
-            let Ok(schema) = schema_estimate(&self.registry.defs_for(&self.policy.granted_tools))
-            else {
-                return;
-            };
-            request_overhead(schema, preview.request_messages)
-        } else {
-            0
-        };
+        let overhead = preview.model_window.as_ref().map_or(0, |window| {
+            window
+                .estimated_schema_tokens
+                .saturating_add(window.estimated_framing_tokens)
+        });
         let threshold = combined_trigger(limits.auto_compact_bytes, model_budget, overhead);
         if preview.before_bytes <= threshold {
             return;
@@ -594,21 +590,6 @@ struct Attempt {
     covered_records: usize,
     finished: bool,
     completed: bool,
-}
-
-/// One content byte per estimated token, plus tool schemas and conservative
-/// framing. This is a trigger, not tokenizer output or proof a request fits.
-pub(super) fn schema_estimate(tools: &[crate::provider::ToolDef]) -> Result<usize, HarnessError> {
-    let bytes = serde_json::to_vec(tools)
-        .map_err(|e| HarnessError::Config(format!("cannot estimate tool schemas: {e}")))?
-        .len();
-    Ok(bytes.saturating_add(tools.len().saturating_mul(32)))
-}
-
-pub(super) fn request_overhead(schema: usize, messages: usize) -> usize {
-    schema
-        .saturating_add(64)
-        .saturating_add(messages.saturating_mul(16))
 }
 
 pub(super) fn combined_trigger(
