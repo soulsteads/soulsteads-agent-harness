@@ -1303,6 +1303,11 @@ impl Engine {
             ));
         }
         let limits = &self.policy.limits;
+        let cancel = if limits.local_run_control {
+            cancel.child_token()
+        } else {
+            cancel
+        };
         let deadline =
             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(limits.deadline_secs));
         let resumed = req.session_id.is_some();
@@ -1315,6 +1320,11 @@ impl Engine {
         // Report (never fix) loose pre-existing state; computed before anything
         // is created so only what an earlier build or the operator made shows.
         let loose = self.store.loose_state(Some(&session_id));
+        if limits.local_run_control && !loose.is_empty() {
+            return Err(HarnessError::SessionInvalid(
+                "local cancellation requires private session state".into(),
+            ));
+        }
         let system_sha = sha256_hex(self.system_pin_text.as_bytes());
 
         let mut instr_change: Option<(String, String)> = None;
@@ -1640,6 +1650,11 @@ impl Engine {
             content: req.task.clone(),
             images: images.clone(),
         })?;
+        if limits.local_run_control {
+            ctx.journal.append(&Record::RunControlEnabled {
+                run_id: run_id.clone(),
+            })?;
+        }
         ctx.journal.append(&Record::RunStarted {
             run_id: run_id.clone(),
             system_sha256: system_sha.clone(),
@@ -1665,6 +1680,16 @@ impl Engine {
                 images,
             }
         });
+        let _control = if limits.local_run_control {
+            Some(crate::journal::cancel_control::watch(
+                &self.store,
+                &session_id,
+                &run_id,
+                cancel.clone(),
+            )?)
+        } else {
+            None
+        };
         ctx.emit(Event::RunStarted {
             system_sha256: system_sha,
         });
