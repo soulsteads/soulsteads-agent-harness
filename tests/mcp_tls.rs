@@ -450,18 +450,25 @@ async fn pinned_oauth_metadata_qualifies_without_signin_or_tool_dispatch() {
     let mode = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let auth = Arc::new(AtomicBool::new(false));
+    let expected_token = format!("fixture_{}+/=", uuid::Uuid::new_v4());
+    let checker = format!("checker_{}", uuid::Uuid::new_v4());
+    let credential_requests = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new().fallback({
+        let (expected_token, checker, credential_requests) =
+            (expected_token.clone(), checker.clone(), credential_requests.clone());
         let (base, mode, seen, auth) = (base.clone(), mode.clone(), seen.clone(), auth.clone());
         move |req: Request| {
+            let (expected_token, checker, credential_requests) =
+                (expected_token.clone(), checker.clone(), credential_requests.clone());
             let (base, mode, seen, auth) = (base.clone(), mode.clone(), seen.clone(), auth.clone());
             async move {
-                let path = req.uri().path();
-                seen.lock().unwrap().push(path.to_owned());
-                if req.headers().contains_key("authorization") || req.headers().contains_key("cookie") {
+                let path = req.uri().path().to_owned();
+                seen.lock().unwrap().push(path.clone());
+                if path != "/introspect" && (req.headers().contains_key("authorization") || req.headers().contains_key("cookie")) {
                     auth.store(true, Ordering::SeqCst);
                 }
                 let mode = mode.load(Ordering::SeqCst);
-                match path {
+                match path.as_str() {
                     "/resource-meta" => {
                         if mode == 1 { return Redirect::temporary("/unexpected").into_response(); }
                         if mode == 5 {
@@ -479,10 +486,40 @@ async fn pinned_oauth_metadata_qualifies_without_signin_or_tool_dispatch() {
                         "authorization_endpoint": format!("{base}/authorize"),
                         "token_endpoint": if mode == 4 { "https://127.0.0.1:9/token".to_owned() } else { format!("{base}/token") },
                         "revocation_endpoint": format!("{base}/revoke"),
+                        "introspection_endpoint": format!("{base}/{}", if mode == 14 { "unexpected" } else { "introspect" }),
                         "code_challenge_methods_supported": ["S256"],
                         "response_types_supported": ["code"],
                         "grant_types_supported": ["authorization_code", "refresh_token"]
                     })).into_response(),
+                    "/introspect" => {
+                        let expected_auth = format!("Bearer {checker}");
+                        let authorized = req.method() == axum::http::Method::POST
+                            && req.uri().query().is_none()
+                            && req.headers().get("authorization").and_then(|h| h.to_str().ok())
+                                == Some(expected_auth.as_str())
+                            && !req.headers().contains_key("cookie");
+                        let encoded: String = expected_token.bytes().map(|b| format!("%{b:02X}")).collect();
+                        let body = axum::body::to_bytes(req.into_body(), 64 * 1024).await.unwrap();
+                        if !authorized || body.as_ref() != format!("token_type_hint=access_token&token={encoded}").as_bytes() {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        credential_requests.fetch_add(1, Ordering::SeqCst);
+                        if mode == 10 { return Redirect::temporary("/unexpected").into_response(); }
+                        if mode == 16 {
+                            // Pretend a broken issuer reflects both values in an error.
+                            return (StatusCode::BAD_REQUEST, format!("{expected_token} {checker}")).into_response();
+                        }
+                        json_response(serde_json::json!({
+                            "active": mode != 12,
+                            "iss": format!("{base}/{}", if mode == 9 { "other-issuer" } else { "issuer" }),
+                            "aud": [format!("{base}/{}", if mode == 8 { "other-app" } else { "mcp" })],
+                            "sub": if mode == 7 { "another-account" } else { "selected-account" },
+                            "client_id": if mode == 15 { "another-client" } else { "fixture-client" },
+                            "scope": if mode == 13 { "files:read files:write" } else { "files:read" },
+                            "token_type": "Bearer",
+                            "exp": if mode == 11 { 1 } else { 4_102_444_800u64 }
+                        }))
+                    }
                     _ => StatusCode::IM_A_TEAPOT.into_response(),
                 }
             }
@@ -598,6 +635,89 @@ scopes = ["files:read"]
         .expect("must refuse");
     assert!(err.to_string().contains("cancelled"), "{err}");
     assert!(seen.lock().unwrap().is_empty());
+    assert!(!auth.load(Ordering::SeqCst));
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let bound = format!("{good}\n[introspection]\nendpoint = \"{base}/introspect\"\nclient_id = \"fixture-client\"\nsubject = \"selected-account\"\n");
+    std::fs::write(&pins, &bound).unwrap();
+    let token_path = temp.path().join("access-token");
+    let verifier_path = temp.path().join("verifier");
+    for (file, credential) in [(&token_path, &expected_token), (&verifier_path, &checker)] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .unwrap()
+            .write_all(credential.as_bytes())
+            .unwrap();
+    }
+    let binding_cli = |case| {
+        mode.store(case, Ordering::SeqCst);
+        seen.lock().unwrap().clear();
+        let (p, ca, token, verifier) = (
+            pins.clone(),
+            certs.ca.clone(),
+            token_path.clone(),
+            verifier_path.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+                .env_remove("SOULSTEADS_HARNESS_CONFIG")
+                .arg("mcp-oauth-qualify")
+                .arg("--pins")
+                .arg(p)
+                .arg("--ca-file")
+                .arg(ca)
+                .arg("--access-token-file")
+                .arg(token)
+                .arg("--introspection-bearer-file")
+                .arg(verifier)
+                .output()
+                .unwrap()
+        })
+    };
+    let output = binding_cli(6).await.unwrap();
+    assert!(
+        output.status.success(),
+        "synthetic token qualification failed"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["token_binding_verified"], true);
+    assert_eq!(report["tools_dispatched"], false);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/resource-meta", "/issuer-meta", "/introspect"]
+    );
+    for case in 7..=16 {
+        let output = binding_cli(case).await.unwrap();
+        assert!(!output.status.success(), "must refuse negative case {case}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(&expected_token) && !stderr.contains(&checker),
+            "must not echo fixture credential"
+        );
+        let expected = if case == 14 {
+            vec!["/resource-meta", "/issuer-meta"]
+        } else {
+            vec!["/resource-meta", "/issuer-meta", "/introspect"]
+        };
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
+    assert_eq!(credential_requests.load(Ordering::SeqCst), 10);
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        !binding_cli(6).await.unwrap().status.success(),
+        "insecure token file accepted"
+    );
+    assert_eq!(*seen.lock().unwrap(), ["/resource-meta", "/issuer-meta"]);
+    std::fs::remove_file(&token_path).unwrap();
+    assert!(
+        !binding_cli(6).await.unwrap().status.success(),
+        "missing token file accepted"
+    );
+    assert_eq!(*seen.lock().unwrap(), ["/resource-meta", "/issuer-meta"]);
     assert!(!auth.load(Ordering::SeqCst));
     fixture.abort();
 }
