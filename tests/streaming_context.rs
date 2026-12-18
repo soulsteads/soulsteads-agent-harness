@@ -908,3 +908,117 @@ async fn context_preview_keeps_the_runs_resume_gates() {
     assert_eq!(std::fs::read(&jp).unwrap(), before);
     assert!(srv.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn context_preview_explains_the_model_budget_without_a_provider_request() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = r#"
+max_context_bytes = 16000
+[limits.model_context]
+model = "fake-model"
+window_tokens = 5120
+reserve_output_tokens = 1024
+"#;
+    let small = preview(&s, "Check the repository.", None, &[]).unwrap();
+    let window = small.model_window.unwrap();
+    assert_eq!(window.input_budget_tokens, 4096);
+    assert!(window.estimated_schema_tokens > 0);
+    assert_eq!(
+        window.estimated_input_tokens,
+        small.after_bytes + window.estimated_schema_tokens + window.estimated_framing_tokens
+    );
+    assert!(!window.exceeds_estimated_budget);
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(s.config_path())
+            .arg("--home")
+            .arg(s.home())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&cli(&[
+        "context",
+        "preview",
+        "--format",
+        "json",
+        "Check the repository.",
+    ]))
+    .unwrap();
+    assert_eq!(
+        json["model_window"]["estimated_input_tokens"],
+        window.estimated_input_tokens
+    );
+    let text = cli(&["context", "preview", "Check the repository."]);
+    assert!(text.contains(&format!(
+        "~{} of 4096 input tokens",
+        window.estimated_input_tokens
+    )));
+    let large = preview(&s, &"x".repeat(5000), None, &[]).unwrap();
+    assert_eq!(
+        large.verdict, "fits",
+        "byte admission is not a token estimate"
+    );
+    assert!(large.model_window.unwrap().exceeds_estimated_budget);
+    s.model = "different-model";
+    let unmatched = preview(&s, "Check the repository.", None, &[]).unwrap();
+    assert!(unmatched.model_window.is_none());
+    assert!(srv.requests.lock().unwrap().is_empty());
+    assert!(!s.home().join("agents").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_reserve_keeps_a_stricter_operator_cap_and_working_tool_choice() {
+    let read = ok(calls_body(&[(
+        "read",
+        "read_file",
+        r#"{"path":"fixture.txt"}"#,
+    )]));
+    let server = start(vec![read, ok(text_body("done"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Setup::new(dir.path(), &server.url);
+    s.limits = r#"[limits.model_context]
+model = "fake-model"
+window_tokens = 8192
+reserve_output_tokens = 48
+"#;
+    s.provider_extra = "max_tokens = 80";
+    s.extra_toml = r#"[provider.extra_body]
+max_tokens = 24
+tool_choice = "required"
+parallel_tool_calls = false
+"#;
+    std::fs::write(s.workspace().join("fixture.txt"), "scoped fixture").unwrap();
+    let config = s.config_path();
+    let home = s.home();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(config)
+            .arg("--home")
+            .arg(home)
+            .args(["run", "Read the scoped fixture"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let wire = server.requests.lock().unwrap();
+    assert_eq!(wire.len(), 2);
+    for raw in wire.iter() {
+        let req: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(req["max_tokens"], 24);
+        assert_eq!(req["tool_choice"], "required");
+        assert_eq!(req["parallel_tool_calls"], false);
+    }
+}

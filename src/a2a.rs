@@ -1151,7 +1151,7 @@ async fn execute(
     let result = async {
         // `ask` tools: no interactive approver exists over A2A, so the default
         // fail-closed DenyAsk applies (no `approver` is supplied).
-        let mut engine = build_engine_with(
+        let engine = build_engine_with(
             &st.loaded,
             &st.home,
             sink,
@@ -1169,21 +1169,14 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // Neither fresh nor resumed A2A runs allow automatic compaction,
-        // including between active tool rounds. This engine belongs to the run.
-        if entry.fresh {
-            engine.policy.limits.auto_compact_bytes = 0;
-            engine
-                .run_new_session(entry.context_id.clone(), mk(None), entry.cancel.clone())
-                .await
+        let (resume, fresh) = if entry.fresh {
+            (None, Some(entry.context_id.clone()))
         } else {
-            engine
-                .run_without_auto_compaction(
-                    mk(Some(entry.context_id.clone())),
-                    entry.cancel.clone(),
-                )
-                .await
-        }
+            (Some(entry.context_id.clone()), None)
+        };
+        engine
+            .run_a2a(mk(resume), fresh, entry.cancel.clone())
+            .await
     }
     .await;
     if let Some(h) = &host {

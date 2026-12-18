@@ -481,3 +481,40 @@ type more, it warns you and ignores the extra lines rather than blocking
 Cancellation does not undo completed effects. An interrupted tool may still
 have an unknown result; inspect it before acknowledging or retrying it.
 ACP clients can continue to use the existing `session/cancel` notification.
+
+### Estimate context for a particular model
+
+For an agent with a known context window, optionally add this to its
+configuration (replace the example model and numbers with the values for the
+endpoint you configured):
+
+```toml
+[limits.model_context]
+model = "your-exact-model-name"
+window_tokens = 32768
+reserve_output_tokens = 2048
+```
+
+Harness estimates one token per byte of message content, reserves room for tool
+schemas and framing, and holds back the specified output allowance. The
+estimate triggers the existing semantic checkpoint, not a claim that the
+provider will accept the request. Image tokenization and provider-added context
+are not known to Harness. The allowance also caps each working request
+(subject to a lower delegation or provider cap); it does not change checker or
+summary limits. Keep `max_context_bytes` for a separate hard byte bound.
+
+Run `context preview --format json "the next task"` to inspect the
+`model_window` estimate without contacting the provider. It shows reserved
+input capacity, estimated input, and the contribution of available schemas
+and framing after byte elision, before any new semantic checkpoint. Offline
+preview cannot discover live MCP schemas. The byte verdict remains separate;
+an estimate over budget is not a refusal. See [Context management](CONTEXT_MANAGEMENT.md)
+for the long-run verification plan.
+
+If the model name does not match exactly, only the existing byte-based
+configuration applies. CLI and ACP use the estimate on resume and between
+completed tool rounds. Resume conservatively counts granted schemas; active
+rounds count only schemas that would be offered on the next request. A2A opts in between completed tool rounds only, after
+durable run admission. The legacy byte-only trigger still does not apply to
+A2A. Delegated sessions retain their existing no-automatic-checkpoint rule
+while compaction is outside the shared delegation ledger.

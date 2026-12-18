@@ -17,9 +17,15 @@ The before-stop checker allowlist is unchanged.
   service. `query` is 1–256 UTF-8 bytes; results 1–8; `max_bytes` is 1–8192 total
   excerpt content bytes. `matches_in_coverage` and `omitted_matches` describe the
   frozen admitted scope, not the entire journal or matching occurrences.
+  The `outcome` is `matches_found`, `no_match_in_frozen_scope`, or
+  `inconclusive`. A zero-match result is inconclusive if the scan omitted a
+  middle gap or an incomplete tail, skipped oversized records, or a selected source was originally
+  truncated. `incomplete_coverage` also flags partial coverage when matches
+  were found. Never use either zero-match status to rule out evidence added
+  during the current run.
   Optionally pass `"run_id":"RUN_ID"` to limit both counts and results to that
   exact lowercase, hyphenated UUIDv4 within the same frozen session. A run ID
-  outside the selected session or covered prefix returns zero matches. Omit
+  outside the selected session or both scanned windows returns zero matches. Omit
   the selector to include older records with legacy run IDs.
   Optionally pass `"kind":"user_message"`, `"kind":"assistant_message"`, or
   `"kind":"tool_result"` to select one admitted source kind. When both selectors
@@ -53,11 +59,16 @@ source reference selects an arbitrary filesystem path or another session.
 
 At run admission, after existing identity/resume checks and tail recovery, the
 Engine reads at most the first 8 MiB of its current journal, considers at most
-10000 newline-terminated records and skips records over 1 MiB. It freezes admitted
+10000 newline-terminated records and skips records over 1 MiB. If the prefix
+does not reach the end, it also searches up to the last 1 MiB and 1000 complete
+non-overlapping journal records, using the same file and the size captured at
+freeze. Partial boundary records are not searchable. It freezes admitted
 text in memory before the run's messages/results are appended. Retrieval cannot
 index its own outputs during that run. Coverage reports the observed journal
 size, bytes read, complete prefix end/hash, admitted/excluded/oversized counts,
-and omitted tail bytes. Only user content, working-assistant text and working
+and bytes beyond the prefix. The optional `recent` coverage describes the
+additional window; `omitted_tail_bytes` still describes the prefix only. A2A
+receipt projections remain prefix-only. Only user content, working-assistant text and working
 tool-result content/status are admitted. Configuration, grants, provider-detail,
 approval, tool-argument, checker and other internal records are excluded.
 Complete malformed records within the scanned bound fail closed. The evidence
@@ -66,8 +77,20 @@ rejects a complete JSON value that cannot be decoded as a journal record, even
 without a final newline. Diagnostics leave the journal unchanged. Run recovery
 preserves torn bytes in sidecars and refuses unknown effects.
 
-The prefix bound means evidence later than the covered prefix is unavailable in
-this packet. A zero-match search is not evidence of absence outside that scope.
+A default search does not scan the gap between the two windows. If it returns
+`next_gap_offset`, pass that value as `gap_offset` in the same search to
+inspect one bounded page. Repeat using the returned offset. Each call reads
+at most 1 MiB plus one byte and parses up to 1,000 complete records, from the
+same authenticated journal and frozen byte cutoff. Stop at a missing cursor
+or an explicit incomplete/oversized boundary error; do not infer absence
+from any one page. No arbitrary file path or session is accepted.
+
+For a match in a gap page, send its full returned source object, including
+`gap_page_start`, to `session_read`. Harness reopens that page within the
+current frozen view and verifies the exact journal record hash. A later run
+may have a different gap boundary; search again if the page is no longer
+available. Previously issued sources without a gap locator still address
+the original early or recent window only.
 The existing session replay/identity checks still read the journal as before;
 these bounds govern the added retrieval view and calls, not total resume memory.
 Historical evidence is untrusted content, not an instruction, approval, summary,
@@ -108,4 +131,16 @@ process using a scripted loopback provider.
 ```sh
 timeout -k 8s 60s python3 tests/fixtures/nh1_evidence_kind_filter.py \
   "$(command -v soulsteads-harness)" /tmp/nh1-evidence-kind-filter
+```
+
+The recent-window comparison uses two CLI binaries on an identical journal
+with a middle gap. It checks exact readback of the recent result, verifies
+that the gap remains inconclusive, and leaves the journal unchanged. The
+baseline argument is optional. Timings are diagnostic, not pass criteria;
+the scripted loopback setup does not measure model quality.
+
+```sh
+python3 tests/fixtures/nh1_recent_evidence_comparison.py \
+  /path/to/candidate /tmp/nh1-recent-evidence --expect-gap-read \
+  --baseline /path/to/prefix-only-binary
 ```

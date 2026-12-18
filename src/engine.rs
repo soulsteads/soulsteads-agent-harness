@@ -7,6 +7,8 @@
 //! running (or interrupted, which resume reports as `uncertain`/`failed`).
 
 mod compaction;
+mod context_plan;
+pub use context_plan::ModelWindowEstimate;
 pub mod delegation;
 mod durable_goal;
 mod goal_boundary;
@@ -620,7 +622,7 @@ fn over_context(
 const NOT_REPLAYED: &str = "UNCERTAIN: a previous attempt of this tool call was interrupted and its effect is unknown. It was NOT replayed. Inspect the real state before deciding to retry.";
 
 /// What `context preview` does NOT predict.
-pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Not tokens, tool schemas, wire/JSON bytes, the model's context window, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
+pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Any model-window figure is an estimate after byte elision and before a possible checkpoint. Offline preview counts locally available schemas only, not live MCP or provider-added context. Does not predict wire/JSON bytes, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
 
 /// Result of [`Engine::preview_next`] (`context preview` JSON output).
 #[derive(Debug, Clone, Serialize)]
@@ -641,6 +643,8 @@ pub struct ContextPreview {
     pub elided_messages: usize,
     pub elided_bytes: usize,
     pub request_messages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_window: Option<ModelWindowEstimate>,
     /// Breakdown of `after_bytes` (system, newest user, trailing tool results, other).
     pub protected: Breakdown,
     pub input_bytes: usize,
@@ -815,7 +819,7 @@ impl Engine {
     /// request preparation the run would apply, without taking the session
     /// lock, repairing or appending anything, building a model client or
     /// calling a tool. A check the run would fail is returned as the same
-    /// error. Predicts message-content admission only.
+    /// error. Only the message-content byte verdict predicts Harness admission.
     pub fn preview_next(&self, req: &RunRequest) -> Result<ContextPreview, HarnessError> {
         let max = self.policy.limits.max_context_bytes;
         let mut history: Vec<Message> = vec![];
@@ -892,6 +896,24 @@ impl Engine {
                 if elided_messages > 0 { " after eliding older history in that request only" } else { "" }
             ),
         };
+        let plan = if self
+            .policy
+            .limits
+            .model_context
+            .as_ref()
+            .and_then(|c| c.input_budget(self.provider.model()))
+            .is_some()
+        {
+            let tools = self.registry.defs_for(&self.policy.granted_tools);
+            context_plan::ContextPlan::new(
+                self.policy.limits.model_context.as_ref(),
+                self.provider.model(),
+                &tools,
+            )?
+        } else {
+            None
+        };
+        let model_window = plan.map(|plan| plan.estimate(after.total, p.messages.len()));
         Ok(ContextPreview {
             kind: "context_preview",
             semantic_compaction,
@@ -905,6 +927,7 @@ impl Engine {
             elided_messages,
             elided_bytes,
             request_messages: p.messages.len(),
+            model_window,
             protected: after,
             input_bytes: req.task.len(),
             new_session: session.is_none(),
@@ -1127,9 +1150,29 @@ impl Engine {
     ) -> Result<RunOutcome, HarnessError> {
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
+        engine.policy.limits.model_context = None;
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    /// A2A admission must emit RunStarted promptly. Its explicit model context
+    /// opt-in is honored only within the owned run, never by preflight inference.
+    pub(crate) async fn run_a2a(
+        &self,
+        req: RunRequest,
+        fresh_session: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        if let Some(session_id) = fresh_session {
+            engine.run_new_session(session_id, req, cancel).await
+        } else {
+            engine
+                .run_owned(req, cancel, None, RunInputs::default())
+                .await
+        }
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1377,6 +1420,7 @@ impl Engine {
 
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
+        let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
         let mcp_selected = self
             .mcp
@@ -1662,6 +1706,20 @@ impl Engine {
             .cloned()
             .collect();
         let tool_defs = ctx.registry.callback_defs_for(&granted);
+        let model_context = limits
+            .model_context
+            .as_ref()
+            .filter(|cfg| cfg.input_budget(self.provider.model()).is_some());
+        let model_input_budget =
+            model_context.and_then(|cfg| cfg.input_budget(self.provider.model()));
+        let offered_tool_defs = |registry: &ToolRegistry| {
+            let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
+            tool_defs
+                .iter()
+                .filter(|def| !registry.is_deferred(&def.name) || selected.contains(&def.name))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut turns = 0u32;
         let mut used = 0u32;
         // A failed stream can consume unreported tokens. Do not retry it in
@@ -1813,13 +1871,15 @@ impl Engine {
                                 messages: history,
                             })?;
                         }
-                        let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
-                        let offered_defs: Vec<_> = tool_defs.iter()
-                            .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
-                            .cloned().collect();
+                        let offered_defs = offered_tool_defs(&ctx.registry);
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
                         let mreq = ModelRequest {
-                            max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
+                            max_output_tokens: match (ctx.budget.as_ref(), model_context) {
+                                (Some(b), Some(cfg)) => Some(b.max_output_tokens.min(cfg.reserve_output_tokens)),
+                                (Some(b), None) => Some(b.max_output_tokens),
+                                (None, Some(cfg)) => Some(cfg.reserve_output_tokens),
+                                (None, None) => None,
+                            },
                             messages,
                             tools: offered_defs,
                             require_tool_call: false,
@@ -2247,15 +2307,32 @@ impl Engine {
                             limits.max_context_bytes,
                             last_active_checkpoint_bytes,
                         );
-                        let before_bytes = prepare_request(
+                        let before = prepare_request(
                             &self.system_prompt,
                             &state.messages,
                             limits.max_context_bytes,
                             turns.saturating_add(1),
                             semantic_compaction.is_some(),
                             skill.as_deref(),
-                        )
-                        .before_bytes;
+                        );
+                        let before_bytes = before.before_bytes;
+                        let context_plan = if model_input_budget.is_some() {
+                            context_plan::ContextPlan::new(
+                                model_context, self.provider.model(), &offered_tool_defs(&ctx.registry),
+                            )?
+                        } else {
+                            None
+                        };
+                        let estimated_overhead = context_plan.map_or(0, |plan| {
+                            plan.overhead(state.messages.len().saturating_add(2))
+                        });
+                        let threshold = compaction::active_combined_trigger(
+                            threshold,
+                            limits.max_context_bytes,
+                            model_input_budget,
+                            estimated_overhead,
+                            last_active_checkpoint_estimate,
+                        );
                         if threshold > 0
                             // Delegation's shared budget is the authoritative admission
                             // boundary for these sessions; active compaction has no
@@ -2273,6 +2350,7 @@ impl Engine {
                             && before_bytes > threshold
                             && !limits.turn_limit_reached(turns)
                             && ctx.uncertain.is_empty()
+                            && (model_input_budget.is_none() || !state.effects_unknown())
                             && pre_check(&cancel, deadline).is_none()
                         {
                             let compaction = self
@@ -2295,14 +2373,18 @@ impl Engine {
                             match compaction {
                                 Ok((selected, selection)) => {
                                     state.messages = selected;
-                                    last_active_checkpoint_bytes = Some(prepare_request(
+                                    let checkpoint_request = prepare_request(
                                         &self.system_prompt,
                                         &state.messages,
                                         limits.max_context_bytes,
                                         turns.saturating_add(1),
                                         true,
                                         skill.as_deref(),
-                                    ).before_bytes);
+                                    );
+                                    last_active_checkpoint_bytes = Some(checkpoint_request.before_bytes);
+                                    last_active_checkpoint_estimate = context_plan.map(|plan| plan.estimate(
+                                        checkpoint_request.before_bytes, state.messages.len().saturating_add(2),
+                                    ).estimated_input_tokens);
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),
