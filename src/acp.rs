@@ -687,6 +687,7 @@ impl Shared {
                 // ACP servers can supply arbitrary commands; remote skill
                 // discovery is operator-configured only in this milestone.
                 skills: false,
+                refresh_before_call: false,
                 source: McpSource::AcpClient,
                 require_single_link: false, // set by effective_mcp_configs
             };
@@ -1178,7 +1179,8 @@ impl Shared {
                 provider.model = Some(model);
                 engine.session_identity_model = Some(engine.provider.model().to_owned());
                 engine.provider =
-                    crate::provider::from_config(&provider).map_err(|e| map_harness(&e))?;
+                    crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
+                        .map_err(|e| map_harness(&e))?;
             }
             let out = engine
                 .run_with_images(

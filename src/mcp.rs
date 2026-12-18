@@ -118,6 +118,7 @@ struct ToolEntry {
     server_tool: String,
     description: String,
     schema: Value,
+    remote_def: Option<rmcp::model::Tool>,
     mode: ApprovalMode,
 }
 
@@ -198,6 +199,7 @@ struct Server {
     identity: String,
     tools_changed: Arc<AtomicBool>,
     peer: Peer<RoleClient>,
+    refresh_limits: Option<Arc<Limits>>,
 }
 
 /// All MCP connections of one agent (CLI run) or one ACP session.
@@ -617,6 +619,7 @@ impl McpHost {
                     peer: s.peer.clone(),
                     call_timeout: Duration::from_secs(self.limits.mcp_call_timeout_secs),
                     max_result_bytes: self.limits.mcp_max_result_bytes,
+                    refresh: s.refresh_limits.clone().zip(t.remote_def.clone()),
                 }));
                 policy.granted_tools.insert(t.full_name.clone());
                 policy.approval.insert(t.full_name.clone(), t.mode);
@@ -928,6 +931,7 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         identity: cfg.identity(),
         tools_changed: changed,
         peer,
+        refresh_limits: cfg.refresh_before_call.then(|| Arc::new(limits.clone())),
     })
 }
 
@@ -1245,6 +1249,7 @@ fn build_entries(
             server_tool: tname,
             description: format!("[MCP server `{}`, untrusted description] {desc}", cfg.name),
             schema,
+            remote_def: cfg.refresh_before_call.then_some(t),
             mode,
         });
     }
@@ -1307,6 +1312,46 @@ struct McpTool {
     peer: Peer<RoleClient>,
     call_timeout: Duration,
     max_result_bytes: usize,
+    refresh: Option<(Arc<Limits>, rmcp::model::Tool)>,
+}
+
+impl McpTool {
+    async fn verify_live_definition(&self, cancel: &CancellationToken) -> Result<(), ToolError> {
+        let Some((limits, pinned)) = &self.refresh else {
+            return Ok(());
+        };
+        let listed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::Failed(
+                "MCP definition check cancelled; tool was not dispatched".into())),
+            result = tokio::time::timeout(self.call_timeout, list_all(&self.peer, limits)) => result,
+        };
+        // Do not surface untrusted list errors in the model context and do not
+        // fall back to a cached definition on authorization/list failures.
+        let Ok(Ok(listed)) = listed else {
+            return Err(ToolError::Failed(
+                "MCP definition check failed; tool was not dispatched".into(),
+            ));
+        };
+        // list_all() can return a partial catalog when its size hits the cap.
+        // A partial catalog cannot attest that there isn't a second definition.
+        if listed.len() > limits.mcp_max_tools_per_server {
+            return Err(ToolError::Failed(
+                "MCP catalog exceeded the refresh limit; tool was not dispatched".into(),
+            ));
+        }
+        let mut found = listed
+            .iter()
+            .filter(|t| t.name.as_ref() == self.server_tool);
+        let stable = found.next() == Some(pinned) && found.next().is_none();
+        if !stable {
+            return Err(ToolError::Failed(
+                "MCP definition removed or changed after this run started; tool was not dispatched"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1331,6 +1376,7 @@ impl Tool for McpTool {
         let Value::Object(map) = args else {
             return Err(ToolError::Failed("arguments must be a JSON object".into()));
         };
+        self.verify_live_definition(cancel).await?;
         let mut params = CallToolRequestParams::new(self.server_tool.clone());
         params.arguments = Some(map.clone());
         let resp = tokio::select! {

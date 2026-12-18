@@ -303,6 +303,11 @@ fn decode_response(
         tool_calls,
         finish_reason: Some(finish.into()),
         usage: Usage {
+            details: super::UsageDetails::from_wire(
+                usage,
+                "input_tokens_details",
+                "output_tokens_details",
+            ),
             prompt_tokens: usage["input_tokens"].as_u64(),
             completion_tokens: usage["output_tokens"].as_u64(),
         },

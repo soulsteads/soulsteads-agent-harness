@@ -331,6 +331,10 @@ fn result_summary(name: &str, output: &str) -> String {
 impl EventSink for TextSink {
     fn emit(&self, env: &Envelope) {
         match &env.event {
+            Event::GoalStatus { goal_id, disposition, reason } => {
+                say!("[goal] {goal_id} {disposition:?}: {}", reason.as_deref().unwrap_or("no new work"))
+            }
+
             Event::ChildProgress { parent_attempt, task_id, child_session, status, .. } =>
                 say!("[delegate] attempt={parent_attempt} task={task_id} child={child_session} status={status}"),
             Event::SessionStarted {

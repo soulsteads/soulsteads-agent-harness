@@ -126,6 +126,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: A2aCmd,
     },
+    /// Read an exact session's durable goal state without inference or a Workboard request.
+    GoalStatus { session: String },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -318,6 +320,13 @@ enum A2aCmd {
     Receipts {
         /// Existing session ID for the configured agent.
         session: String,
+    },
+    /// Reconcile one independent send attempt from a stopped coordinator.
+    Reconcile {
+        /// Existing coordinator session ID; live coordinator sessions are refused.
+        session: String,
+        /// Exact local a2a_send attempt UUID from `a2a receipts`.
+        attempt: String,
     },
     /// Fetch one current task snapshot. Peer text in the JSON result is untrusted.
     GetTask {
@@ -642,6 +651,40 @@ async fn main() -> ExitCode {
             }
         }
         Cmd::A2a {
+            cmd: A2aCmd::Reconcile { session, attempt },
+        } => {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
+                }
+                signal_cancel.cancel();
+            });
+            match soulsteads_harness::a2a::reconcile_peer_task(
+                &loaded.config,
+                &home,
+                &session,
+                &attempt,
+                &cancel,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    println!("{}", json!(snapshot));
+                    ExitCode::from(if snapshot.peer_reported_completed() {
+                        0
+                    } else {
+                        6
+                    })
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
+        Cmd::A2a {
             cmd:
                 A2aCmd::GetTask {
                     peer,
@@ -767,6 +810,32 @@ async fn main() -> ExitCode {
                         json!({"kind":"session_forked","session_id":id,
                         "forked_from":lineage,"tools_replayed":false,"workspace_restored":false})
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::GoalStatus { session } => {
+            use soulsteads_harness::journal::{goals, Record};
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            let result = store.records_with_ts(&session).and_then(|records| {
+                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let ts = records.iter().rev().find_map(|(ts, record)| {
+                    matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
+                });
+                Ok(json!({
+                    "type": "durable_goal_status", "version": 1, "session_id": session,
+                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                    "last_readback_at_ms": ts,
+                }))
+            });
+            match result {
+                Ok(snapshot) => {
+                    println!("{snapshot}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
