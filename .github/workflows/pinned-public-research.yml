@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/pinned-public-research.yml
       - tests/fixtures/verify_public_search_evidence.py
+      - tests/pinned_web_fixture.py
 
 permissions:
   contents: read
@@ -41,7 +42,7 @@ jobs:
           python3 -B tests/fixtures/pinned_search_unit.py
           timeout -k 5s 90s python3 -B tests/pinned_web_fixture.py \
             "$RUNNER_TEMP/soulsteads-harness" "$RUNNER_TEMP/pinned-controls"
-      - name: Read two fixed CPython documents and verify recorded citations
+      - name: Verify two CPython citations and one disclosed unavailable source
         run: |
           set -euo pipefail
           binary="$RUNNER_TEMP/soulsteads-harness"
@@ -54,7 +55,7 @@ jobs:
             sha256sum "$binary"
           } > "$report/CANDIDATE.txt"
 
-          # The fixture uses a loopback scripted model and the two checked-in
+          # The fixture uses a loopback scripted model and the three checked-in
           # immutable public URLs. No workflow source, credential or proxy inputs.
           rc=0
           timeout -k 5s 45s python3 -B tests/pinned_web_fixture.py \
