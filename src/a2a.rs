@@ -560,6 +560,11 @@ fn build_task(
                 r.starts_with("finish_reason=") || r.chars().all(|c| c.is_ascii_lowercase() || c == '_')
             });
             match status.as_str() {
+                "completed" if reason.as_deref().is_some_and(|r| r.starts_with("finish_reason=length")) => (
+                    *ts,
+                    status.clone(),
+                    Some("The provider stopped at its output limit; the answer may be truncated.".into()),
+                ),
                 "completed" => (*ts, status.clone(), None),
                 "cancelled" => (*ts, status.clone(), Some("The task was cancelled.".to_string())),
                 "timed_out" => (*ts, status.clone(), Some("The run exceeded its deadline.".into())),
@@ -588,6 +593,9 @@ fn build_task(
                 ),
                 _ => {
                     let msg = match reason.as_deref() {
+                        Some(r) if r.contains("response_refusal") || r.contains("finish_reason=content_filter") => {
+                            "The provider withheld the response; no answer was produced.".to_string()
+                        }
                         Some(r) if r.starts_with("run interrupted") => "The run was interrupted before it finished; nothing was replayed.".to_string(),
                         // Typed diagnostic (new journals): kind and the HTTP
                         // status from the response line, nothing from prose.

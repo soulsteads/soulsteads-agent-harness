@@ -10,6 +10,11 @@ JPEG, GIF or WebP attachments, declare `provider.vision = true` and use
 `run --image` or ACP inline image blocks. The harness validates the bytes and
 attachment limits before dispatch. It does not fetch image URLs.
 
+Chat Completions waits for a validated SSE terminal outcome before displaying
+text. When the provider reports a refusal or a content filter, the run fails
+without publishing its answer or dispatching its tool calls. This also
+applies to before-stop checks; reported usage is still counted.
+
 Opt in to the Responses adapter with `provider.kind = "openai-responses"` and
 an `api_key_env` reference. Configure an HTTPS base URL or literal HTTP
 loopback for a local test peer. The adapter sends local history and

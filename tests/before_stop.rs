@@ -413,6 +413,98 @@ async fn checker_provider_error_fails_closed() {
 }
 
 #[tokio::test]
+async fn filtered_checker_reply_cannot_dispatch_allowed_tool_or_publish_content() {
+    let filtered: (u64, Step) = (
+        0,
+        Box::new(|_| {
+            let mut response = resp(
+                Some("synthetic checker reply withheld"),
+                vec![ToolCall {
+                    id: "synthetic-call".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                }],
+                "content_filter",
+            );
+            response.usage.prompt_tokens = Some(31);
+            response.usage.completion_tokens = Some(9);
+            Ok(response)
+        }),
+    );
+    let f = fx("", CHK_TOOLS, vec![text("done"), filtered]);
+    let out = f.run("t", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(
+        out.reason.as_deref().unwrap().contains("content_filter"),
+        "{out:?}"
+    );
+    assert!(out.final_text.is_none());
+    assert_eq!(out.tool_calls, 0);
+    assert_eq!(f.calls(), 2);
+    let records = f.journal(&out.session_id);
+    assert!(!records
+        .iter()
+        .any(|r| r["kind"] == "assistant_message" && !r["check_id"].is_null()));
+    assert!(!records.iter().any(|r| r["kind"] == "tool_attempt"));
+    assert!(!serde_json::to_string(&records)
+        .unwrap()
+        .contains("synthetic checker reply withheld"));
+    let usage = records
+        .iter()
+        .find(|r| r["kind"] == "model_usage" && r["check_id"].is_string())
+        .unwrap();
+    assert_eq!(usage["prompt_tokens"], 31);
+    assert_eq!(usage["completion_tokens"], 9);
+}
+
+#[tokio::test]
+async fn checker_refusal_usage_is_attributed_to_its_check() {
+    let f = fx(
+        "",
+        "",
+        vec![
+            text("done"),
+            (
+                0,
+                Box::new(|_| {
+                    Err(HarnessError::provider_at(
+                        "response_validation",
+                        "response_refusal",
+                        "the provider returned a refusal; its content is withheld",
+                    )
+                    .with_usage(Usage {
+                        prompt_tokens: Some(31),
+                        completion_tokens: Some(9),
+                        ..Default::default()
+                    })
+                    .with_served_model(Some("scripted-served".into())))
+                }),
+            ),
+        ],
+    );
+    let out = f.run("t", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(out.final_text.is_none());
+    assert_eq!(f.calls(), 2);
+    let records = f.journal(&out.session_id);
+    let usage: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    assert_eq!(usage.len(), 2, "{records:?}");
+    let checker = usage.iter().find(|r| r["check_id"].is_string()).unwrap();
+    assert_eq!(checker["ordinal"], 2);
+    assert_eq!(checker["prompt_tokens"], 31);
+    assert_eq!(checker["completion_tokens"], 9);
+    assert_eq!(checker["served_model"], "scripted-served");
+    let decision = records
+        .iter()
+        .find(|r| r["kind"] == "before_stop_decision")
+        .unwrap();
+    assert_eq!(decision["decision"], "error");
+}
+
+#[tokio::test]
 async fn checker_tool_call_is_denied_not_executed_no_self_approval() {
     let f = fx(
         "",

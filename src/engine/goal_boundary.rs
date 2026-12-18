@@ -2,7 +2,46 @@ use super::*;
 use crate::goal::{GoalDecision, GoalState, WorkboardGoal};
 use crate::provider::ModelResponse;
 
+const INCONCLUSIVE_REPLY: &str =
+    "goal_inconclusive_reply: absent, truncated, filtered, or refused model output cannot complete a goal";
+const PERMISSION_REQUIRED: &str =
+    "goal_permission_required: an operation was denied in this run; inspect the recorded tool result";
+const UNRESOLVED_EFFECT: &str = "goal_uncertain: unresolved tool effects prevent completion";
+
 impl Engine {
+    /// Provider-withheld output never enters the transcript or ordinary
+    /// verifier boundary. Journal a pause for a goal without asking its verifier.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn finish_withheld_goal(
+        &self,
+        ctx: &mut Ctx<'_>,
+        run_id: &str,
+        turns: u32,
+        used: u32,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<RunOutcome, HarnessError> {
+        let (status, reason) = if let Some(stop) = pre_check(cancel, deadline) {
+            (stop_status(stop), stop_reason(stop))
+        } else if !ctx.uncertain.is_empty() {
+            (RunStatus::Uncertain, UNRESOLVED_EFFECT.into())
+        } else {
+            ctx.journal.append(&Record::GoalDecision {
+                run_id: run_id.into(),
+                decision: "pause".into(),
+                feedback: None,
+            })?;
+            let reason = if ctx.goal_permission_denied {
+                PERMISSION_REQUIRED
+            } else {
+                INCONCLUSIVE_REPLY
+            };
+            (RunStatus::Blocked, reason.into())
+        };
+        self.finish(ctx, run_id, status, Some(reason), None, turns, used, None)
+            .await
+    }
+
     /// Evaluate the operator-selected check only at the ordinary no-tool
     /// boundary. None of the check's reads go through the model or grant tools.
     #[allow(clippy::too_many_arguments)]
@@ -31,15 +70,11 @@ impl Engine {
             finish!(stop_status(stop), Some(stop_reason(stop)), None);
         }
         if !ctx.uncertain.is_empty() {
-            finish!(
-                RunStatus::Uncertain,
-                Some("goal_uncertain: unresolved tool effects prevent completion".into()),
-                None
-            );
+            finish!(RunStatus::Uncertain, Some(UNRESOLVED_EFFECT.into()), None);
         }
         let decision = if ctx.goal_permission_denied {
             GoalDecision::Pause {
-                reason: "goal_permission_required: an operation was denied in this run; inspect the recorded tool result".into(),
+                reason: PERMISSION_REQUIRED.into(),
             }
         } else if resp.finish_reason.as_deref() != Some("stop")
             || resp
@@ -48,7 +83,7 @@ impl Engine {
                 .is_none_or(|text| text.trim().is_empty())
         {
             GoalDecision::Pause {
-                reason: "goal_inconclusive_reply: absent, truncated, filtered, or refused model output cannot complete a goal".into(),
+                reason: INCONCLUSIVE_REPLY.into(),
             }
         } else {
             match guarded(goal.check(goal_state), cancel, deadline).await {
