@@ -1,6 +1,7 @@
 //! Stateless OpenAI Responses requests for text and local functions.
 
 mod json_refusal;
+pub(super) mod replay;
 mod sse;
 mod wire_json;
 
@@ -20,6 +21,8 @@ pub(super) struct Responses {
     max_tokens: Option<u32>,
     vision: bool,
     stream: bool,
+    encrypted_replay: bool,
+    identity: uuid::Uuid,
 }
 
 pub(super) fn base_url(cfg: &ProviderConfig) -> Result<reqwest::Url, HarnessError> {
@@ -80,6 +83,8 @@ impl Responses {
             max_tokens: cfg.max_tokens,
             vision: cfg.vision.unwrap_or(false),
             stream: cfg.stream.unwrap_or(false),
+            encrypted_replay: cfg.responses_encrypted_replay.unwrap_or(false),
+            identity: uuid::Uuid::new_v4(),
         })
     }
 }
@@ -90,14 +95,34 @@ fn request_body(
     vision: bool,
     req: &ModelRequest,
 ) -> Result<Value, HarnessError> {
+    request_body_inner(model, configured_cap, vision, req, None)
+}
+
+fn request_body_inner(
+    model: &str,
+    configured_cap: Option<u32>,
+    vision: bool,
+    req: &ModelRequest,
+    replay: Option<&replay::State>,
+) -> Result<Value, HarnessError> {
     if req.reasoning_effort.is_some() {
         return Err(HarnessError::Unsupported(
             "Responses reasoning-item replay is not implemented".into(),
         ));
     }
     check_images(vision, req)?;
+    if let Some(state) = replay {
+        state.validate_length(req.messages.len())?;
+    }
     let mut input = Vec::new();
-    for message in &req.messages {
+    for (index, message) in req.messages.iter().enumerate() {
+        let mut replay_function_id = None;
+        if let Some(state) = replay {
+            if let Some((item, function_id)) = state.before(&req.messages, index)? {
+                input.push(item);
+                replay_function_id = Some(function_id);
+            }
+        }
         match message {
             Message::System { content } => input.push(json!({"role":"system","content":content})),
             Message::User { content } => input.push(json!({"role":"user","content":content})),
@@ -121,10 +146,13 @@ fn request_body(
                     input.push(json!({"role":"assistant","content":text}));
                 }
                 for call in tool_calls {
-                    input.push(
-                        json!({"type":"function_call","call_id":call.id,"name":call.name,
-                        "arguments":call.arguments}),
-                    );
+                    let mut item = json!({"type":"function_call","call_id":call.id,"name":call.name,
+                        "arguments":call.arguments});
+                    if let Some(id) = replay_function_id {
+                        item["id"] = json!(id);
+                        item["status"] = json!("completed");
+                    }
+                    input.push(item);
                 }
             }
             Message::Tool {
@@ -139,6 +167,9 @@ fn request_body(
     }
     let mut body = json!({"model":model,"input":input,"store":false,"stream":false,
                            "parallel_tool_calls":false});
+    if replay.is_some() {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(
             req.tools
@@ -173,8 +204,13 @@ impl Responses {
         &self,
         req: &ModelRequest,
         stream: bool,
+        mut replay_state: Option<&mut replay::State>,
     ) -> Result<ModelResponse, HarnessError> {
-        let mut body = request_body(&self.model, self.max_tokens, self.vision, req)?;
+        let mut body = if let Some(state) = replay_state.as_deref() {
+            request_body_inner(&self.model, self.max_tokens, self.vision, req, Some(state))?
+        } else {
+            request_body(&self.model, self.max_tokens, self.vision, req)?
+        };
         body["stream"] = Value::Bool(stream);
         let response = self
             .client
@@ -190,13 +226,37 @@ impl Responses {
                     transport_detail("sending the Responses request failed", &e),
                 )
             })?;
-        if stream && response.status().is_success() {
-            sse::read(response, req.max_response_bytes, &self.key).await
+        let expected = replay_state.as_ref().map(|_| self.model.as_str());
+        let mut item = None;
+        let parsed = if stream && response.status().is_success() {
+            sse::read(
+                response,
+                req.max_response_bytes,
+                &self.key,
+                expected,
+                &mut item,
+            )
+            .await
         } else {
             read_json_response(response, req.max_response_bytes, Some(&self.key), |bytes| {
-                parse_response(bytes, &self.key)
+                parse_response_with_replay(bytes, &self.key, expected, &mut item)
             })
             .await
+        };
+        if let Some(state) = replay_state.as_deref_mut() {
+            let parsed = parsed.map_err(HarnessError::without_router_request_id)?;
+            state.screen(&parsed, item.as_ref())?;
+            if parsed.tool_calls.is_empty() {
+                state.clear();
+            } else {
+                let item = item.ok_or_else(|| unsupported(
+                    "Responses encrypted continuation requires an opaque item before a local function",
+                ))?;
+                state.append(&req.messages, &parsed, item)?;
+            }
+            Ok(parsed)
+        } else {
+            parsed
         }
     }
 }
@@ -220,9 +280,30 @@ impl Provider for Responses {
         self.endpoint_sha256.clone()
     }
 
+    fn allows_interrupted_stream_retry(&self) -> bool {
+        !self.encrypted_replay
+    }
+
+    async fn complete_working(
+        &self,
+        req: &ModelRequest,
+        _on_text: &OnText<'_>,
+        run: &mut WorkingRun,
+    ) -> Result<ModelResponse, HarnessError> {
+        if self.encrypted_replay {
+            run.responses.bind(self.identity)?;
+        }
+        self.request(
+            req,
+            self.stream,
+            self.encrypted_replay.then_some(&mut run.responses),
+        )
+        .await
+    }
+
     async fn complete(&self, req: &ModelRequest) -> Result<ModelResponse, HarnessError> {
         // Checker and compaction requests use their existing JSON path.
-        self.request(req, false).await
+        self.request(req, false, None).await
     }
 
     async fn complete_streaming(
@@ -230,7 +311,7 @@ impl Provider for Responses {
         req: &ModelRequest,
         _on_text: &OnText<'_>,
     ) -> Result<ModelResponse, HarnessError> {
-        self.request(req, self.stream).await
+        self.request(req, self.stream, None).await
     }
 }
 
@@ -242,17 +323,38 @@ fn unsupported(detail: &'static str) -> HarnessError {
     HarnessError::provider("unsupported_response", detail)
 }
 
+#[cfg(test)]
 fn parse_response(buf: &[u8], key: &str) -> Result<ModelResponse, HarnessError> {
+    parse_response_with_replay(buf, key, None, &mut None)
+}
+
+fn parse_response_with_replay(
+    buf: &[u8],
+    key: &str,
+    expected_model: Option<&str>,
+    item: &mut Option<replay::Item>,
+) -> Result<ModelResponse, HarnessError> {
     let response = wire_json::parse(buf)
         .map_err(|e| invalid(format!("not JSON: {}", json_error_position(&e))))?;
     json_refusal::check(&response, key)?;
-    decode_response(&response, key, false)
+    decode_with_replay(&response, key, false, expected_model, item)
 }
 
+#[cfg(test)]
 fn decode_response(
     response: &Value,
     key: &str,
     streamed: bool,
+) -> Result<ModelResponse, HarnessError> {
+    decode_with_replay(response, key, streamed, None, &mut None)
+}
+
+fn decode_with_replay(
+    response: &Value,
+    key: &str,
+    streamed: bool,
+    expected_model: Option<&str>,
+    item: &mut Option<replay::Item>,
 ) -> Result<ModelResponse, HarnessError> {
     if response["object"] != "response" || !response["status"].is_string() {
         return Err(invalid("expected a Responses object with status"));
@@ -269,7 +371,23 @@ fn decode_response(
     let output = response["output"]
         .as_array()
         .ok_or_else(|| invalid("Responses output is not an array"))?;
-    let (content, tool_calls) = match output.as_slice() {
+    if expected_model.is_some_and(|model| response["model"].as_str() != Some(model)) {
+        return Err(invalid(
+            "Responses continuation requires the exact configured served model",
+        ));
+    }
+    let mut output = output.as_slice();
+    let mut reasoning = if let [head, tail @ ..] = output {
+        if head["type"] == "reasoning" && expected_model.is_some() {
+            output = tail;
+            Some(replay::parse(head, key)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (content, tool_calls) = match output {
         [item] if item["type"] == "message" => (Some(text_message(item)?), vec![]),
         [item] if item["type"] == "function_call" => (None, vec![function_call(item, key)?]),
         [text, call] if text["type"] == "message" && call["type"] == "function_call" => {
@@ -282,12 +400,28 @@ fn decode_response(
             ));
         }
     };
+    if let Some(item) = &mut reasoning {
+        if let [function] = output {
+            if function["type"] == "function_call" {
+                item.function_id = Some(function["id"].as_str().filter(|id| {
+                    function["status"] == "completed"
+                        && id.starts_with("fc_") && id.len() <= 128
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !id.contains(key)
+                }).ok_or_else(|| invalid("encrypted Responses continuation requires a completed ordinary function item ID"))?.to_owned());
+            }
+        } else {
+            return Err(unsupported(
+                "encrypted Responses continuation supports one message or one ordinary function",
+            ));
+        }
+    }
     if content.as_ref().is_some_and(|text| text.contains(key)) {
         return Err(credential_echo());
     }
     // Validate the whole mixed result before releasing its text or call.
     // Standalone JSON calls retain the engine's existing argument handling.
-    if (streamed || content.is_some())
+    if (streamed || content.is_some() || reasoning.is_some())
         && tool_calls.iter().any(|call| {
             !matches!(
                 serde_json::from_str::<Value>(&call.arguments),
@@ -308,6 +442,7 @@ fn decode_response(
         "tool_calls"
     };
     let usage = &response["usage"];
+    *item = reasoning;
     Ok(ModelResponse {
         content,
         tool_calls,
