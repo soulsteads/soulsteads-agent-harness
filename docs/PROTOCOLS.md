@@ -198,6 +198,34 @@ reconciliation and optional bounded untrusted text. With `return_immediately = t
 while the peer is still working. A lost or unusable receipt means uncertainty.
 The harness never resends automatically.
 
+For optional task preferences, label peers you have already configured:
+
+```toml
+[a2a_preferences]
+research = "local-reader"
+second_opinion = "reviewer"
+```
+
+The names are your own hints, not fixed roles. Set the model in each peer's
+own configuration. Harness shows these preferences when offering
+`a2a_send`; the agent must still select an actual peer alias, and the
+operator still approves that exact destination and brief. Omit the table to
+keep the previous schema. It does not add peers, change anyone's grants,
+check which model the peer serves, or send the whole session. A lost
+receipt cannot trigger a fallback or resend.
+
+For a local check with two trusted GGUF models and a local llama.cpp binary:
+
+```sh
+python3 -B tests/fixtures/real_a2a_preferences.py   /path/to/soulsteads-harness /path/to/llama-server   /path/to/qwen3-4b.gguf /path/to/qwen2.5-0.5b.gguf
+```
+
+The fixture uses disposable workspaces and loopback only. It requires
+the selected alias to follow the changed preference, the receiver's task
+to belong to that peer, and no unapproved dispatch. It reports independent
+read and answer checks separately: successful routing does not make a
+peer's answer true.
+
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
 successful `a2a_send` receipt in the active session journal for that task ID

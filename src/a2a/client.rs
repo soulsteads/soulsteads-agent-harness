@@ -27,6 +27,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct SendTool {
     peers: BTreeMap<String, A2aPeerConfig>,
+    purpose_hints: String,
     output_bytes: usize,
 }
 
@@ -41,6 +42,12 @@ impl SendTool {
     pub(crate) fn new(config: &Config) -> Self {
         Self {
             peers: config.a2a_peers.clone(),
+            purpose_hints: config
+                .a2a_preferences
+                .iter()
+                .map(|(purpose, alias)| format!("{purpose}: {alias}"))
+                .collect::<Vec<_>>()
+                .join(", "),
             output_bytes: config.limits.tool_output_max_bytes.min(OUTPUT_BYTES),
         }
     }
@@ -334,8 +341,15 @@ impl Tool for SendTool {
     }
 
     fn parameters(&self) -> Value {
+        let mut peer = json!({"type":"string","enum":self.peers.keys().collect::<Vec<_>>()});
+        if !self.purpose_hints.is_empty() {
+            peer["description"] = json!(format!(
+                "Optional operator preferences by task: {}. Choose an explicit peer alias; these hints do not grant permission or bypass approval.",
+                self.purpose_hints
+            ));
+        }
         json!({"type":"object","properties":{
-            "peer":{"type":"string","enum":self.peers.keys().collect::<Vec<_>>()},
+            "peer":peer,
             "brief":{"type":"string","minLength":1,"maxLength":BRIEF_BYTES,"description":"At most 2048 UTF-8 bytes."},
             "return_immediately":{"type":"boolean","default":false,"description":"Ask for a task receipt as soon as the peer admits the brief."}
         },"required":["peer","brief"],"additionalProperties":false})
@@ -828,6 +842,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn task_preferences_are_optional_hints_not_peer_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |tools: &str, prefs: &str| {
+            let path = dir.path().join("agent.toml");
+            let ws = dir.path().display().to_string();
+            std::fs::write(
+                &path,
+                format!("[agent]\nid = 'coordinator'\n[grants]\nworkspace = {ws:?}\ntools = {tools}\n[a2a_peers.sage]\naddress = '127.0.0.1:9999'\ntoken_env = 'SAGE_TOKEN'\n[a2a_peers.ember]\naddress = '127.0.0.1:9998'\ntoken_env = 'EMBER_TOKEN'\n{prefs}"),
+            )
+            .unwrap();
+            Config::load(&path)
+        };
+        let first = config("['a2a_send']", "").unwrap();
+        let default = SendTool::new(&first.config).parameters();
+        assert_eq!(
+            default["properties"]["peer"],
+            json!({"type":"string","enum":["ember","sage"]})
+        );
+
+        let configured = config(
+            "['a2a_send']",
+            "[a2a_preferences]\nresearch = 'sage'\nsecond_opinion = 'ember'\n",
+        )
+        .unwrap();
+        let configured_tool = SendTool::new(&configured.config);
+        let mut schema = configured_tool.parameters();
+        let hint = schema["properties"]["peer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("description")
+            .unwrap();
+        let hint = hint.as_str().unwrap();
+        assert!(hint.contains("research: sage, second_opinion: ember"));
+        assert!(!hint.contains("TOKEN") && !hint.contains("127.0.0.1"));
+        assert_eq!(schema, default);
+        assert!(configured_tool
+            .precheck(&json!({"peer":"research","brief":"not a peer alias"}))
+            .is_err());
+
+        for invalid in [
+            "[a2a_preferences]\nresearch = 'unknown'\n",
+            "[a2a_preferences]\n'unsafe purpose' = 'sage'\n",
+        ] {
+            assert!(config("['a2a_send']", invalid).is_err());
+        }
+        assert!(config("[]", "[a2a_preferences]\nresearch = 'sage'\n").is_err());
+    }
+
     fn body_text(value: &Value) -> String {
         serde_json::to_string(value).unwrap()
     }
@@ -993,6 +1056,7 @@ mod tests {
         let token_env = format!("FIXTURE_A2A_{}", uuid::Uuid::new_v4().simple());
         std::env::set_var(&token_env, TOKEN);
         let tool = SendTool {
+            purpose_hints: String::new(),
             peers: BTreeMap::from([(
                 "reviewer".into(),
                 A2aPeerConfig {
