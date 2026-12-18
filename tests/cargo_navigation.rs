@@ -277,5 +277,5 @@ async fn cli_cancellation_interrupts_the_active_cargo_navigation_without_a_repor
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     assert!(!processes()
         .iter()
-        .any(|process| process.pid == cargo_pid && live_state(&process.state)));
+        .any(|process| process.pid == cargo_pid && live_state(process.state)));
 }
