@@ -84,3 +84,45 @@ with the smaller *first* prompt, the checkpoint arm used more recovery input
 over the whole turn. This is another negative pilot, not proof that narrower
 tools or checkpoints improve effectiveness. The updated fixture hash is
 `213d6b8beaadd3076720b9373de5db91ef271f84244b75c029691c4b951f1fe0`.
+
+## Stronger model: one positive read-only run
+
+With Qwen3-4B Q4_K_M on the same read-only recovery case, **both arms produced
+the exact expected manifest**. The checkpoint arm did not initially receive
+the route in its prompt; it fetched the original evidence and used the
+corrected ceiling of 17. A fresh CLI reused the latest committed checkpoint
+after the earlier owner was killed during the third attempt. Offline
+readback still matched byte-for-byte, and neither arm attempted or applied
+another write.
+
+| Result | Full history | Two checkpoints after interruption |
+| --- | --- | --- |
+| Exact manifest | Pass | Pass |
+| Recovery model calls | 3 | 3 |
+| Initial recovery prompt tokens | 4,814 | 3,184 |
+| All recovery prompt tokens | 16,032 | 11,136 |
+| Recovery completion tokens | 237 | 237 |
+| Provider-reported cached recovery input | 10,130 | 7,559 |
+| Recovery model HTTP time | 189.0 s | 118.5 s |
+
+The two checkpoint requests additionally used 3,752 prompt and 662
+completion tokens (120 cached input tokens), and 139.2 s of model HTTP
+time. Included in the totals, checkpoints used 14,888 versus 16,032 prompt
+tokens, but added generation and took longer overall (257.7 versus 189.0
+seconds). These times are observations on one host, not controlled latency
+or cost claims. No length-stop was observed in the measured requests.
+
+The model was the official [Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF)
+revision `bc640142c66e1fdd12af0bd68f40445458f3869b`, file SHA-256
+`7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`.
+Use the same archived llama.cpp and staged CLI as above. The observed
+server run used six threads, the `--read-only-recovery` arm setting, and
+`--reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}'`.
+The fixture was unchanged apart from extending the three time bounds for
+CPU-only inference: provider timeout 145→285, run deadline 160→310, CLI
+subprocess wait 170→320 seconds. That derived fixture SHA-256 was
+`5ee363b1b154ac7446fb0b28cf1051fdf2a3de85e6daac7ba5ae2c9c4b622591`.
+
+This proves recovery for one controlled fixture on this model, not a
+general gain or readiness to enable durable-goal compaction. Use separate
+held-out tasks and measure total cost against accuracy before promotion.
