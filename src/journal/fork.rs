@@ -112,7 +112,10 @@ impl SessionStore {
         }) {
             return Err(invalid("delegated sessions cannot be forked"));
         }
-        if records.iter().any(|r| matches!(r, Record::GoalBound { .. })) {
+        if records
+            .iter()
+            .any(|r| matches!(r, Record::GoalBound { .. }))
+        {
             return Err(invalid(
                 "durable goal sessions cannot be forked; start a new goal instead",
             ));

@@ -273,9 +273,13 @@ pub enum Record {
         tools: Option<Vec<String>>,
     },
     /// Provenance only: no inherited tool authority, job, or active run.
-    SessionForked { lineage: fork::Lineage },
+    SessionForked {
+        lineage: fork::Lineage,
+    },
     /// Inherited, admitted conversation data; never an executable tool attempt.
-    ForkContext { message: Message },
+    ForkContext {
+        message: Message,
+    },
     /// Operator explicitly allowed a changed instruction set on resume.
     InstructionsChanged {
         old_sha256: String,
