@@ -1,5 +1,7 @@
 # Protocols and integrations
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 ## Model providers
 
 Chat Completions is the default. Set the provider base URL and model explicitly.

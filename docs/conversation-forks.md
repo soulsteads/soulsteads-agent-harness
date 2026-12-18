@@ -1,5 +1,7 @@
 # Fork a conversation
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 Use the same agent configuration and workspace selection as the original
 session. A fork gets a new session ID. Continue it as you would any session:
 

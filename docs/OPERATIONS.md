@@ -1,5 +1,7 @@
 # Operator guide
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 ## Configuration and approval
 
 Use one TOML config per agent. Select it with `--config` or

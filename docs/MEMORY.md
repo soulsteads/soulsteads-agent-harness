@@ -1,5 +1,7 @@
 # Scoped local memory
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 By default, Harness does not read or write a memory source. To let one agent
 search a curated set of project notes, add `"memory_recall"` to
 `grants.tools` and configure the one local source:
