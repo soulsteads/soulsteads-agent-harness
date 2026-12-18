@@ -1,0 +1,86 @@
+name: Qualify pinned public research
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/pinned-public-research.yml
+      - tests/fixtures/verify_public_search_evidence.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinned-public-research-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUST_TOOLCHAIN: '1.100.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build a standalone candidate from the selected revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          cargo +"$RUST_TOOLCHAIN" build --locked --bin soulsteads-harness
+          install -m 0755 target/debug/soulsteads-harness "$RUNNER_TEMP/soulsteads-harness"
+      - name: Qualify no-network and local transport controls first
+        run: |
+          set -euo pipefail
+          python3 -B tests/fixtures/pinned_search_unit.py
+          timeout -k 5s 90s python3 -B tests/pinned_web_fixture.py \
+            "$RUNNER_TEMP/soulsteads-harness" "$RUNNER_TEMP/pinned-controls"
+      - name: Read two fixed CPython documents and verify recorded citations
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/soulsteads-harness"
+          result_dir="$RUNNER_TEMP/pinned-public"
+          report="$RUNNER_TEMP/pinned-report"
+          mkdir -m 0700 "$report"
+          {
+            printf 'Harness source revision: %s\n' "$GITHUB_SHA"
+            "$binary" --version
+            sha256sum "$binary"
+          } > "$report/CANDIDATE.txt"
+
+          # The fixture uses a loopback scripted model and the two checked-in
+          # immutable public URLs. No workflow source, credential or proxy inputs.
+          rc=0
+          timeout -k 5s 45s python3 -B tests/pinned_web_fixture.py \
+            "$binary" "$result_dir" --public-search || rc=$?
+          for name in RESEARCH.json RESULT.json; do
+            file="$result_dir/public-search/$name"
+            if test -f "$file"; then
+              cp -- "$file" "$report/$name"
+            fi
+          done
+          if test "$rc" -ne 0; then
+            echo 'Pinned public research did not qualify; inspect the report. No connector or proxy fallback was used.' >&2
+            exit "$rc"
+          fi
+          python3 -B tests/fixtures/verify_public_search_evidence.py "$result_dir/public-search" \
+            > "$report/VERIFIED-CITATIONS.partial"
+          mv -- "$report/VERIFIED-CITATIONS.partial" "$report/VERIFIED-CITATIONS.json"
+      - name: Retain scoped public citation evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pinned-public-research
+          path: |
+            ${{ runner.temp }}/pinned-report/CANDIDATE.txt
+            ${{ runner.temp }}/pinned-report/RESEARCH.json
+            ${{ runner.temp }}/pinned-report/RESULT.json
+            ${{ runner.temp }}/pinned-report/VERIFIED-CITATIONS.json
+          if-no-files-found: ignore
+          retention-days: 7

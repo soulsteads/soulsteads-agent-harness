@@ -16,6 +16,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod followup;
+pub mod goal;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
@@ -391,6 +392,7 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
+    tool_names.extend(cfg.goal.as_ref().map(goal::WorkboardGoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
@@ -488,6 +490,7 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
+        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
         before_stop: cfg
             .hooks
             .before_stop

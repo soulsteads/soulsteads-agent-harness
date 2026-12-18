@@ -131,6 +131,9 @@ uncertainty and allows continuation without replaying the attempt. See
 [recovery and operator limits](docs/OPERATIONS.md#recovery) before resuming a
 mutating task or responding to a journal error.
 
+To start a new conversation from an earlier turn without rerunning tools or
+rewinding files, see [Fork a conversation](docs/conversation-forks.md).
+
 ## Operator guides
 
 - [Architecture](docs/ARCHITECTURE.md)

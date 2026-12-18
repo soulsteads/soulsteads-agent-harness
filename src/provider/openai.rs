@@ -547,6 +547,7 @@ async fn read_sse_inner(
     let mut content = String::new();
     let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
     let mut finish: Option<String> = None;
+    let mut refusal = false;
     let mut served: Option<String> = None;
     let mut usage = Usage::default();
     let mut indexed_choices = None;
@@ -578,6 +579,11 @@ async fn read_sse_inner(
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
             usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+            usage.details = super::UsageDetails::from_wire(
+                u,
+                "prompt_tokens_details",
+                "completion_tokens_details",
+            );
         }
         let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return Ok(false);
@@ -675,6 +681,7 @@ async fn read_sse_inner(
         let Some(delta) = choice.get("delta") else {
             return Ok(false);
         };
+        refusal |= has_refusal(delta);
         match delta.get("content") {
             Some(Value::String(t)) if !t.is_empty() => {
                 content.push_str(t);
@@ -783,7 +790,11 @@ async fn read_sse_inner(
     Ok(ModelResponse {
         content: (!content.is_empty()).then_some(content),
         tool_calls,
-        finish_reason: finish,
+        finish_reason: if refusal {
+            Some("refusal".into())
+        } else {
+            finish
+        },
         usage,
         served_model: served,
     })
@@ -1090,6 +1101,14 @@ pub(super) fn json_error_position(e: &serde_json::Error) -> String {
     )
 }
 
+fn has_refusal(message: &Value) -> bool {
+    match message.get("refusal") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true, // malformed but cannot be accepted as a normal finish
+    }
+}
+
 pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> {
     let v: Value = serde_json::from_slice(buf).map_err(|e| {
         HarnessError::provider(
@@ -1168,11 +1187,22 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
     Ok(ModelResponse {
         content,
         tool_calls: calls,
-        finish_reason: choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        finish_reason: if has_refusal(msg) {
+            Some("refusal".into())
+        } else {
+            choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        },
         usage: Usage {
+            details: usage.map_or_else(Default::default, |u| {
+                super::UsageDetails::from_wire(
+                    u,
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                )
+            }),
             prompt_tokens: usage
                 .and_then(|u| u.get("prompt_tokens"))
                 .and_then(Value::as_u64),
