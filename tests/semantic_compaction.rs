@@ -238,6 +238,39 @@ async fn summary_is_consumed_after_reload_with_anchors_tail_and_real_wire_cap() 
     assert_eq!(requests.len(), 6);
 }
 #[tokio::test]
+async fn opted_in_reasoning_model_caps_tool_free_summary_without_setting_effort() {
+    let _serial = serial();
+    let d = tempfile::tempdir().unwrap();
+    let mut steps = initial();
+    steps.push(ok(text_body("Fixture evidence summarized.")));
+    let srv = start(steps).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.provider_extra = "max_tokens = 80";
+    s.extra_toml = r#"
+[provider.reasoning]
+model = "fake-model"
+supported_levels = ["medium"]
+mode = "fixed"
+baseline = "medium"
+"#;
+    std::fs::write(s.workspace().join("old.txt"), "17.50\n".repeat(300)).unwrap();
+    std::fs::write(s.workspace().join("new.txt"), "recent").unwrap();
+    let (engine, _) = s.engine();
+    let sid = history(&engine).await;
+    engine
+        .compact(request(Some(&sid), ""), CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let summary: serde_json::Value = serde_json::from_str(&requests[4]).unwrap();
+    assert_eq!(summary["max_completion_tokens"], 80);
+    for absent in ["max_tokens", "tools", "reasoning_effort"] {
+        assert!(summary.get(absent).is_none(), "{summary}");
+    }
+}
+
+#[tokio::test]
 async fn failures_tools_truncation_cancel_are_charged_without_summary_or_retry() {
     let _serial = serial();
     for (fault, step) in [
