@@ -75,6 +75,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         before_stop: None,
         goal: None,
         goal_reviewer: None,
+        workboard: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
@@ -114,6 +115,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         provider_requests: 0,
         provider_failure: None,
         context_limit: None,
+        workboard_budget: None,
         usage: Default::default(),
     }
 }
