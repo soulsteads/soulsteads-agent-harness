@@ -15,6 +15,7 @@ mod command;
 pub mod evidence;
 mod fs;
 pub mod jobs;
+pub(crate) mod local_memory;
 mod read_batch;
 mod rust_declaration;
 
@@ -120,6 +121,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     read_batch: Option<Arc<ReadBatch>>,
+    local_memory: Option<local_memory::LocalMemory>,
     a2a_reads: Vec<crate::a2a::TaskTool>,
 }
 
@@ -134,6 +136,21 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    pub(crate) fn register_local_memory(&mut self, memory: local_memory::LocalMemory) {
+        self.register(Arc::new(memory.clone()));
+        self.local_memory = Some(memory);
+    }
+
+    pub(crate) fn bind_local_memory(&mut self, endpoint: &str, model: &str) {
+        if self
+            .local_memory
+            .as_ref()
+            .is_some_and(|source| !source.admits(endpoint, model))
+        {
+            self.tools.remove(local_memory::NAME);
+        }
     }
 
     pub(crate) fn register_a2a_read(&mut self, tool: crate::a2a::TaskTool) {
