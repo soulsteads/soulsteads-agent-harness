@@ -98,5 +98,8 @@ still working, the goal waits; another explicit resume may check again.
 A peer claiming it completed its task is not Workboard proof and adds no
 instructions to the model. Only a live Workboard read of the independently
 approved epic can complete the goal. `goal-status` shows reviewer metadata
-without the peer's message. This does not restart or reattach parent-owned
+without the peer's message. The waiting reason `reviewer_pending` is
+different from `independent_review`, which means Workboard itself is waiting
+for review. Cancelling an inactive goal prevents any later automatic reviewer
+read or resend. This does not restart or reattach parent-owned
 child processes.
