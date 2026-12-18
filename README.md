@@ -67,9 +67,11 @@ contains source only. Download its source archive and follow the
 [matching build instructions](https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.1.0/README.md#install-from-source).
 There is no prebuilt binary or Debian package attached to the prerelease.
 
-GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39), runs
-its locked Rust tests, and verifies the tarball and Debian package. Routine
-public CI does not publish those packages. Binary distribution requires
+GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39), and
+builds and smoke-tests a checksummed native Apple Silicon macOS archive. It runs
+the locked Rust tests and verifies the Linux tarball and Debian package. The
+macOS archive is validated in CI but is not retained or published. Routine
+public CI does not publish packages. Binary distribution requires
 [separate notice review](docs/OPERATIONS.md#attach-packages-to-a-draft-release).
 
 ## Run a read-only task

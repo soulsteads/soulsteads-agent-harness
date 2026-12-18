@@ -1,0 +1,36 @@
+name: macOS arm64 package smoke
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-smoke:
+    # GitHub's standard macos-15 image is native Apple Silicon.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build, package, and smoke-test native arm64 CLI
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo build --release --locked --target aarch64-apple-darwin --bin soulsteads-harness
+          binary=target/aarch64-apple-darwin/release/soulsteads-harness
+          version=$(cargo pkgid --locked --offline)
+          version=${version##*@}
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          (umask 022; python3 scripts/package-macos-arm64.py "$binary" "$RUNNER_TEMP/harness-macos-dist")
+          (umask 077; python3 scripts/package-macos-arm64.py "$binary" "$RUNNER_TEMP/harness-macos-dist-private-umask")
+          python3 tests/package_macos_arm64.py "$RUNNER_TEMP/harness-macos-dist" "$version"
+          python3 tests/package_macos_arm64.py "$RUNNER_TEMP/harness-macos-dist-private-umask" "$version"
+          cmp "$RUNNER_TEMP/harness-macos-dist/SHA256SUMS" "$RUNNER_TEMP/harness-macos-dist-private-umask/SHA256SUMS"
