@@ -2,7 +2,11 @@
 use super::{Line, Record, SessionStore};
 use crate::{error::HarnessError, instructions::sha256_hex};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileExt,
+};
 
 pub const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_RECORDS: usize = 10_000;
@@ -27,6 +31,8 @@ pub struct SourceRef {
     pub kind: String,
     /// Only the original decoded UTF-8 `content` field is exposed.
     pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_page_start: Option<usize>,
 }
 
 #[derive(Clone, Serialize)]
@@ -86,6 +92,176 @@ pub struct EvidenceRecord {
 pub struct EvidenceSnapshot {
     pub coverage: Coverage,
     pub records: Vec<EvidenceRecord>,
+    file: File,
+}
+
+fn project(
+    record: Record,
+    offset: usize,
+    raw: &[u8],
+    agent_id: &str,
+    session_id: &str,
+    gap_page_start: Option<usize>,
+) -> Option<EvidenceRecord> {
+    let admitted = match record {
+        Record::UserMessage {
+            run_id,
+            content,
+            images,
+            ..
+        } => Some((
+            USER_MESSAGE,
+            run_id,
+            content,
+            false,
+            None,
+            images
+                .iter()
+                .take(crate::image::MAX_MAX_IMAGES)
+                .map(crate::image::ImageRef::placeholder)
+                .collect(),
+        )),
+        Record::AssistantMessage {
+            run_id,
+            content: Some(content),
+            check_id: None,
+            ..
+        } => Some((ASSISTANT_MESSAGE, run_id, content, false, None, vec![])),
+        Record::ToolResult {
+            run_id,
+            content,
+            truncated,
+            status,
+            check_id: None,
+            ..
+        } => {
+            // Status is metadata, never arbitrary unbounded historical prose.
+            let status = match status.as_str() {
+                "ok" | "error" | "denied" | "uncertain" | "not_executed" => status,
+                _ => "other".into(),
+            };
+            Some((
+                TOOL_RESULT,
+                run_id,
+                content,
+                truncated,
+                Some(status),
+                vec![],
+            ))
+        }
+        _ => None,
+    };
+
+    let (kind, run_id, content, original_truncated, status, image_attachments) = admitted?;
+    Some(EvidenceRecord {
+        source: SourceRef {
+            agent_id: agent_id.into(),
+            session_id: session_id.into(),
+            record_offset: offset,
+            record_sha256: sha256_hex(raw),
+            kind: kind.into(),
+            field: "content".into(),
+            gap_page_start,
+        },
+        run_id,
+        content,
+        image_attachments,
+        original_truncated,
+        status,
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct GapPage {
+    pub start: usize,
+    pub end: usize,
+    pub scanned_bytes: usize,
+    pub next_gap_offset: Option<usize>,
+    #[serde(skip)]
+    pub records: Vec<EvidenceRecord>,
+}
+
+impl EvidenceSnapshot {
+    fn gap_end(&self) -> u64 {
+        self.coverage
+            .recent
+            .as_ref()
+            .map_or(self.coverage.journal_bytes_at_freeze, |r| r.start as u64)
+    }
+
+    pub(crate) fn first_gap_offset(&self) -> Option<usize> {
+        let start = self.coverage.covered_end;
+        ((start as u64) < self.gap_end()).then_some(start)
+    }
+
+    pub(crate) fn gap_page(&self, start: usize) -> Result<GapPage, HarnessError> {
+        let end = self.gap_end();
+        let start64 = start as u64;
+        if start == 0 || start < self.coverage.covered_end || start64 >= end {
+            return Err(HarnessError::SessionInvalid(
+                "offset is outside the frozen evidence gap".into(),
+            ));
+        }
+        // Use positioned reads: concurrent tool calls cannot race a shared
+        // file position. A model never supplies a path, file, or session ID.
+        let mut predecessor = [0u8; 1];
+        self.file.read_exact_at(&mut predecessor, start64 - 1)?;
+        if predecessor != [b'\n'] {
+            return Err(HarnessError::SessionInvalid(
+                "gap offset is not a record boundary".into(),
+            ));
+        }
+        let mut bytes = vec![0; (end - start64).min((MAX_RECORD_BYTES + 1) as u64) as usize];
+        self.file.read_exact_at(&mut bytes, start64)?;
+        let mut at = 0;
+        let mut records = Vec::new();
+        for _ in 0..MAX_RECENT_RECORDS {
+            let Some(len) = bytes[at..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let raw = &bytes[at..at + len];
+            let offset = start
+                .checked_add(at)
+                .ok_or_else(|| HarnessError::Journal("evidence offset overflow".into()))?;
+            let line: Line =
+                serde_json::from_slice(raw).map_err(|_| HarnessError::JournalCorrupt {
+                    offset,
+                    detail: "malformed complete record in gap evidence snapshot".into(),
+                })?;
+            if matches!(&line.record, Record::SessionStarted { .. }) {
+                return Err(HarnessError::SessionInvalid(
+                    "duplicate evidence session header".into(),
+                ));
+            }
+            if let Some(record) = project(
+                line.record,
+                offset,
+                raw,
+                &self.coverage.agent_id,
+                &self.coverage.session_id,
+                Some(start),
+            ) {
+                records.push(record);
+            }
+            at += len + 1;
+        }
+        if at == 0 {
+            return Err(HarnessError::SessionInvalid(
+                "gap evidence unavailable: next record is incomplete or exceeds the read bound"
+                    .into(),
+            ));
+        }
+        let page_end = start
+            .checked_add(at)
+            .ok_or_else(|| HarnessError::Journal("evidence offset overflow".into()))?;
+        Ok(GapPage {
+            start,
+            end: page_end,
+            scanned_bytes: bytes.len(),
+            next_gap_offset: ((page_end as u64) < end).then_some(page_end),
+            records,
+        })
+    }
 }
 
 impl SessionStore {
@@ -95,87 +271,20 @@ impl SessionStore {
     /// observation only. Nothing here repairs tails or reconciles effects.
     pub fn freeze_evidence(&self, session_id: &str) -> Result<EvidenceSnapshot, HarnessError> {
         let mut records = Vec::new();
-        let coverage = self.visit_evidence_windows(session_id, true, |record, offset, raw| {
-            Ok({
-                let admitted = match record {
-                    Record::UserMessage {
-                        run_id,
-                        content,
-                        images,
-                        ..
-                    } => Some((
-                        USER_MESSAGE,
-                        run_id,
-                        content,
-                        false,
-                        None,
-                        images
-                            .iter()
-                            .take(crate::image::MAX_MAX_IMAGES)
-                            .map(crate::image::ImageRef::placeholder)
-                            .collect(),
-                    )),
-                    Record::AssistantMessage {
-                        run_id,
-                        content: Some(content),
-                        check_id: None,
-                        ..
-                    } => Some((ASSISTANT_MESSAGE, run_id, content, false, None, vec![])),
-                    Record::ToolResult {
-                        run_id,
-                        content,
-                        truncated,
-                        status,
-                        check_id: None,
-                        ..
-                    } => {
-                        // Status is metadata, never arbitrary unbounded historical prose.
-                        let status = match status.as_str() {
-                            "ok" | "error" | "denied" | "uncertain" | "not_executed" => status,
-                            _ => "other".into(),
-                        };
-                        Some((
-                            TOOL_RESULT,
-                            run_id,
-                            content,
-                            truncated,
-                            Some(status),
-                            vec![],
-                        ))
-                    }
-                    _ => None,
+        let (coverage, file) =
+            self.visit_evidence_windows(session_id, true, |record, offset, raw| {
+                let Some(row) = project(record, offset, raw, &self.agent_id, session_id, None)
+                else {
+                    return Ok(false);
                 };
-                if let Some((
-                    kind,
-                    run_id,
-                    content,
-                    original_truncated,
-                    status,
-                    image_attachments,
-                )) = admitted
-                {
-                    records.push(EvidenceRecord {
-                        source: SourceRef {
-                            agent_id: self.agent_id.clone(),
-                            session_id: session_id.into(),
-                            record_offset: offset,
-                            record_sha256: sha256_hex(raw),
-                            kind: kind.into(),
-                            field: "content".into(),
-                        },
-                        run_id,
-                        content,
-                        image_attachments,
-                        original_truncated,
-                        status,
-                    });
-                    true
-                } else {
-                    false
-                }
-            })
-        })?;
-        Ok(EvidenceSnapshot { coverage, records })
+                records.push(row);
+                Ok(true)
+            })?;
+        Ok(EvidenceSnapshot {
+            coverage,
+            records,
+            file,
+        })
     }
 
     /// Visit complete records in one bounded read for trusted local projections.
@@ -186,6 +295,7 @@ impl SessionStore {
         visit: impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
     ) -> Result<Coverage, HarnessError> {
         self.visit_evidence_windows(session_id, false, visit)
+            .map(|(coverage, _)| coverage)
     }
 
     fn visit_evidence_windows(
@@ -193,7 +303,7 @@ impl SessionStore {
         session_id: &str,
         include_recent: bool,
         mut visit: impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
-    ) -> Result<Coverage, HarnessError> {
+    ) -> Result<(Coverage, File), HarnessError> {
         let path = self.path(session_id)?;
         let mut file = crate::private::open_read(&self.home, &path)?;
         self.check_link(&file, &path)?;
@@ -284,7 +394,7 @@ impl SessionStore {
             file.read_exact(&mut suffix)?;
             coverage.recent = visit_recent(&suffix, start, offset as u64, &mut visit)?;
         }
-        Ok(coverage)
+        Ok((coverage, file))
     }
 }
 

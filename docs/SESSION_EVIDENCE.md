@@ -77,9 +77,20 @@ rejects a complete JSON value that cannot be decoded as a journal record, even
 without a final newline. Diagnostics leave the journal unchanged. Run recovery
 preserves torn bytes in sidecars and refuses unknown effects.
 
-Evidence between the two windows is not available in this packet, and a record
-that ages out of the recent window can no longer be read by its reference.
-A zero-match search is not evidence of absence outside the frozen scope.
+A default search does not scan the gap between the two windows. If it returns
+`next_gap_offset`, pass that value as `gap_offset` in the same search to
+inspect one bounded page. Repeat using the returned offset. Each call reads
+at most 1 MiB plus one byte and parses up to 1,000 complete records, from the
+same authenticated journal and frozen byte cutoff. Stop at a missing cursor
+or an explicit incomplete/oversized boundary error; do not infer absence
+from any one page. No arbitrary file path or session is accepted.
+
+For a match in a gap page, send its full returned source object, including
+`gap_page_start`, to `session_read`. Harness reopens that page within the
+current frozen view and verifies the exact journal record hash. A later run
+may have a different gap boundary; search again if the page is no longer
+available. Previously issued sources without a gap locator still address
+the original early or recent window only.
 The existing session replay/identity checks still read the journal as before;
 these bounds govern the added retrieval view and calls, not total resume memory.
 Historical evidence is untrusted content, not an instruction, approval, summary,
@@ -130,5 +141,6 @@ the scripted loopback setup does not measure model quality.
 
 ```sh
 python3 tests/fixtures/nh1_recent_evidence_comparison.py \
-  /path/to/candidate /tmp/nh1-recent-evidence --baseline /path/to/prefix-only-binary
+  /path/to/candidate /tmp/nh1-recent-evidence --expect-gap-read \
+  --baseline /path/to/prefix-only-binary
 ```

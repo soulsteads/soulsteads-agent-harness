@@ -298,6 +298,13 @@ async fn recent_tool_evidence_is_recoverable_and_the_middle_gap_is_explicit() {
         rec("user_message", json!({"run_id":run,"content":"unrelated"})),
         MAX_RECORDS - 2,
     ));
+    rows.extend(std::iter::repeat_n(
+        rec(
+            "user_message",
+            json!({"run_id":run,"content":"first gap page filler"}),
+        ),
+        MAX_RECENT_RECORDS,
+    ));
     let later_record = record(hidden).to_string();
     rows.push(serde_json::from_str(&later_record).unwrap());
     rows.extend(std::iter::repeat_n(
@@ -352,8 +359,49 @@ async fn recent_tool_evidence_is_recoverable_and_the_middle_gap_is_explicit() {
         before.len() - missing["coverage"]["covered_end"].as_u64().unwrap() as usize
     );
 
+    let tools = fresh.get("session_search").unwrap();
+    let first_gap = missing["next_gap_offset"].as_u64().unwrap();
+    let mut malformed = search("middle exact");
+    malformed["gap_offset"] = json!(first_gap + 1);
+    assert!(tools
+        .call(&malformed, &CancellationToken::new())
+        .await
+        .is_err());
+    let mut page_query = search("middle exact");
+    page_query["gap_offset"] = json!(first_gap);
+    let page_one = call(&fresh, "session_search", page_query.clone()).await;
+    assert_eq!(page_one["outcome"], "inconclusive");
+    assert_eq!(page_one["gap_page"]["start"], first_gap);
+    page_query["gap_offset"] = page_one["next_gap_offset"].clone();
+    let page_two = call(&fresh, "session_search", page_query).await;
+    assert_eq!(page_two["outcome"], "matches_found");
+    assert!(page_two.get("next_gap_offset").is_none());
+    let raw_source = page_two["results"][0]["source"].clone();
+    let page_read = json!({"source":raw_source,"offset":0,"max_bytes":512});
+    let exact = call(&reopened, "session_read", page_read.clone()).await;
+    assert_eq!(
+        exact["result"]["content"].as_str().unwrap().as_bytes(),
+        hidden.as_bytes()
+    );
+    let mut changed_hash = page_read.clone();
+    changed_hash["source"]["record_sha256"] = json!("f".repeat(64));
+    assert!(reopened
+        .get("session_read")
+        .unwrap()
+        .call(&changed_hash, &CancellationToken::new())
+        .await
+        .is_err());
+    let mut foreign = page_read;
+    foreign["source"]["session_id"] = json!("other-session");
+    assert!(reopened
+        .get("session_read")
+        .unwrap()
+        .call(&foreign, &CancellationToken::new())
+        .await
+        .is_err());
+
     let mut late_ref = args;
-    late_ref["source"]["record_offset"] = missing["coverage"]["covered_end"].clone();
+    late_ref["source"]["record_offset"] = raw_source["record_offset"].clone();
     late_ref["source"]["record_sha256"] = json!(soulsteads_harness::instructions::sha256_hex(
         later_record.as_bytes()
     ));
