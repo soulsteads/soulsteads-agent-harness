@@ -83,9 +83,19 @@ pub struct Config {
     /// Optional authoritative goal check; does not grant tools.
     #[serde(default)]
     pub goal: Option<crate::goal::WorkboardGoalConfig>,
+    #[serde(default)]
+    pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
     #[serde(default)]
     pub delegation: Option<crate::engine::delegation::DelegationConfig>,
+}
+
+/// Optional observational journal metadata. Never grants tools or answers an approval.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationConfig {
+    #[serde(default)]
+    pub approval_waits: bool,
 }
 
 /// Operator-configured lifecycle hooks. No external code is loaded or run.
