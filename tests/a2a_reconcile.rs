@@ -23,6 +23,7 @@ struct Peer {
     seen: Arc<Mutex<Vec<String>>>,
     notify_on_send: Arc<Notify>,
     change_context: Arc<std::sync::atomic::AtomicBool>,
+    keep_working: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn peer(hold_ack: bool) -> Peer {
@@ -31,9 +32,15 @@ async fn peer(hold_ack: bool) -> Peer {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let wait = Arc::new(Notify::new());
     let change_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (requests, notify, context) = (seen.clone(), wait.clone(), change_context.clone());
+    let keep_working = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (requests, notify, context, working) = (
+        seen.clone(),
+        wait.clone(),
+        change_context.clone(),
+        keep_working.clone(),
+    );
     let app = Router::new().route("/a2a", post(move |headers: HeaderMap, body: Bytes| {
-        let (requests, notify, context) = (requests.clone(), notify.clone(), context.clone());
+        let (requests, notify, context, working) = (requests.clone(), notify.clone(), context.clone(), working.clone());
         async move {
             assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
             let rpc: Value = serde_json::from_slice(&body).unwrap();
@@ -54,7 +61,9 @@ async fn peer(hold_ack: bool) -> Peer {
                     if context.load(std::sync::atomic::Ordering::Relaxed) {
                         task["contextId"] = "wrong-context".into();
                     }
-                    task["status"]["state"] = "TASK_STATE_COMPLETED".into();
+                    if !working.load(std::sync::atomic::Ordering::Relaxed) {
+                        task["status"]["state"] = "TASK_STATE_COMPLETED".into();
+                    }
                     task["artifacts"] = json!([{"artifactId":"report", "parts":[{"text":"Independent peer report."}]}]);
                     task
                 }
@@ -69,6 +78,7 @@ async fn peer(hold_ack: bool) -> Peer {
         seen,
         notify_on_send: wait,
         change_context,
+        keep_working,
     }
 }
 
@@ -327,16 +337,21 @@ async fn cancelled_parent_refuses_recovery_even_with_a_receipt() {
 struct GoalBoard {
     address: std::net::SocketAddr,
     done: Arc<std::sync::atomic::AtomicBool>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn goal_board() -> GoalBoard {
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = done.clone();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = reads.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new().route("/api/issues/DEMO-1", axum::routing::get(move |headers: HeaderMap| {
         let state = state.clone();
+        let seen = seen.clone();
         async move {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(headers["authorization"], "Bearer wbv_reviewer_fixture");
             let (state, revision) = if state.load(std::sync::atomic::Ordering::Relaxed) {
                 ("done", 2)
@@ -354,7 +369,11 @@ async fn goal_board() -> GoalBoard {
         }
     }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    GoalBoard { address, done }
+    GoalBoard {
+        address,
+        done,
+        reads,
+    }
 }
 
 fn goal_config(
@@ -572,4 +591,79 @@ async fn durable_goal_refuses_revoked_reviewer_read_on_resume() {
         assert_eq!(*reviewer.seen.lock().unwrap(), ["SendMessage"]);
         assert_eq!(model.requests.lock().unwrap().len(), 2);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    peer.keep_working.store(true, Relaxed);
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, peer.address, &board);
+    let (mut owner, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    owner.kill().await.unwrap();
+    owner.wait().await.unwrap();
+
+    let (code, resumed) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_ne!(code, 0);
+    assert!(resumed.contains("goal_reviewer_pending"), "{resumed}");
+    let status = goal_cli(dir.path(), &cfg)
+        .args(["goal-status", &session, "--watch-secs", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let raw = String::from_utf8(status.stdout).unwrap();
+    assert!(!raw.contains("Independent peer report."), "{raw}");
+    let mut views = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let pending = views.next().unwrap();
+    assert!(
+        views.next().is_none(),
+        "watch repeats an unchanged snapshot"
+    );
+    assert_eq!(pending["disposition"], "waiting");
+    assert_eq!(pending["reason"], "reviewer_pending");
+    assert_eq!(pending["owner_live"], Value::Null);
+    assert_eq!(pending["reviewer"]["state"], "TASK_STATE_WORKING");
+    assert!(pending["reviewer"]["last_observed_at_ms"].is_number());
+    assert_eq!(pending["tools_reserved"], 2);
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(board.reads.load(Relaxed), 0);
+
+    let wrong = uuid::Uuid::new_v4().to_string();
+    let refused = goal_cli(dir.path(), &cfg)
+        .args(["cancel-goal", &session, &wrong])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let goal = pending["goal_id"].as_str().unwrap();
+    let cancelled = goal_cli(dir.path(), &cfg)
+        .args(["cancel-goal", &session, goal])
+        .output()
+        .await
+        .unwrap();
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    let cancelled: Value = serde_json::from_slice(&cancelled.stdout).unwrap();
+    assert_eq!(cancelled["goal_id"], goal);
+    assert_eq!(cancelled["disposition"], "cancelled");
+    assert_eq!(cancelled["reason"], "cancelled");
+
+    peer.keep_working.store(false, Relaxed);
+    board.done.store(true, Relaxed);
+    let (code, resumed) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_eq!(code, 4, "{resumed}");
+    assert!(resumed.contains("goal_cancelled"), "{resumed}");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(board.reads.load(Relaxed), 0);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
 }

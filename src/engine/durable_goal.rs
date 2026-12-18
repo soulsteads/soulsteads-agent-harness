@@ -159,9 +159,8 @@ pub(super) async fn preflight(
     match super::goal_reviewer::check(engine, ctx, cancel, deadline).await? {
         super::goal_reviewer::Gate::Proceed => {}
         super::goal_reviewer::Gate::Waiting(reason) => {
-            let code = Reason::classify(&reason);
             let result = paused(RunStatus::Blocked, reason);
-            transition(ctx, Disposition::Waiting, Some(code))?;
+            transition(ctx, Disposition::Waiting, Some(Reason::ReviewerPending))?;
             return Ok(Some(result));
         }
         super::goal_reviewer::Gate::Blocked(reason) => {

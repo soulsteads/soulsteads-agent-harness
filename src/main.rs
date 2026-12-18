@@ -953,6 +953,7 @@ async fn main() -> ExitCode {
                         json!({
                             "type": "durable_goal_status", "version": 1, "session_id": session,
                             "goal_id": goal, "revision": progress.revision, "disposition": progress.disposition,
+                            "reason": progress.reason,
                         })
                     );
                     ExitCode::SUCCESS
@@ -996,9 +997,14 @@ async fn main() -> ExitCode {
                         "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
                     });
                     if let Some(reviewer) = &goal.reviewer {
+                        let last_observation = records.iter().rev().find_map(|(ts, record)| {
+                            matches!(record, Record::GoalReviewerObserved { attempt_id, .. }
+                                if attempt_id == &reviewer.dispatch.attempt_id).then_some(*ts)
+                        });
                         result["reviewer"] = json!({
                             "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
                             "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                            "last_observed_at_ms": last_observation,
                         });
                     }
                     Ok((result, goal.disposition.terminal()))
