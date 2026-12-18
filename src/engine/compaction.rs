@@ -219,11 +219,15 @@ impl Engine {
         if self.goal.is_some() {
             return;
         }
-        let threshold = self.policy.limits.auto_compact_bytes;
+        let limits = &self.policy.limits;
+        let model_budget = limits
+            .model_context
+            .as_ref()
+            .and_then(|cfg| cfg.input_budget(self.provider.model()));
         let Some(sid) = req.session_id.as_deref() else {
             return;
         };
-        if threshold == 0 || cancel.is_cancelled() {
+        if (limits.auto_compact_bytes == 0 && model_budget.is_none()) || cancel.is_cancelled() {
             return;
         }
         // Anything the preview refuses (live writer, identity, unacknowledged
@@ -231,6 +235,16 @@ impl Engine {
         let Ok(preview) = self.preview_next(req) else {
             return;
         };
+        let overhead = if model_budget.is_some() {
+            let Ok(schema) = schema_estimate(&self.registry.defs_for(&self.policy.granted_tools))
+            else {
+                return;
+            };
+            request_overhead(schema, preview.request_messages)
+        } else {
+            0
+        };
+        let threshold = combined_trigger(limits.auto_compact_bytes, model_budget, overhead);
         if preview.before_bytes <= threshold {
             return;
         }
@@ -468,6 +482,56 @@ struct Attempt {
     completed: bool,
 }
 
+/// One content byte per estimated token, plus tool schemas and conservative
+/// framing. This is a trigger, not tokenizer output or proof a request fits.
+pub(super) fn schema_estimate(tools: &[crate::provider::ToolDef]) -> Result<usize, HarnessError> {
+    let bytes = serde_json::to_vec(tools)
+        .map_err(|e| HarnessError::Config(format!("cannot estimate tool schemas: {e}")))?
+        .len();
+    Ok(bytes.saturating_add(tools.len().saturating_mul(32)))
+}
+
+pub(super) fn request_overhead(schema: usize, messages: usize) -> usize {
+    schema
+        .saturating_add(64)
+        .saturating_add(messages.saturating_mul(16))
+}
+
+pub(super) fn combined_trigger(
+    byte_threshold: usize,
+    model_input_budget: Option<usize>,
+    overhead: usize,
+) -> usize {
+    let model_threshold = model_input_budget.map(|n| n.saturating_sub(overhead).max(1));
+    match (byte_threshold, model_threshold) {
+        (0, Some(m)) => m,
+        (n, Some(m)) => n.min(m),
+        (n, None) => n,
+    }
+}
+
+/// Re-arm the model trigger against total estimated input, so fixed context
+/// overhead cannot turn each small tool round into another paid summary. Keep
+/// the combined threshold below a tighter hard byte cap as before.
+pub(super) fn active_combined_trigger(
+    byte_threshold: usize,
+    hard_cap: usize,
+    model_input_budget: Option<usize>,
+    overhead: usize,
+    checkpoint_estimate: Option<usize>,
+) -> usize {
+    let Some(budget) = model_input_budget else {
+        return byte_threshold;
+    };
+    let model = active_trigger(budget, 0, checkpoint_estimate);
+    let threshold = combined_trigger(byte_threshold, Some(model), overhead);
+    if hard_cap == 0 {
+        threshold
+    } else {
+        threshold.min(hard_cap.saturating_sub(1).max(1))
+    }
+}
+
 /// Re-arm after a quarter-window of growth if the last successful checkpoint
 /// did not reach the usual low-water mark. Never defer beyond the hard cap.
 pub(super) fn active_trigger(trigger: usize, hard_cap: usize, checkpoint: Option<usize>) -> usize {
@@ -522,7 +586,27 @@ fn active_attempt_covers_attempts(attempts: &[Attempt], covered_records: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{active_attempt_covers_attempts, active_trigger, Attempt};
+    use super::{active_attempt_covers_attempts, active_combined_trigger, active_trigger, Attempt};
+
+    #[test]
+    fn model_only_checkpoint_rearms_after_real_growth_despite_fixed_overhead() {
+        let budget = Some(3_000);
+        let overhead = 3_500;
+        assert_eq!(active_combined_trigger(0, 0, budget, overhead, None), 1);
+        let checkpoint = Some(4_000); // 500 bytes plus the fixed overhead
+        for (extra_framing, history) in [(16, 570), (32, 610), (48, 680)] {
+            let threshold =
+                active_combined_trigger(0, 0, budget, overhead + extra_framing, checkpoint);
+            assert!(history <= threshold, "small round re-triggered a summary");
+        }
+        let rearmed = active_combined_trigger(0, 0, budget, overhead + 64, checkpoint);
+        assert!(1_300 > rearmed);
+        assert_eq!(
+            active_combined_trigger(2_000, 900, budget, overhead, checkpoint),
+            899
+        );
+        assert!(active_combined_trigger(0, 0, budget, overhead + 900, checkpoint) < 500);
+    }
 
     #[test]
     fn active_checkpoint_rearms_after_growth_without_deferring_past_the_hard_cap() {
