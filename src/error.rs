@@ -254,6 +254,17 @@ impl HarnessError {
         self
     }
 
+    /// Do not let a replay endpoint turn diagnostic headers into a secret channel.
+    pub(crate) fn without_router_request_id(mut self) -> Self {
+        if let Self::Provider {
+            facts: Some(facts), ..
+        } = &mut self
+        {
+            facts.router_request_id = None;
+        }
+        self
+    }
+
     /// Attach the model id the server reported serving before the failure.
     pub fn with_served_model(mut self, model: Option<String>) -> Self {
         if let Self::Provider { facts, .. } = &mut self {
