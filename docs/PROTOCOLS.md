@@ -178,6 +178,29 @@ record contains selected underlying session history, not the ephemeral remote
 entry. A provider response can still indirectly echo remote content and remains
 ordinary response history; the Harness cannot suppress that provider behavior.
 
+### Tasks (foreground, non-interactive)
+
+Tasks are off by default. Set `tasks = true` only on a trusted operator-managed
+**stdio** `[[mcp_servers]]` entry. The Harness advertises the SEP-2663 extension
+only for that entry's initial modern negotiation; it never injects Tasks on the
+2025-11-25 resolver fallback and requires the negotiated server declaration
+before polling. Streamable HTTP (including `Mcp-Name` routing) is intentionally
+not advertised for Tasks until its exact header/identity propagation is
+qualified.
+
+For one already-authorized `tools/call`, a task handle is kept only in memory
+and foreground-polled on the same peer until a terminal result or the existing
+call/parent deadline. The opaque task ID, status messages, and task errors are
+never exposed or journaled. Each poll must echo the original task ID before its
+interval, state, or terminal result is accepted. Completed results must decode
+as the original `tools/call` result before ordinary tool-result mapping. Failed
+or cancelled tasks are ordinary tool failures; `input_required` never receives
+invented user/model input, requests best-effort `tasks/cancel`, and remains an
+unknown-effect attempt because an acknowledgement is intent, not proof the
+remote work stopped. A parent cancellation/deadline can drop the polling future
+at the Engine guard, so it makes no remote-cancellation claim. There is no task
+persistence, detach, restart/recovery handle, or automatic replay.
+
 - A stdio server is a subprocess with your OS privileges. Its environment
   consists of configured entries and named pass-through variables.
 - HTTP permits HTTPS or plaintext loopback. Set `header_value_env` to name
