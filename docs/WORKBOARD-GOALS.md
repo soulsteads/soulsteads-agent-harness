@@ -68,7 +68,11 @@ instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
 
 The status includes a bounded reason such as `independent_review`, the
-last recorded readback time, and known usage coverage. Add
+last recorded readback time, and known usage coverage. Add `--human` for a
+plain-language explanation, remaining request and tool budgets, and whether
+cancellation might be available. It checks no lock or owner liveness, cannot
+grant approval, and does not predict a next wake. The default JSON is unchanged.
+Add
 `--watch-secs 15` to poll only changed local snapshots and stop on a
 terminal state. The open-run ID is recorded history, not proof of a live
 owner. In v1, `owner_live` is null: this view never takes the execution lock
