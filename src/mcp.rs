@@ -1625,3 +1625,125 @@ pub fn client_matrix() -> Value {
                      "roots": false, "completions": false, "logging": false, "oauth": false, "tasks": false}
     })
 }
+
+/// One local operator qualification, separate from runtime/model grants. Reuses
+/// the existing SDK transport, capabilities, bounded discovery and call path.
+/// The supplied TLS client forbids redirects. Arguments and replies are never
+/// recorded; the caller re-attests the credential immediately before the call.
+pub(crate) async fn probe_operator_read_only<F, Fut>(
+    client: reqwest::Client,
+    url: &str,
+    access_token: &str,
+    tool_name: &str,
+    attest: F,
+) -> Result<(), ()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if tool_name.is_empty()
+        || tool_name.len() > MAX_FULL_NAME
+        || !tool_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(());
+    }
+    let make_transport = || -> Result<_, ()> {
+        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
+            .map_err(|_| ())?;
+        auth.set_sensitive(true);
+        let mut cfg =
+            rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+                url,
+            )
+            .custom_headers(std::collections::HashMap::from([(
+                reqwest::header::AUTHORIZATION,
+                auth,
+            )]));
+        cfg.reinit_on_expired_session = false;
+        cfg.allow_stateless = true;
+        cfg.max_concurrent_requests = 1;
+        cfg.retry_config = Arc::<rmcp::transport::common::client_side_sse::NeverRetry>::default();
+        Ok(StreamableHttpClientTransport::with_client(
+            client.clone(),
+            cfg,
+        ))
+    };
+    let handler = || Handler {
+        info: client_info(),
+        tools_changed: Arc::default(),
+    };
+    let mut service = match handler()
+        .serve_with_lifecycle(make_transport()?, lifecycle())
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            if e.is_authorization_required() || !map_init_error("oauth-probe", e, "").1 {
+                return Err(());
+            }
+            let mut legacy = handler();
+            legacy.info.protocol_version = ProtocolVersion::V_2025_11_25;
+            legacy
+                .serve_with_lifecycle(make_transport()?, ClientLifecycleMode::Initialize)
+                .await
+                .map_err(|_| ())?
+        }
+    };
+    let result = async {
+        let peer = service.peer();
+        let info = peer.peer_info().ok_or(())?;
+        if !accepted_versions().contains(&info.protocol_version) {
+            return Err(());
+        }
+        let mut candidates = list_all(peer, &Limits::default())
+            .await
+            .map_err(|_| ())?
+            .into_iter()
+            .filter(|tool| tool.name == tool_name);
+        let tool = candidates.next().ok_or(())?;
+        if candidates.next().is_some()
+            || tool
+                .annotations
+                .as_ref()
+                .is_none_or(|a| a.read_only_hint != Some(true) || a.open_world_hint != Some(false))
+        {
+            return Err(());
+        }
+        let schema = &tool.input_schema;
+        if schema.get("type").and_then(Value::as_str) != Some("object")
+            || schema.get("additionalProperties").and_then(Value::as_bool) != Some(false)
+            || schema
+                .get("properties")
+                .is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty()))
+            || schema
+                .get("required")
+                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+            || schema.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "type"
+                        | "properties"
+                        | "required"
+                        | "additionalProperties"
+                        | "description"
+                        | "title"
+                        | "$schema"
+                )
+            })
+        {
+            return Err(());
+        }
+        attest().await.map_err(|_| ())?;
+        let mut params = CallToolRequestParams::new(tool_name.to_owned());
+        params.arguments = Some(serde_json::Map::new());
+        match peer.call_tool_once(params).await.map_err(|_| ())? {
+            CallToolResponse::Complete(result) if result.is_error != Some(true) => Ok(()),
+            _ => Err(()),
+        }
+    }
+    .await;
+    let _ = service.close_with_timeout(Duration::from_secs(2)).await;
+    result
+}

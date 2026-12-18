@@ -2861,6 +2861,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "reqwest",
+ "ring",
  "rmcp",
  "rustls",
  "serde",

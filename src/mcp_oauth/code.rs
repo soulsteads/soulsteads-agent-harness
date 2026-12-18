@@ -1,6 +1,6 @@
 //! Restricted public-client authorization code + S256 over a loopback callback.
 //! No browser launch, automatic reauthorization, persistence, refresh or tool dispatch.
-use super::{introspection, pinned, refused, Pins, MAX_METADATA};
+use super::{introspection, pinned, refused, vault::Credentials, Pins, MAX_METADATA};
 use reqwest::{header, Client, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Deserialize)]
 struct CodeResponse {
     access_token: String,
+    refresh_token: Option<String>,
     token_type: String,
 }
 
@@ -131,7 +132,7 @@ async fn read_callback(stream: &mut TcpStream) -> io::Result<String> {
     }
 }
 
-fn form(push: &[(&str, &str)]) -> String {
+pub(super) fn form(push: &[(&str, &str)]) -> String {
     use std::fmt::Write;
     let mut body = String::new();
     for (name, value) in push {
@@ -155,7 +156,7 @@ async fn exchange(
     code: String,
     redirect: &str,
     verifier: &str,
-) -> io::Result<String> {
+) -> io::Result<Credentials> {
     let payload = form(&[
         ("grant_type", "authorization_code"),
         ("code", &code),
@@ -164,6 +165,14 @@ async fn exchange(
         ("code_verifier", verifier),
         ("resource", &pins.resource),
     ]);
+    token_request(client, endpoint, payload).await
+}
+
+pub(super) async fn token_request(
+    client: &Client,
+    endpoint: Url,
+    payload: String,
+) -> io::Result<Credentials> {
     let mut response = client
         .post(endpoint)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -199,7 +208,14 @@ async fn exchange(
             "issuer did not return a usable Bearer access token",
         ));
     }
-    Ok(result.access_token)
+    let credentials = Credentials {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+    };
+    if !credentials.valid() {
+        return Err(refused("issuer returned invalid OAuth credentials"));
+    }
+    Ok(credentials)
 }
 
 pub(super) async fn check(
@@ -210,7 +226,7 @@ pub(super) async fn check(
     issuer_credential: &Path,
     cancel: &CancellationToken,
     publish_link: impl FnOnce(&str) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Credentials> {
     let op = async {
         // Reject missing/insecure credentials before producing an authorization URL.
         let credential = introspection::read_secret(issuer_credential)?;
@@ -275,7 +291,16 @@ pub(super) async fn check(
             &verifier,
         )
         .await?;
-        introspection::check_token(client, endpoint, pins, binding, token, credential).await
+        introspection::check_token(
+            client,
+            endpoint,
+            pins,
+            binding,
+            token.access_token.clone(),
+            credential,
+        )
+        .await?;
+        Ok(token)
     };
     tokio::select! {
         biased;
