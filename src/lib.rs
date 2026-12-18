@@ -23,6 +23,7 @@ pub mod instructions;
 pub mod interactive;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
@@ -88,6 +89,18 @@ pub fn effective_mcp_configs(
                     c.ca_file = Some(loaded.config_dir.join(ca));
                 }
             }
+            if let Some(oauth) = &mut c.oauth_slot {
+                for path in [
+                    &mut oauth.home,
+                    &mut oauth.pins,
+                    &mut oauth.key_file,
+                    &mut oauth.issuer_credential,
+                ] {
+                    if !path.is_absolute() {
+                        *path = loaded.config_dir.join(&*path);
+                    }
+                }
+            }
             if c.transport == config::McpTransport::Stdio {
                 c.cwd = Some(match (&c.cwd, workspace) {
                     (Some(p), _) if p.is_absolute() => p.clone(),
@@ -112,6 +125,17 @@ pub async fn connect_mcp(
     if loaded.config.trusted_launch.is_some() {
         return Err(HarnessError::Config(
             "[trusted_launch] MCP connections are unavailable".into(),
+        ));
+    }
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && (!client.is_empty() || workspace.is_some())
+    {
+        return Err(HarnessError::Config(
+            "OAuth session does not admit client-supplied servers or workspaces".into(),
         ));
     }
     let cfgs = effective_mcp_configs(loaded, client, workspace);
@@ -374,13 +398,28 @@ fn build_engine_from(
             tool_names.push(j.identity());
         }
     }
-    // The MCP server configuration identities are part of the pinned grants.
-    tool_names.extend(
-        cfg.mcp_servers
-            .iter()
-            .chain(opts.client_mcp.iter())
-            .map(|c| c.identity()),
-    );
+    // Preserve static and stdio identities. For OAuth, compare the same
+    // resolved configuration used to connect, then pin that connection's
+    // verified semantic authority (not a second read of mutable pin files).
+    let raw_mcp = cfg.mcp_servers.iter().chain(opts.client_mcp.iter());
+    if cfg
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+    {
+        let resolved = effective_mcp_configs(loaded, &opts.client_mcp, ws_path.as_deref());
+        tool_names.extend(raw_mcp.zip(resolved.iter()).map(|(raw, effective)| {
+            if raw.oauth_slot.is_some() {
+                opts.mcp
+                    .as_ref()
+                    .map_or_else(|| effective.identity(), |h| h.grant_identity(effective))
+            } else {
+                raw.identity()
+            }
+        }));
+    } else {
+        tool_names.extend(raw_mcp.map(|server| server.identity()));
+    }
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         tool_names.push(format!("delegation:{}", d.identity()));
     }
