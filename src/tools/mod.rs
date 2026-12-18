@@ -10,6 +10,7 @@
 //! any other process running as the same user.
 
 mod cargo_diagnostics;
+mod cargo_navigation;
 mod code;
 mod command;
 pub mod evidence;
