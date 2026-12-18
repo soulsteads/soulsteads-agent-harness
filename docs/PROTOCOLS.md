@@ -259,6 +259,15 @@ a parent-owned child, automatically advance a goal, or retry a lost send.
 
 ### A2A server
 
+A blocking `SendMessage` (with `returnImmediately: false` or omitted) waits
+for the result up to `[a2a].request_timeout_secs`. If the wait expires
+after admission and the task is still running, the server returns a JSON-RPC
+server error (`-32000`, `BLOCKING_WAIT_TIMEOUT`) instead of a successful
+working-task result. Use `error.data[0].metadata.taskId` with authenticated
+`GetTask` to follow the same task; `contextId` is also included. Do not
+resubmit the message. The task continues under its existing run deadline.
+For an immediate successful admission receipt, set `returnImmediately: true`.
+
 The A2A v1 JSON-RPC server is off by default. It needs
 `[a2a] enabled = true`, a loopback bind and an explicit `token_env`
 holding a bearer of at least 32 visible ASCII characters. Run `a2a serve`

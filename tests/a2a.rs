@@ -2769,3 +2769,69 @@ async fn a2a_history_distinguishes_two_parts_from_newline_equivalent_text() {
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
     t.srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn blocking_wait_timeout_returns_an_admitted_task_to_follow_without_resubmitting() {
+    for explicit_blocking in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let (fake, received, release) =
+            start_with_response_gate(vec![ok(text_body("fixture done"))], 0).await;
+        let mut s = Setup::new(d.path(), &fake.url);
+        s.tools = &[];
+        let t = start_with(&mut s, "request_timeout_secs = 1").await;
+        let mut params = json!({"message": user_msg("fixture message")});
+        if explicit_blocking {
+            params["configuration"] = json!({"returnImmediately": false});
+        }
+        let t_ref = &t;
+        let ((http, response), ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(t_ref.rpc("SendMessage", params), async {
+                received.await.expect("provider sees the admitted task");
+            })
+        })
+        .await
+        .expect("blocking SendMessage returns at its wait deadline");
+
+        assert_eq!(http, 200, "{response}");
+        assert!(response.get("result").is_none(), "{response}");
+        assert_eq!(code(&response), -32000);
+        assert_eq!(reason(&response), "BLOCKING_WAIT_TIMEOUT");
+        let meta = &response["error"]["data"][0]["metadata"];
+        let task_id = meta["taskId"]
+            .as_str()
+            .expect("error identifies the admitted task");
+        let (_, working) = t.rpc("GetTask", json!({"id":task_id})).await;
+        assert_eq!(working["result"]["id"], task_id);
+        assert_eq!(working["result"]["contextId"], meta["contextId"]);
+        assert_eq!(working["result"]["status"]["state"], "TASK_STATE_WORKING");
+        assert!(working["result"].get("artifacts").is_none(), "{working}");
+
+        release
+            .send(())
+            .expect("release the original provider request");
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, snapshot) = t.rpc("GetTask", json!({"id":task_id})).await;
+                if snapshot["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("original admitted task completes");
+        assert_eq!(completed["result"]["id"], task_id);
+        assert_eq!(
+            completed["result"]["artifacts"][0]["parts"][0]["text"],
+            "fixture done"
+        );
+        assert_eq!(
+            fake.requests.lock().unwrap().len(),
+            1,
+            "no second model dispatch"
+        );
+        let (_, list) = t.rpc("ListTasks", json!({})).await;
+        assert_eq!(list["result"]["totalSize"], 1);
+        t.srv.shutdown().await;
+    }
+}
