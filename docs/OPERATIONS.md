@@ -472,6 +472,10 @@ tool approval question, `/stop` cancels the turn without granting approval.
 At an idle prompt it reports that there is no active turn. It is a local
 command: the text is not sent to the model or saved as a user message.
 
+While work is active, chat keeps up to eight follow-up lines in order. If you
+type more, it warns you and ignores the extra lines rather than blocking
+`/stop`. Resubmit any ignored lines when the chat is ready.
+
 Cancellation does not undo completed effects. An interrupted tool may still
 have an unknown result; inspect it before acknowledging or retrying it.
 ACP clients can continue to use the existing `session/cancel` notification.

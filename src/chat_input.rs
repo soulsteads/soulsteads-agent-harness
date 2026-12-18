@@ -108,24 +108,35 @@ impl ChatInput {
     }
 
     /// Only the exact local command is acted on during work. Other lines
-    /// remain in order for subsequent turns (bounded type-ahead).
+    /// remain in order for subsequent turns up to the type-ahead limit.
+    /// Continue reading control input even when the queue is full; reject
+    /// further ordinary lines rather than starving cancellation.
     pub(crate) async fn during<T>(
         &mut self,
         work: impl Future<Output = T>,
         cancel: &CancellationToken,
     ) -> T {
         tokio::pin!(work);
+        let mut warned_full = false;
         loop {
             tokio::select! {
                 biased;
                 output = &mut work => return output,
-                line = self.read_line(), if !self.eof && self.queued.len() < MAX_QUEUED_LINES => {
+                line = self.read_line(), if !self.eof => {
                     match line {
                         Ok(Some(line)) if line.trim() == "/stop" => {
                             eprintln!("[cancelling the current turn]");
                             cancel.cancel();
                         }
-                        Ok(Some(line)) => self.queued.push_back(line),
+                        Ok(Some(line)) if self.queued.len() < MAX_QUEUED_LINES => {
+                            self.queued.push_back(line);
+                        }
+                        Ok(Some(_)) => {
+                            if !warned_full {
+                                eprintln!("[input queue full; additional lines are ignored this turn, but /stop still works]");
+                                warned_full = true;
+                            }
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             eprintln!("[input] {}", crate::terminal_safe(&error.to_string(), false));
