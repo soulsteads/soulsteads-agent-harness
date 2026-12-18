@@ -2828,6 +2828,11 @@ async fn model_window_counts_mcp_schema_only_after_selection_for_next_wire_reque
             replies.push(ok(text_body(
                 "Verified: disposable evidence.txt is present.",
             )));
+            replies.push(ok(call_body(
+                "after-checkpoint",
+                "read_file",
+                r#"{"path":"small.txt"}"#,
+            )));
         }
         replies.push(ok(text_body("done")));
         let model = start(replies).await;
@@ -2835,6 +2840,7 @@ async fn model_window_counts_mcp_schema_only_after_selection_for_next_wire_reque
         s.tools = &["read_file"];
         s.limits = "mcp_max_schema_bytes = 18000\n[limits.model_context]\nmodel = 'fake-model'\nwindow_tokens = 8500\nreserve_output_tokens = 1024";
         std::fs::write(s.workspace().join("evidence.txt"), "fixture ".repeat(110)).unwrap();
+        std::fs::write(s.workspace().join("small.txt"), "small round").unwrap();
         let entry = http::entry(&url, None);
         let loaded = load(&s, &format!("{entry}defer_tools=true\n"));
         let host = host(&loaded).await.unwrap();
@@ -2846,7 +2852,7 @@ async fn model_window_counts_mcp_schema_only_after_selection_for_next_wire_reque
         assert_eq!(summaries, usize::from(select));
         {
             let wire = model.requests.lock().unwrap();
-            assert_eq!(wire.len(), if select { 6 } else { 5 });
+            assert_eq!(wire.len(), if select { 7 } else { 5 });
             for request in &wire[..4] {
                 let actual: Value = serde_json::from_str(request).unwrap();
                 assert!(actual["tools"]
@@ -2873,6 +2879,22 @@ async fn model_window_counts_mcp_schema_only_after_selection_for_next_wire_reque
                     17000
                 );
                 assert!(wire[5].contains("Verified: disposable evidence.txt is present."));
+                let after_small: Value = serde_json::from_str(&wire[6]).unwrap();
+                assert!(after_small["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "mcp__web__echo"));
+                assert!(after_small["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool"
+                        && m["tool_call_id"] == "after-checkpoint"
+                        && m["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("small round")));
             }
         }
         host.shutdown().await;
