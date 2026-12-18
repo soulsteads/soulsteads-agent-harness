@@ -2835,3 +2835,227 @@ async fn blocking_wait_timeout_returns_an_admitted_task_to_follow_without_resubm
         t.srv.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn list_tasks_cursor_does_not_repeat_after_new_arrival() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let a = send_text(&t, "a", None).await;
+    let b = send_text(&t, "b", None).await;
+    let (_, p1) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1}),
+        )
+        .await;
+    let tasks = p1["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{p1}");
+    assert_eq!(tasks[0]["id"], b["id"], "newest first: {p1}");
+    let token = p1["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{p1}");
+    let c = send_text(&t, "c", None).await;
+    let (_, p2) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1, "pageToken":token}),
+        )
+        .await;
+    let tasks2 = p2["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 1, "{p2}");
+    assert_eq!(
+        tasks2[0]["id"], a["id"],
+        "page 2 must resume after B, not repeat it: {p2}"
+    );
+    let token2 = p2["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(
+        token2.is_empty(),
+        "page 2 returned the oldest task, so the walk must be exhausted: {p2}"
+    );
+    let (_, fresh) = t
+        .rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED"}))
+        .await;
+    let ids: Vec<&str> = fresh["result"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            c["id"].as_str().unwrap(),
+            b["id"].as_str().unwrap(),
+            a["id"].as_str().unwrap()
+        ],
+        "{fresh}"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_survives_retention_shifting_the_registry_front() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let a = send_text(&t, "first", None).await;
+    let b = send_text(&t, "second", None).await;
+    let (_, first) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(first["result"]["tasks"][0]["id"], b["id"], "{first}");
+    let token = first["result"]["nextPageToken"].as_str().unwrap();
+    assert!(!token.is_empty(), "{first}");
+    let c = send_text(&t, "third", None).await;
+    let (_, gone) = t.rpc("GetTask", json!({"id": a["id"]})).await;
+    assert_eq!(reason(&gone), "TASK_NOT_FOUND", "{gone}");
+    let (_, next) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(next["result"]["tasks"], json!([]), "{next}");
+    assert_eq!(next["result"]["nextPageToken"], "", "{next}");
+    assert_eq!(next["result"]["totalSize"], 2, "{next}");
+    t.srv.shutdown().await;
+
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let (_, stale) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(reason(&stale), "INVALID_PARAMS", "{stale}");
+    let (_, fresh) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(fresh["result"]["tasks"][0]["id"], c["id"], "{fresh}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_keeps_the_boundary_when_an_unseen_task_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let (fake, held_request, release) = start_with_response_gate(
+        vec![
+            ok(text_body("late first result")),
+            ok(text_body("second result")),
+            ok(text_body("third result")),
+        ],
+        0,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_concurrent_tasks = 3").await;
+    let (_, pending) = t
+        .rpc(
+            "SendMessage",
+            json!({
+                "message":user_msg("first task"),
+                "configuration":{"returnImmediately":true}
+            }),
+        )
+        .await;
+    let late = pending["result"]["task"]["id"]
+        .as_str()
+        .expect("working task")
+        .to_string();
+    tokio::time::timeout(Duration::from_secs(4), held_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = send_text(&t, "second task", None).await;
+    let third = send_text(&t, "third task", None).await;
+    let (_, first_page) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(first_page["result"]["tasks"][0]["id"], third["id"]);
+    let token = first_page["result"]["nextPageToken"].as_str().unwrap();
+    let (_, steady) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(steady["result"]["tasks"][0]["id"], second["id"]);
+    let (_, wrong_query) = t
+        .rpc(
+            "ListTasks",
+            json!({
+                "pageSize":1, "pageToken":token, "status":"TASK_STATE_COMPLETED"
+            }),
+        )
+        .await;
+    assert_eq!(code(&wrong_query), -32602, "{wrong_query}");
+
+    // Status timestamps have millisecond precision; keep the gated completion
+    // outside the latest completed task's timestamp bucket.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, task) = t.rpc("GetTask", json!({"id":late})).await;
+            if task["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, continuation) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(continuation["result"]["tasks"][0]["id"], second["id"]);
+    assert_eq!(continuation["result"]["nextPageToken"], "");
+    assert_eq!(continuation["result"]["totalSize"], 3);
+    let (_, restart) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(restart["result"]["tasks"][0]["id"], late);
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_timestamp_filter_is_typed_and_accepts_protojson_offsets() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("one result"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let task = send_text(&t, "one task", None).await;
+    let exact = task["status"]["timestamp"].as_str().unwrap();
+    // Harness emits UTC timestamps with exactly three fractional digits.
+    let milliseconds = exact.strip_suffix('Z').unwrap();
+    let offset = format!("{milliseconds}+00:00");
+    let next_nanosecond = format!("{milliseconds}000001Z");
+    for params in [
+        json!({"statusTimestampAfter":exact}),
+        json!({"status_timestamp_after":offset}),
+        json!({"statusTimestampAfter":null}),
+    ] {
+        let (_, list) = t.rpc("ListTasks", params).await;
+        assert_eq!(list["result"]["totalSize"], 1, "{list}");
+        assert_eq!(list["result"]["tasks"][0]["id"], task["id"], "{list}");
+    }
+    let (_, later) = t
+        .rpc("ListTasks", json!({"statusTimestampAfter":next_nanosecond}))
+        .await;
+    assert_eq!(later["result"]["totalSize"], 0, "{later}");
+    assert_eq!(later["result"]["tasks"], json!([]), "{later}");
+    for bad in [
+        json!({"statusTimestampAfter":123}),
+        json!({"statusTimestampAfter":[]}),
+        json!({"statusTimestampAfter":"2026-02-29T00:00:00Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.0000000001Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+24:00"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+01:-1"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.Z"}),
+        json!({"statusTimestampAfter":null,"status_timestamp_after":exact}),
+        json!({"pageToken":1}),
+    ] {
+        let (_, error) = t.rpc("ListTasks", bad.clone()).await;
+        assert_eq!(code(&error), -32602, "{bad}: {error}");
+    }
+    t.srv.shutdown().await;
+}
