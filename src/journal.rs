@@ -1106,7 +1106,7 @@ impl SessionStore {
             Ok(()) => {
                 f.set_len(0)?;
                 let _ = write!(f, "{}", std::process::id());
-                Ok(SessionLock { _file: f })
+                Ok(SessionLock { file: f })
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(HarnessError::SessionLocked(holder_pid(&mut f)))
@@ -1145,7 +1145,16 @@ fn sync_dir(home: &Path, dir: &Path) -> Result<(), HarnessError> {
 /// Holds the session's flock until dropped. The lock file itself is left in
 /// place on purpose (unlinking it would reintroduce a race).
 pub struct SessionLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Release at the end of the owning guard even if another reference
+        // temporarily survives. Process exit still provides the crash fallback.
+        let _ = self.file.unlock();
+    }
 }
 
 pub struct Journal {
@@ -1922,6 +1931,27 @@ mod lock_pid_tests {
             other => panic!("expected SessionLocked, got {:?}", other.err()),
         }
         drop(held);
+    }
+
+    #[test]
+    fn dropping_session_guard_releases_lock_with_an_extra_open_reference() {
+        let d = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(d.path(), "tester");
+        let owner = store.lock("session-0001").unwrap();
+        let extra = owner.file.try_clone().unwrap();
+        assert!(matches!(
+            store.lock("session-0001"),
+            Err(HarnessError::SessionLocked(_))
+        ));
+        drop(owner);
+        let resumed = store.lock("session-0001").unwrap();
+        // Closing the old reference must not release the new owner's lock.
+        drop(extra);
+        assert!(matches!(
+            store.lock("session-0001"),
+            Err(HarnessError::SessionLocked(_))
+        ));
+        drop(resumed);
     }
 
     #[test]
