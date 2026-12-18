@@ -425,7 +425,7 @@ async fn direct_unlisted_skill_manifests_are_verified_before_any_resource_read()
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -457,9 +457,11 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
         _ = started.notified() => {}
         result = &mut lookup => panic!("skills/get ended before its deadline: {result:?}"),
     }
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let e = lookup
+    // Real loopback I/O must stay on real time; Tokio can auto-advance a
+    // paused clock before the socket readiness event arrives.
+    let e = tokio::time::timeout(Duration::from_secs(10), lookup)
         .await
+        .expect("skills/get exceeded the test watchdog")
         .expect_err("the application deadline must bound direct skills/get");
     assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
@@ -468,7 +470,7 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     server_cancel.cancel();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -503,14 +505,15 @@ async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
         _ = started.notified() => cancel.cancel(),
         result = &mut read => panic!("skills/get ended before cancellation: {result:?}"),
     }
-    let e = read
+    let e = tokio::time::timeout(Duration::from_secs(10), read)
         .await
+        .expect("canceled skills/get exceeded the test watchdog")
         .expect_err("cancellation must interrupt pending direct skills/get");
     assert_eq!(e.code(), "mcp_skill_read_cancelled", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
-    tokio::time::timeout(Duration::from_millis(100), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while !peer_cancelled.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -617,7 +620,7 @@ async fn remote_skill_large_reply_does_not_reach_stdio_or_http_resource_validati
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn remote_skill_read_uses_the_mcp_call_budget_without_exposing_delayed_text() {
     let d = tempfile::tempdir().unwrap();
     let (url, _state, server_cancel) = http::serve(
@@ -638,21 +641,22 @@ async fn remote_skill_read_uses_the_mcp_call_budget_without_exposing_delayed_tex
     );
     let l = load(&s, &entry);
     let h = host(&l).await.unwrap();
-    let e = h
-        .read_remote_skill(
-            "web",
-            "skill://remote-skill/SKILL.md",
-            &CancellationToken::new(),
-        )
-        .await
-        .expect_err("the application deadline must bound resources/read");
+    let cancel = CancellationToken::new();
+    // Keep the clock running while the SDK exchanges real loopback frames.
+    let e = tokio::time::timeout(
+        Duration::from_secs(3),
+        h.read_remote_skill("web", "skill://remote-skill/SKILL.md", &cancel),
+    )
+    .await
+    .expect("resources/read exceeded the test watchdog")
+    .expect_err("the application deadline must bound resources/read");
     assert_eq!(e.code(), "mcp_skill_read_timeout", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
     h.shutdown().await;
     server_cancel.cancel();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn remote_skill_read_cancellation_is_distinct_and_reaches_the_peer() {
     let d = tempfile::tempdir().unwrap();
     let started = Arc::new(Notify::new());
@@ -683,14 +687,15 @@ async fn remote_skill_read_cancellation_is_distinct_and_reaches_the_peer() {
         _ = started.notified() => cancel.cancel(),
         result = &mut read => panic!("delayed read ended before cancellation: {result:?}"),
     }
-    let e = read
+    let e = tokio::time::timeout(Duration::from_secs(3), read)
         .await
+        .expect("cancelled resources/read exceeded the test watchdog")
         .expect_err("cancellation must interrupt the pending remote read");
     assert_eq!(e.code(), "mcp_skill_read_cancelled", "{e}");
     assert!(!e.to_string().contains("REMOTE-SKILL-BODY"), "{e}");
-    tokio::time::timeout(Duration::from_millis(100), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while !peer_cancelled.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
