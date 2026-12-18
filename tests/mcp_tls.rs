@@ -414,3 +414,190 @@ async fn a_missing_or_non_pem_ca_file_is_a_structured_error_at_connect() {
         assert_eq!(e.code(), "mcp_invalid_config", "{e}");
     }
 }
+
+#[tokio::test]
+async fn pinned_oauth_metadata_qualifies_without_signin_or_tool_dispatch() {
+    use axum::{http::StatusCode, response::Redirect};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::atomic::AtomicBool;
+
+    fn json_response(v: Value) -> Response {
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            v.to_string(),
+        )
+            .into_response()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let certs = make_certs(temp.path());
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&certs.server_cert)
+        .unwrap()
+        .map(|cert| cert.unwrap())
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(&certs.server_key).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let mode = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let auth = Arc::new(AtomicBool::new(false));
+    let app = axum::Router::new().fallback({
+        let (base, mode, seen, auth) = (base.clone(), mode.clone(), seen.clone(), auth.clone());
+        move |req: Request| {
+            let (base, mode, seen, auth) = (base.clone(), mode.clone(), seen.clone(), auth.clone());
+            async move {
+                let path = req.uri().path();
+                seen.lock().unwrap().push(path.to_owned());
+                if req.headers().contains_key("authorization") || req.headers().contains_key("cookie") {
+                    auth.store(true, Ordering::SeqCst);
+                }
+                let mode = mode.load(Ordering::SeqCst);
+                match path {
+                    "/resource-meta" => {
+                        if mode == 1 { return Redirect::temporary("/unexpected").into_response(); }
+                        if mode == 5 {
+                            return (StatusCode::OK, "x".repeat(65 * 1024)).into_response();
+                        }
+                        json_response(serde_json::json!({
+                            "resource": format!("{base}/{}", if mode == 2 { "different" } else { "mcp" }),
+                            "authorization_servers": [format!("{base}/issuer")],
+                            "scopes_supported": [if mode == 3 { "files:write" } else { "files:read" }],
+                            "bearer_methods_supported": ["header"]
+                        })).into_response()
+                    }
+                    "/issuer-meta" => json_response(serde_json::json!({
+                        "issuer": format!("{base}/issuer"),
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": if mode == 4 { "https://127.0.0.1:9/token".to_owned() } else { format!("{base}/token") },
+                        "revocation_endpoint": format!("{base}/revoke"),
+                        "code_challenge_methods_supported": ["S256"],
+                        "response_types_supported": ["code"],
+                        "grant_types_supported": ["authorization_code", "refresh_token"]
+                    })).into_response(),
+                    _ => StatusCode::IM_A_TEAPOT.into_response(),
+                }
+            }
+        }
+    });
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let fixture = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, app) = (acceptor.clone(), app.clone());
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(tcp).await {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, hyper_util::service::TowerToHyperService::new(app))
+                    .await;
+                }
+            });
+        }
+    });
+
+    let pins = temp.path().join("pins.toml");
+    let good = format!(
+        r#"
+resource = "{base}/mcp"
+resource_metadata = "{base}/resource-meta"
+issuer = "{base}/issuer"
+issuer_metadata = "{base}/issuer-meta"
+authorization_endpoint = "{base}/authorize"
+token_endpoint = "{base}/token"
+revocation_endpoint = "{base}/revoke"
+scopes = ["files:read"]
+"#
+    );
+    std::fs::write(&pins, &good).unwrap();
+    let p = pins.clone();
+    let ca = certs.ca.clone();
+    let cli = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .env_remove("SOULSTEADS_HARNESS_CONFIG")
+            .arg("mcp-oauth-qualify")
+            .arg("--pins")
+            .arg(p)
+            .arg("--ca-file")
+            .arg(ca)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let report: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "resource_metadata_verified": true,
+            "issuer_metadata_verified": true,
+            "sign_in_tested": false,
+            "tools_dispatched": false
+        })
+    );
+    assert_eq!(*seen.lock().unwrap(), ["/resource-meta", "/issuer-meta"]);
+
+    use soulsteads_harness::mcp_oauth::qualify;
+    let cancel = CancellationToken::new();
+    for (case, error, paths) in [
+        (1, "redirects", vec!["/resource-meta"]),
+        (2, "audience", vec!["/resource-meta"]),
+        (3, "scopes", vec!["/resource-meta"]),
+        (4, "operator pins", vec!["/resource-meta", "/issuer-meta"]),
+        (5, "64 KiB", vec!["/resource-meta"]),
+    ] {
+        seen.lock().unwrap().clear();
+        mode.store(case, Ordering::SeqCst);
+        let err = qualify(&pins, Some(&certs.ca), &cancel)
+            .await
+            .err()
+            .expect("must refuse");
+        assert!(err.to_string().contains(error), "{err}");
+        assert_eq!(*seen.lock().unwrap(), paths);
+    }
+
+    seen.lock().unwrap().clear();
+    mode.store(0, Ordering::SeqCst);
+    assert!(qualify(&pins, Some(&certs.other_ca), &cancel)
+        .await
+        .is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    std::fs::write(
+        &pins,
+        good.replace(
+            &format!("{base}/resource-meta"),
+            "https://127.0.0.1:9/metadata",
+        ),
+    )
+    .unwrap();
+    let err = qualify(&pins, Some(&certs.ca), &cancel)
+        .await
+        .err()
+        .expect("must refuse");
+    assert!(err.to_string().contains("origin"), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+    std::fs::write(&pins, &good).unwrap();
+    cancel.cancel();
+    let err = qualify(&pins, Some(&certs.ca), &cancel)
+        .await
+        .err()
+        .expect("must refuse");
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!auth.load(Ordering::SeqCst));
+    fixture.abort();
+}

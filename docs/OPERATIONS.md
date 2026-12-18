@@ -594,3 +594,32 @@ never change tool grants, replay calls, reconcile effects, or enter a parent's
 history from a child. Byte-only delegation, explicit compaction of delegated
 sessions, and compaction before a delegated run acquires its shared allowance
 remain unsupported.
+
+## Check a pinned MCP server's OAuth metadata
+
+Use `soulsteads-harness mcp-oauth-qualify --pins ./mcp-oauth-pins.toml` to
+check whether a server advertises OAuth endpoints that match URLs you already
+trust. The command does not sign in, obtain or revoke tokens, check an account,
+or enable tools. Existing stdio and static-header authentication are unchanged.
+
+Fill in the exact URLs supplied by your server operator, not values copied
+blindly from an HTTP redirect or returned by an unknown server:
+
+```toml
+resource = "https://mcp.example.com/mcp"
+resource_metadata = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+issuer = "https://login.example.com/"
+issuer_metadata = "https://login.example.com/.well-known/oauth-authorization-server"
+authorization_endpoint = "https://login.example.com/authorize"
+token_endpoint = "https://login.example.com/token"
+revocation_endpoint = "https://login.example.com/revoke"
+scopes = ["files:read"]
+```
+
+The check uses HTTPS GET for the two pinned metadata URLs only. It verifies
+the exact resource, issuer, and explicitly advertised scopes, and requires authorization code with
+S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
+and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
+for both origins. This is a narrow operator preflight, not general MCP OAuth
+discovery or conformance. Sign-in, account binding, token storage, refresh,
+revocation, and dispatch remain unimplemented.
