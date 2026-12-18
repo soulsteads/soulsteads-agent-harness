@@ -205,6 +205,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
         wait_secs: u8,
     },
+    /// Request cancellation of one exact live run owned by this local account.
+    CancelRun { session: String, run: String },
     /// Inspect this agent's delegated children/groups without model calls or writes.
     Children {
         session: String,
@@ -923,6 +925,27 @@ async fn main() -> ExitCode {
             limit,
             cursor.as_deref(),
         )),
+        Cmd::CancelRun { session, run } => {
+            if !loaded.config.limits.local_run_control {
+                return fail(
+                    &HarnessError::Config(
+                        "set limits.local_run_control = true before starting the run".into(),
+                    ),
+                    true,
+                );
+            }
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            match soulsteads_harness::journal::cancel_control::request(&store, &session, &run) {
+                Ok(()) => {
+                    println!(
+                        "{}",
+                        json!({"type":"run_cancellation_requested", "session_id":session, "run_id":run})
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
         Cmd::Show { session, human } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             // Read-only: never repairs or creates anything. Repair happens only when a run owns the session.
