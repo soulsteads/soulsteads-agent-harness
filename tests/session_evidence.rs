@@ -275,14 +275,15 @@ fn bounded_scan_and_oversized_rows_are_explicit() {
 }
 
 #[tokio::test]
-async fn missing_tool_evidence_past_record_cap_is_inconclusive_after_restart() {
-    use soulsteads_harness::journal::evidence::MAX_RECORDS;
+async fn recent_tool_evidence_is_recoverable_and_the_middle_gap_is_explicit() {
+    use soulsteads_harness::journal::evidence::{MAX_RECENT_RECORDS, MAX_RECORDS};
     let d = tempfile::tempdir().unwrap();
     let s = Setup::new(d.path(), "http://127.0.0.1:1/v1");
     let sid = "bounded-evidence";
     let run = "a1b2c3d4-1111-4111-8111-111111111111";
     let covered = "earlier exact output: café \n second line";
-    let hidden = "later exact output: out of coverage";
+    let hidden = "middle exact output: out of coverage";
+    let recent = "recent exact output: última validación";
     let record = |content| {
         rec(
             "tool_result",
@@ -299,6 +300,11 @@ async fn missing_tool_evidence_past_record_cap_is_inconclusive_after_restart() {
     ));
     let later_record = record(hidden).to_string();
     rows.push(serde_json::from_str(&later_record).unwrap());
+    rows.extend(std::iter::repeat_n(
+        rec("user_message", json!({"run_id":run,"content":"filler"})),
+        MAX_RECENT_RECORDS - 1,
+    ));
+    rows.push(record(recent));
     let path = s.seed(sid, &rows);
     let before = std::fs::read(&path).unwrap();
     let make_registry = || {
@@ -321,17 +327,33 @@ async fn missing_tool_evidence_past_record_cap_is_inconclusive_after_restart() {
         retrieved["result"]["content"].as_str().unwrap().as_bytes(),
         covered.as_bytes()
     );
-    let missing = call(&fresh, "session_search", search("later exact")).await;
+    let latest = call(&fresh, "session_search", search("recent exact")).await;
+    let latest_args = json!({
+        "source": latest["results"][0]["source"], "offset":0, "max_bytes":512
+    });
+    assert_eq!(latest["outcome"], "matches_found");
+    assert_eq!(latest["coverage"]["recent"]["records"], MAX_RECENT_RECORDS);
+    assert_eq!(latest["coverage"]["recent"]["end"], before.len());
+    let reopened = make_registry();
+    let recent_read = call(&reopened, "session_read", latest_args).await;
+    assert_eq!(
+        recent_read["result"]["content"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+        recent.as_bytes()
+    );
+    let missing = call(&fresh, "session_search", search("middle exact")).await;
     assert_eq!(missing["outcome"], "inconclusive");
     assert_eq!(missing["matches_in_coverage"], 0);
     assert_eq!(missing["coverage"]["covered_records"], MAX_RECORDS);
     assert_eq!(
         missing["coverage"]["omitted_tail_bytes"],
-        later_record.len() + 1
+        before.len() - missing["coverage"]["covered_end"].as_u64().unwrap() as usize
     );
 
     let mut late_ref = args;
-    late_ref["source"]["record_offset"] = json!(before.len() - later_record.len() - 1);
+    late_ref["source"]["record_offset"] = missing["coverage"]["covered_end"].clone();
     late_ref["source"]["record_sha256"] = json!(soulsteads_harness::instructions::sha256_hex(
         later_record.as_bytes()
     ));
