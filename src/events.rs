@@ -78,6 +78,12 @@ pub enum Event {
         skills: Vec<Value>,
         diagnostics: Vec<crate::skills::Diagnostic>,
     },
+    /// Metadata for an explicit goal readback that did not admit a model run.
+    GoalStatus {
+        goal_id: String,
+        disposition: crate::journal::goals::Disposition,
+        reason: Option<String>,
+    },
     RunStarted {
         system_sha256: String,
     },

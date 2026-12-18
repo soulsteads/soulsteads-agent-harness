@@ -1,3 +1,5 @@
+mod operator_watch;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use soulsteads_harness::config::Config;
@@ -148,6 +150,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: A2aCmd,
     },
+    /// Read an exact session's durable goal state without inference or a Workboard request.
+    GoalStatus { session: String },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -160,12 +164,31 @@ enum Cmd {
         #[arg(long)]
         human: bool,
     },
+    /// Create a separate conversation from a stable source record. No tools,
+    /// provider requests, or workspace changes. Prints lineage as JSON.
+    Fork {
+        session: String,
+        /// One-based source journal record (inclusive). Defaults to the end.
+        #[arg(long)]
+        at_record: Option<usize>,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Page through recorded tool results and run endings (metadata-only JSON).
     Observe {
         session: String,
         /// Start at 0 or continue from this journal's next_offset.
         #[arg(long, default_value_t = 0)]
         from_offset: u64,
+        /// Emit a run-bound cursor and optionally resume from an earlier one.
+        #[arg(long, requires = "run_id", conflicts_with_all = ["from_offset", "event"])]
+        reconnectable: bool,
+        /// Include recorded approval request and decision metadata (read-only).
+        #[arg(long, requires = "reconnectable")]
+        include_approvals: bool,
+        /// Cursor JSON from last reconnectable page (also needs --run).
+        #[arg(long, requires = "reconnectable")]
+        cursor: Option<String>,
         /// Filter by recorded event kind. Omit to include both kinds.
         #[arg(long, value_enum)]
         event: Option<ObservedEvent>,
@@ -175,6 +198,34 @@ enum Cmd {
         /// Maximum events on one page (1-100).
         #[arg(long, default_value_t = observation::MAX_EVENTS)]
         limit: u32,
+    },
+    /// Export one read-only lifecycle page to an explicitly approved consumer.
+    ObserveConsumer {
+        /// Private, operator-owned TOML containing the exact authorized scope.
+        #[arg(long)]
+        declaration: PathBuf,
+        /// Cursor JSON from the previous consumer page (same declaration).
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum events on one page (1-100).
+        #[arg(long, default_value_t = observation::MAX_EVENTS)]
+        limit: u32,
+    },
+    /// Watch recorded progress for one exact run. Read-only; never controls it.
+    Watch {
+        session: String,
+        /// Exact run ID from the owning client or recorded session.
+        #[arg(long = "run", value_name = "RUN_ID", allow_hyphen_values = true)]
+        run_id: String,
+        /// Resume from the last Reconnect cursor JSON, bound to this same run.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Include recorded approval request and decision metadata (read-only).
+        #[arg(long)]
+        include_approvals: bool,
+        /// Poll for newly written metadata for up to 15 seconds (0: one page).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
+        wait_secs: u8,
     },
     /// Inspect this agent's delegated children/groups without model calls or writes.
     Children {
@@ -325,6 +376,13 @@ enum A2aCmd {
         /// Existing session ID for the configured agent.
         session: String,
     },
+    /// Reconcile one independent send attempt from a stopped coordinator.
+    Reconcile {
+        /// Existing coordinator session ID; live coordinator sessions are refused.
+        session: String,
+        /// Exact local a2a_send attempt UUID from `a2a receipts`.
+        attempt: String,
+    },
     /// Fetch one current task snapshot. Peer text in the JSON result is untrusted.
     GetTask {
         /// Alias from [a2a_peers].
@@ -386,6 +444,19 @@ fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
         HarnessError::Io(_) | HarnessError::Journal(_) | HarnessError::JournalCorrupt { .. } => 3,
         _ => 2,
     })
+}
+
+fn print_observation(result: Result<observation::Page, HarnessError>) -> ExitCode {
+    match result.and_then(|page| {
+        serde_json::to_string(&page)
+            .map_err(|_| HarnessError::Journal("could not encode observation page".into()))
+    }) {
+        Ok(page) => {
+            println!("{page}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e, true),
+    }
 }
 
 #[tokio::main]
@@ -476,6 +547,7 @@ async fn main() -> ExitCode {
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
+            | Cmd::Watch { .. }
             | Cmd::Children { human: true, .. }
             | Cmd::Context {
                 cmd: ContextCmd::Preview {
@@ -497,7 +569,12 @@ async fn main() -> ExitCode {
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
-            Cmd::Run { .. } | Cmd::Sessions | Cmd::Show { .. } | Cmd::Observe { .. }
+            Cmd::Run { .. }
+                | Cmd::Sessions
+                | Cmd::Show { .. }
+                | Cmd::Observe { .. }
+                | Cmd::ObserveConsumer { .. }
+                | Cmd::Watch { .. }
         )
     {
         return fail(
@@ -711,6 +788,40 @@ async fn main() -> ExitCode {
             }
         }
         Cmd::A2a {
+            cmd: A2aCmd::Reconcile { session, attempt },
+        } => {
+            let cancel = CancellationToken::new();
+            let signal_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
+                }
+                signal_cancel.cancel();
+            });
+            match soulsteads_harness::a2a::reconcile_peer_task(
+                &loaded.config,
+                &home,
+                &session,
+                &attempt,
+                &cancel,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    println!("{}", json!(snapshot));
+                    ExitCode::from(if snapshot.peer_reported_completed() {
+                        0
+                    } else {
+                        6
+                    })
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
+        Cmd::A2a {
             cmd:
                 A2aCmd::GetTask {
                     peer,
@@ -775,9 +886,34 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::Watch {
+            session,
+            run_id,
+            cursor,
+            wait_secs,
+            include_approvals,
+        } => {
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            match operator_watch::run(
+                &store,
+                &session,
+                &run_id,
+                cursor.as_deref(),
+                wait_secs,
+                include_approvals,
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e, false),
+            }
+        }
         Cmd::Observe {
             session,
             from_offset,
+            reconnectable,
+            include_approvals,
+            cursor,
             event,
             run_id,
             limit,
@@ -787,20 +923,91 @@ async fn main() -> ExitCode {
                 ObservedEvent::RunFinished => observation::Kind::RunFinished,
             });
             let store = SessionStore::new(&home, &loaded.config.agent.id);
-            match store
-                .observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
-                .and_then(|page| {
-                    serde_json::to_string(&page).map_err(|_| {
-                        HarnessError::Journal("could not encode observation page".into())
-                    })
-                }) {
-                Ok(page) => {
-                    println!("{page}");
+            let observed = if reconnectable {
+                let cursor = cursor
+                    .as_deref()
+                    .map(observation::Cursor::parse)
+                    .transpose();
+                cursor.and_then(|c| {
+                    let run_id = run_id.as_deref().expect("clap requires --run");
+                    if include_approvals {
+                        store.observe_reconnectable_with_approvals(
+                            &session,
+                            run_id,
+                            limit,
+                            c.as_ref(),
+                        )
+                    } else {
+                        store.observe_reconnectable(&session, run_id, limit, c.as_ref())
+                    }
+                })
+            } else {
+                store.observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
+            };
+            print_observation(observed)
+        }
+        Cmd::Fork {
+            session,
+            at_record,
+            sel,
+        } => {
+            let workspace = match apply_selection(&mut loaded, &home, &sel) {
+                Ok(w) => w,
+                Err(e) => return fail(&e, true),
+            };
+            let engine = match soulsteads_harness::build_offline_engine(&loaded, &home, workspace) {
+                Ok(e) => e,
+                Err(e) => return fail(&e, true),
+            };
+            match engine.fork_session(&session, at_record) {
+                Ok((id, lineage)) => {
+                    println!(
+                        "{}",
+                        json!({"kind":"session_forked","session_id":id,
+                        "forked_from":lineage,"tools_replayed":false,"workspace_restored":false})
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::GoalStatus { session } => {
+            use soulsteads_harness::journal::{goals, Record};
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            let result = store.records_with_ts(&session).and_then(|records| {
+                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let ts = records.iter().rev().find_map(|(ts, record)| {
+                    matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
+                });
+                Ok(json!({
+                    "type": "durable_goal_status", "version": 1, "session_id": session,
+                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                    "last_readback_at_ms": ts,
+                }))
+            });
+            match result {
+                Ok(snapshot) => {
+                    println!("{snapshot}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::ObserveConsumer {
+            declaration,
+            cursor,
+            limit,
+        } => print_observation(soulsteads_harness::journal::consumer::read_page(
+            &declaration,
+            &home,
+            &loaded.config.agent.id,
+            limit,
+            cursor.as_deref(),
+        )),
         Cmd::Show { session, human } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             // Read-only: never repairs or creates anything. Repair happens only when a run owns the session.
@@ -838,6 +1045,10 @@ async fn main() -> ExitCode {
                                 &store.loose_state(Some(&session))
                             )
                         );
+                        if let Some(fork) = &st.forked_from {
+                            println!("forked from {} at record {} (no tools replayed or workspace restored)",
+                                fork.parent_session_id, fork.parent_record);
+                        }
                         for m in &st.messages {
                             if let soulsteads_harness::provider::Message::UserImages {
                                 images,
@@ -931,6 +1142,7 @@ async fn main() -> ExitCode {
                         "{}",
                         json!({"agent_id": st.agent_id, "session_id": st.session_id, "provider": st.provider, "model": st.model, "records": st.records,
                                "status": runs.last().map_or("no_runs", |r| r.status),
+                               "forked_from": st.forked_from,
                                "runs": runs.iter().map(|r| json!({"run_id": r.run_id, "status": r.status, "engine_status": r.engine_status, "reason": r.reason,
                                    "legacy_no_admission_record": r.legacy_no_admission_record, "unknown_effect_attempts": r.unknown_effect_attempts, "tool_results": r.tool_results,
                                    "tool_outcomes": r.tool_outcomes, "provider_failure": r.provider_failure, "context_limit": r.context_limit,

@@ -79,6 +79,8 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
           cargo +"$RUST_TOOLCHAIN" build --release --locked --target x86_64-unknown-linux-gnu --bin soulsteads-harness
+      - name: Run standalone Bash quickstart against a loopback model
+        run: python3 tests/quickstart_smoke.py target/x86_64-unknown-linux-gnu/release/soulsteads-harness
       - name: Package and verify both distributions
         run: |
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)

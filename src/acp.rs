@@ -535,6 +535,30 @@ pub fn replay_updates(records: &[Record], dangling: &[String]) -> Vec<s::Session
     let ident = |aid: &str| calls.get(aid).copied().unwrap_or(("", ""));
     for r in records {
         match r {
+            Record::ForkContext { message } => {
+                // Show inherited conversation without presenting historical
+                // tool calls as newly pending or replayed operations.
+                let history = match message {
+                    crate::provider::Message::User { content } => Some((true, content.clone())),
+                    crate::provider::Message::UserImages { content, images } => Some((
+                        true,
+                        crate::image::with_placeholders(content.clone(), images),
+                    )),
+                    crate::provider::Message::Assistant { content, .. } => content
+                        .as_ref()
+                        .filter(|t| !t.is_empty())
+                        .map(|text| (false, text.clone())),
+                    _ => None,
+                };
+                if let Some((user, text)) = history {
+                    let chunk = s::ContentChunk::new(text_block(text));
+                    out.push(if user {
+                        s::SessionUpdate::UserMessageChunk(chunk)
+                    } else {
+                        s::SessionUpdate::AgentMessageChunk(chunk)
+                    });
+                }
+            }
             Record::UserMessage {
                 content, images, ..
             } => out.push(s::SessionUpdate::UserMessageChunk(s::ContentChunk::new(
@@ -663,6 +687,8 @@ impl Shared {
                 // ACP servers can supply arbitrary commands; remote skill
                 // discovery is operator-configured only in this milestone.
                 skills: false,
+                refresh_before_call: false,
+                defer_tools: false,
                 source: McpSource::AcpClient,
                 require_single_link: false, // set by effective_mcp_configs
             };
@@ -1154,7 +1180,8 @@ impl Shared {
                 provider.model = Some(model);
                 engine.session_identity_model = Some(engine.provider.model().to_owned());
                 engine.provider =
-                    crate::provider::from_config(&provider).map_err(|e| map_harness(&e))?;
+                    crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
+                        .map_err(|e| map_harness(&e))?;
             }
             let out = engine
                 .run_with_images(

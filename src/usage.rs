@@ -23,6 +23,34 @@ pub struct Totals {
     pub completion_tokens: u64,
     /// Requests with missing or partial provider usage.
     pub unknown_requests: u64,
+    #[serde(skip_serializing_if = "DetailCoverage::is_empty")]
+    pub reported_breakdowns: DetailCoverage,
+}
+
+/// Known sums and how many decoded responses report each optional field.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct DetailCoverage {
+    pub cached_input_tokens: u64,
+    pub cached_input_reported: u64,
+    pub reasoning_output_tokens: u64,
+    pub reasoning_output_reported: u64,
+}
+
+impl DetailCoverage {
+    fn is_empty(&self) -> bool {
+        self.cached_input_reported == 0 && self.reasoning_output_reported == 0
+    }
+
+    fn add(&mut self, details: crate::provider::UsageDetails) {
+        if let Some(n) = details.cached_input_tokens {
+            self.cached_input_reported = self.cached_input_reported.saturating_add(1);
+            self.cached_input_tokens = self.cached_input_tokens.saturating_add(n);
+        }
+        if let Some(n) = details.reasoning_output_tokens {
+            self.reasoning_output_reported = self.reasoning_output_reported.saturating_add(1);
+            self.reasoning_output_tokens = self.reasoning_output_tokens.saturating_add(n);
+        }
+    }
 }
 
 impl Totals {
@@ -261,8 +289,17 @@ impl SessionUsage {
                 check_id,
                 prompt_tokens,
                 completion_tokens,
+                details,
                 ..
-            } => self.record(check_id.is_some(), *prompt_tokens, *completion_tokens),
+            } => {
+                let actor = if check_id.is_some() {
+                    &mut self.checker
+                } else {
+                    &mut self.worker
+                };
+                actor.add(*prompt_tokens, *completion_tokens);
+                actor.reported_breakdowns.add(*details);
+            }
             Record::ChildModelResponse { response, .. } => {
                 let n = |k: &str| response.get(k).and_then(serde_json::Value::as_u64);
                 self.children

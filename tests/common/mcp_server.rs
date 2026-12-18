@@ -17,6 +17,8 @@ use tokio::sync::Notify;
 #[derive(Clone, Default)]
 pub struct TestServer {
     pub alias_pair: bool,
+    pub catalog_variant: Option<Arc<AtomicUsize>>,
+    pub tool_calls_seen: Option<Arc<AtomicUsize>>,
     /// Tools per `tools/list` page (0 = all in one page).
     pub page: usize,
     /// Extra dummy tools `dummy_0..dummy_N` (pagination / tool-count cap).
@@ -75,6 +77,8 @@ impl TestServer {
         let g = |k: &str| std::env::var(k).ok();
         Self {
             alias_pair: false,
+            catalog_variant: None,
+            tool_calls_seen: None,
             page: g("MCPT_PAGE").and_then(|v| v.parse().ok()).unwrap_or(0),
             extra: g("MCPT_EXTRA").and_then(|v| v.parse().ok()).unwrap_or(0),
             bad: g("MCPT_BAD").is_some(),
@@ -333,7 +337,26 @@ impl ServerHandler for TestServer {
         request: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
-        let all = self.tools();
+        let mut all = self.tools();
+        let mut revoked = false;
+        if let Some(mode) = &self.catalog_variant {
+            match mode.load(Ordering::SeqCst) {
+                1 => all.retain(|t| t.name != "echo"),
+                2 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                    t.input_schema =
+                        Self::schema(json!({"different":{"type":"number"}}), &["different"]);
+                }),
+                3 => revoked = true,
+                4 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                    t.input_schema = Self::schema(
+                        json!({"text":{"type":"string","description":"x".repeat(17000)}}),
+                        &["text"],
+                    );
+                }),
+                5 => all.push(all.iter().find(|t| t.name == "echo").unwrap().clone()),
+                _ => {}
+            }
+        }
         let start: usize = request
             .and_then(|r| r.cursor)
             .and_then(|c| c.parse().ok())
@@ -344,7 +367,14 @@ impl ServerHandler for TestServer {
         if end < all.len() {
             r.next_cursor = Some(end.to_string());
         }
-        std::future::ready(Ok(r))
+        std::future::ready(if revoked {
+            Err(ErrorData::invalid_request(
+                "tools permission withdrawn",
+                None,
+            ))
+        } else {
+            Ok(r)
+        })
     }
 
     fn list_skills(
@@ -477,6 +507,9 @@ impl ServerHandler for TestServer {
         req: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + MaybeSendFuture + '_ {
+        if let Some(count) = &self.tool_calls_seen {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
         let args = req.arguments.clone().unwrap_or_default();
         let dir = self.dir.clone();
         async move {
