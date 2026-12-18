@@ -1,5 +1,6 @@
 mod goal_follow;
 mod operator_watch;
+mod worker_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -141,6 +142,11 @@ enum Cmd {
         /// Optional continuation instruction supplied before waiting starts.
         #[arg(long)]
         task: Option<String>,
+    },
+    /// Operate one explicitly enrolled local goal worker.
+    GoalWorker {
+        #[command(subcommand)]
+        cmd: worker_cli::Command,
     },
     /// List this agent's sessions.
     Sessions,
@@ -898,6 +904,10 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::GoalWorker { cmd } => match worker_cli::exec(&cfg_path, &home, cmd).await {
+            Ok(status) => ExitCode::from(exit_code(status)),
+            Err(error) => fail(&error, true),
+        },
         Cmd::GoalFollow {
             session,
             wait_seconds,

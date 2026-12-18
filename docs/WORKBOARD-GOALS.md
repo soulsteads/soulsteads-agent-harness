@@ -94,3 +94,57 @@ After completion, a new foreground follow of that terminal goal is refused.
 
 See [foreground qualification](FOREGROUND-GOAL-QUALIFICATION.md) to reproduce
 the CLI and live local-model checks.
+
+## Opt in to a local goal worker
+
+The worker is off until you enroll an existing **waiting Workboard goal** and
+explicitly run this command. It holds one exact session, not a queue, and
+never enrolls or discovers other sessions:
+
+```sh
+soulsteads-harness --config agent.toml goal-worker enroll SESSION
+soulsteads-harness --config agent.toml goal-worker run SESSION --wait-seconds 300
+```
+
+Log and process supervision are up to the operator. These commands do not
+install a service, launch a background process, or install a scheduler. Use
+the same `--home` and configuration for worker control and the original
+session. Keep them outside the granted tool workspace. The initial worker
+permits scoped local file tools only, with their existing approvals; no
+commands, MCP, peer sends, checker hooks, provider-body overrides, or
+compaction. An ask approval is never automatically granted.
+
+- **status** reads just the private enrollment; no model or Workboard calls.
+- **pause** stops new admissions and waits offline; an admitted turn can finish.
+  **resume** rearms that enrollment and does not launch a process.
+- **drain** lets the admitted turn finish, stops admitting new turns, and exits.
+  Rearm it after it exits if you want another worker.
+- **cancel** permanently revokes the enrollment and cooperatively interrupts
+  the active worker. It does not pretend to mark the authoritative goal Done
+  or reconcile a tool's effect. Explicit manual recovery is still available.
+
+The engine still checks the original goal, provider, instructions, grants,
+cumulative budgets, and current Workboard evidence before an admitted turn.
+A restart reads the existing session journal without migration. A cleanly
+recorded result isn't replayed. An unknown tool effect, torn tail, changed
+authority or blocked goal stops the worker and requires manual recovery
+instead of guessing. A supervisor may explicitly rerun a cleanly enrolled
+worker with the same command; it cannot reset its budget or deadline.
+
+To verify the restart path against a disposable Workboard and real local
+model, use the included fixture with trusted local executables and model
+weights:
+
+```sh
+python3 -B tests/fixtures/real_goal_worker.py \
+  --harness /path/to/soulsteads-harness \
+  --workboard /path/to/soulsteads-workboard \
+  --llama-server /path/to/llama-server \
+  --gguf /path/to/local-model.gguf
+```
+
+It checks that paused enrollment does not act, then kills the explicit
+worker after the fixture write is recorded and before the held transport
+response. A fresh process verifies the current independent review without
+replaying the file write or taking another model turn. The fixture uses
+loopback, a temporary workspace/database and no installed service.

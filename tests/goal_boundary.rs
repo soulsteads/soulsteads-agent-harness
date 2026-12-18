@@ -845,3 +845,403 @@ async fn foreground_goal_negative(change_config: bool, interrupt: bool) {
         );
     }
 }
+
+struct WorkerCli {
+    home: std::path::PathBuf,
+    config: std::path::PathBuf,
+    session: String,
+}
+
+impl WorkerCli {
+    fn command(home: &std::path::Path, config: &std::path::Path) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        c.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(config)
+            .arg("--home")
+            .arg(home);
+        c
+    }
+
+    async fn seed(workboard: &Board, setup: &mut Setup<'_>) -> Self {
+        let goal = format!(
+            "[goal]\nurl={:?}\nviewer_key_env='GOAL_TEST_KEY'\nproject='DEMO'\nepic='DEMO-1'\ncreated_at=42\nworker='worker'\n",
+            workboard.url
+        );
+        setup.extra_toml = Box::leak(goal.into_boxed_str());
+        let config = setup.config_path();
+        let home = setup.home();
+        let out = Self::command(&home, &config)
+            .args(["run", "Finish the fixture under the existing goal"])
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !out.status.success() && stdout.contains("goal_awaiting_review"),
+            "{stdout}"
+        );
+        let session = stdout
+            .lines()
+            .find_map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .expect("durable session");
+        Self {
+            home,
+            config,
+            session,
+        }
+    }
+
+    fn worker(&self, sub: &str) -> Command {
+        let mut command = Self::command(&self.home, &self.config);
+        command.args(["goal-worker", sub, &self.session]);
+        command
+    }
+
+    async fn start(&self) -> tokio::process::Child {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut child = self
+            .worker("run")
+            .args(["--wait-seconds", "8"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(4), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("worker owns the enrollment");
+        assert!(event.contains("worker_started"), "{event}");
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        child
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opt_in_worker_is_private_single_owner_and_controls_admission() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await the review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&workboard, &mut setup).await;
+    let journal = setup.session_path(&cli.session);
+    let original = std::fs::read(&journal).unwrap();
+    let unarmed = cli.worker("run").output().await.unwrap();
+    assert!(!unarmed.status.success());
+    assert!(String::from_utf8_lossy(&unarmed.stdout).contains("not explicitly enrolled"));
+    for step in ["enroll", "pause"] {
+        let p = cli.worker(step).output().await.unwrap();
+        assert!(p.status.success(), "{p:?}");
+    }
+    let mut worker = cli.start().await;
+    let second = cli.worker("run").output().await.unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stdout).contains("session_locked"));
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), 1);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    assert!(cli.worker("drain").output().await.unwrap().status.success());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), 1);
+    assert!(cli
+        .worker("resume")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    workboard.seen.lock().unwrap().expected = [current(epic("done", 3))].into();
+    let result = cli.worker("run").output().await.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("goal_verified"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(std::fs::read(&journal).unwrap().starts_with(&original));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_cancel_is_sticky_and_policy_changes_do_not_dispatch() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await the review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&workboard, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let original_config = setup.toml();
+    setup.grants_extra = "approval = { write_file = 'deny' }";
+    std::fs::write(&cli.config, setup.toml()).unwrap();
+    let changed = cli.worker("run").output().await.unwrap();
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("configured worker policy changed"));
+    std::fs::write(&cli.config, original_config).unwrap();
+    assert!(cli.worker("pause").output().await.unwrap().status.success());
+    let mut worker = cli.start().await;
+    assert!(cli
+        .worker("cancel")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(4)
+    );
+    assert!(!cli
+        .worker("resume")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert!(!cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        cli.worker("run").output().await.unwrap().status.code(),
+        Some(4)
+    );
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), 1);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_restart_keeps_a_known_write_and_never_dispatches_it_again() {
+    worker_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_restart_refuses_an_ambiguous_effect_before_verification_or_dispatch() {
+    worker_restart(true).await;
+}
+
+async fn worker_restart(ambiguous: bool) {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let (model, held, _release) = start_with_response_gate(
+        vec![
+            ok(text_body("Await the review.")),
+            ok(calls_body(&[(
+                "one-write",
+                "write_file",
+                r#"{"path":"record.txt","content":"written once"}"#,
+            )])),
+            ok(text_body("Held after the recorded effect.")),
+        ],
+        2,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&workboard, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    workboard.seen.lock().unwrap().expected = [
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+    ]
+    .into();
+    let mut worker = cli.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), held)
+        .await
+        .unwrap()
+        .unwrap();
+    worker.kill().await.unwrap();
+    worker.wait().await.unwrap();
+    let file = setup.workspace().join("record.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written once");
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let journal = setup.session_path(&cli.session);
+    let original = std::fs::read_to_string(&journal).unwrap();
+    if ambiguous {
+        // Leave exactly the durable journal prefix of an unacknowledged tool
+        // attempt; the on-disk effect itself is independently known to the test.
+        let prefix = original
+            .lines()
+            .take_while(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] != "tool_result")
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&journal, &prefix).unwrap();
+        let out = cli.worker("run").output().await.unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ambiguous effects"));
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), prefix);
+        assert_eq!(workboard.seen.lock().unwrap().requests.len(), 3);
+    } else {
+        workboard.seen.lock().unwrap().expected = [current(epic("done", 4))].into();
+        let out = cli.worker("run").output().await.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("goal_verified"));
+        assert!(std::fs::read_to_string(&journal)
+            .unwrap()
+            .starts_with(&original));
+        assert_eq!(workboard.seen.lock().unwrap().requests.len(), 4);
+    }
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written once");
+    let store = soulsteads_harness::journal::SessionStore::new(&cli.home, "tester");
+    let records = store.records(&cli.session).unwrap();
+    let goal = soulsteads_harness::journal::goals::progress(&records)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (goal.requests_reserved, goal.tools_reserved),
+        (if ambiguous { 2 } else { 3 }, 1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn draining_waits_for_an_admitted_turn_and_cannot_rearm_early() {
+    active_worker_control(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_interrupts_an_admitted_turn_without_another_request() {
+    active_worker_control(true).await;
+}
+
+async fn active_worker_control(cancel: bool) {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let (model, held, release) = start_with_response_gate(
+        vec![
+            ok(text_body("Await review.")),
+            ok(text_body("Current turn is complete.")),
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&workboard, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let mut steps = vec![
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+    ];
+    if !cancel {
+        steps.push(current(epic("in_review", 4)));
+    }
+    workboard.seen.lock().unwrap().expected = steps.into();
+    let mut worker = cli.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), held)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = cli
+        .worker(if cancel { "cancel" } else { "drain" })
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    if !cancel {
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "drain must not interrupt the admitted turn"
+        );
+        let early = cli.worker("resume").output().await.unwrap();
+        assert!(!early.status.success());
+        assert!(String::from_utf8_lossy(&early.stdout).contains("session_locked"));
+        release.send(()).unwrap();
+    }
+    let status = tokio::time::timeout(std::time::Duration::from_secs(6), worker.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(if cancel { 4 } else { 0 }));
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    let seen = workboard.seen.lock().unwrap();
+    assert!(
+        seen.expected.is_empty(),
+        "remaining board reads: {:?}",
+        seen.expected
+    );
+    assert_eq!(seen.requests.len(), if cancel { 3 } else { 4 });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_private_enrollment_does_not_change_a_readable_journal() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&workboard, &mut setup).await;
+    let journal = setup.session_path(&cli.session);
+    let bytes = std::fs::read(&journal).unwrap();
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(journal.with_extension("worker.json"), b"{\"version\":").unwrap();
+    let run = cli.worker("run").output().await.unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("invalid enrollment"));
+    let legacy = WorkerCli::command(&cli.home, &cli.config)
+        .args(["show", &cli.session])
+        .output()
+        .await
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), 1);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
