@@ -56,7 +56,7 @@ def measure(wire):
     }
 
 
-def run(binary, endpoint):
+def run(binary, endpoint, readonly):
     port = urlsplit(endpoint).port
     state = {"phase": "seed", "wire": [], "held": Event(), "release": Event()}
 
@@ -191,9 +191,16 @@ max_tool_calls = 4
                 state["release"].set()
 
         outputs = {}
+        if readonly:
+            # The operator narrows both recovery arms; the model cannot change config.
+            grants = 'tools = ["session_search", "session_read"]'
+            config.write_text(config.read_text().replace(
+                'tools = ["read_file", "write_file", "session_search", "session_read"]', grants
+            ))
         for phase, home in (("baseline", baseline), ("checkpoint", checkpoint)):
             state["phase"] = phase
-            result = cli(home, "run", "--session", sid, FINAL, allow_failed=True)
+            flags = ["--allow-grants-change"] if readonly else []
+            result = cli(home, "run", "--session", sid, *flags, FINAL, allow_failed=True)
             journal, = home.glob("agents/*/sessions/*.jsonl")
             rows = [json.loads(line) for line in journal.read_text().splitlines()]
             writes = [r for r in rows if r["kind"] == "tool_attempt" and r["name"] == "write_file"]
@@ -244,6 +251,7 @@ max_tool_calls = 4
         outputs["checkpoint_model_calls"] = len(summaries)
         outputs["checkpoint_usage"] = measure(summaries)
         outputs["interrupted_checkpoints"] = 1
+        outputs["read_only_recovery"] = readonly
         print(json.dumps(outputs, sort_keys=True))
         peer.shutdown()
         return 0 if all(outputs[key]["correct"] for key in ("baseline", "checkpoint")) else 1
@@ -253,8 +261,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("endpoint")
+    parser.add_argument("--read-only-recovery", action="store_true")
     args = parser.parse_args()
     url = urlsplit(args.endpoint)
     if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.netloc != f"127.0.0.1:{url.port}" or url.path != "/v1" or url.query or url.fragment:
         parser.error("endpoint must be http://127.0.0.1:PORT/v1")
-    raise SystemExit(run(args.binary.resolve(), args.endpoint))
+    raise SystemExit(run(args.binary.resolve(), args.endpoint, args.read_only_recovery))

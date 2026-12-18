@@ -59,3 +59,28 @@ python3 -B tests/fixtures/real_checkpoint_continuity.py \
   `df7a982aae58a45a8d2f163f78ffba0b8695fecf9a7cdcaf6b1a2c5c3e20e8c7`.
 - Fixture SHA-256:
   `838fb1f988f6c3cb9eb7140736cf52ac841d7c91afb1e3cf9311e631a5107df2`.
+
+## Follow-up: read-only recovery
+
+Run the same fixture with `--read-only-recovery` to narrow both recovery
+arms to `session_search` and `session_read`. The scripted seed can still
+record the one original write. This controls whether access to write tools
+was distracting the model without granting new authority on resume.
+
+The same binary, model, and server settings produced these measurements:
+
+| Result | Full history | Two checkpoints after interruption |
+| --- | --- | --- |
+| Independently correct manifest | No: reply did not contain a manifest | No: route was empty |
+| Initial recovery input tokens | 4,821 | 3,003 |
+| Total recovery prompt tokens | 9,746 | 10,579 |
+| Total recovery completion tokens | 175 | 261 |
+| Successful or attempted writes during recovery | 0 | 0 |
+
+The two checkpoints cost 3,523 additional prompt and 280 completion tokens.
+Both runs reported ordinary completion despite the wrong result; verified
+source bytes remained readable without model inference in both arms. Even
+with the smaller *first* prompt, the checkpoint arm used more recovery input
+over the whole turn. This is another negative pilot, not proof that narrower
+tools or checkpoints improve effectiveness. The updated fixture hash is
+`213d6b8beaadd3076720b9373de5db91ef271f84244b75c029691c4b951f1fe0`.
