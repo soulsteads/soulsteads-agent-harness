@@ -1,0 +1,33 @@
+# Fork a conversation
+
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
+Use the same agent configuration and workspace selection as the original
+session. A fork gets a new session ID. Continue it as you would any session:
+
+```sh
+soulsteads-harness --config agent.toml fork PARENT_SESSION_ID
+soulsteads-harness --config agent.toml run --session NEW_SESSION_ID 'Try a different approach'
+```
+
+By default, fork at the end. For an earlier position, pass `--at-record N`:
+`N` is the one-based record number in that parent's JSONL journal, including
+its header. The record must end admitted conversation work (a user message,
+assistant answer, completed tool group, run end, or completed checkpoint).
+To branch before a tool round, select the preceding admitted message, not the
+tool attempt record. A validated completed checkpoint contributes its marked
+untrusted summary, retained user anchors, and tail to the new session.
+
+The fork does not run a model, replay tools, restore files, or carry historical
+approvals, job handles, usage charges, or workboard state into the new session.
+Both sessions still see the **current** workspace. Use a separate workspace
+or version-control operation for file snapshots.
+
+Inspect the new session with `show NEW_SESSION_ID`. Its lineage records the
+source session, record number and hash of the exact source prefix; the source
+journal is not modified. Provider, instructions, workspace and tool grants
+must match both the selected point and the parent's current identity. Forking
+does not acknowledge unknown effects, repair a torn source journal, or bypass
+a running session's exclusive lock. Delegated sessions and sources above
+16 MiB are refused; the inherited serialized context is separately limited
+to 4 MiB, with up to 16 MiB of distinct retained images.

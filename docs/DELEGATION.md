@@ -1,5 +1,7 @@
 # Owned child tasks
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 An explicitly granted `delegate` tool runs and joins **one native child Engine
 per parent session**, with maximum concurrency one and nesting zero. This is
 useful for an isolated artifact task. The separately granted `delegate_group`

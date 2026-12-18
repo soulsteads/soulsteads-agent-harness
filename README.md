@@ -1,5 +1,9 @@
 # Soulsteads Harness
 
+![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
+
+**[Install from source](#install-from-source) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
+
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
 
@@ -70,7 +74,25 @@ public CI does not publish those packages. Binary distribution requires
 
 ## Run a read-only task
 
-From the extracted source directory, create a scratch project and config:
+If the Harness binary is already installed and your local server supports tool calls, run the Bash quickstart from this checkout:
+
+```bash
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_MODEL_ID
+```
+
+It reads one disposable sample file and removes the scratch session on exit. It does not install a model server or build the source preview. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
+
+To run the quickstart without cloning the repo:
+
+```bash
+export HARNESS_BASE_URL=http://127.0.0.1:8000/v1
+set -o pipefail
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID
+```
+
+This currently needs a separately built Harness binary. The v0.1.0 prerelease has no attached binary; a build-free installer requires a trusted binary to be published in the Harness release.
+
+For a manual run whose session you can inspect afterward, create a scratch project and config:
 
 ```sh
 demo=$(mktemp -d)
@@ -130,6 +152,9 @@ before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
 uncertainty and allows continuation without replaying the attempt. See
 [recovery and operator limits](docs/OPERATIONS.md#recovery) before resuming a
 mutating task or responding to a journal error.
+
+To start a new conversation from an earlier turn without rerunning tools or
+rewinding files, see [Fork a conversation](docs/conversation-forks.md).
 
 ## Operator guides
 

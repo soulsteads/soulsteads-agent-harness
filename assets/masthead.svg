@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="164" viewBox="0 0 960 164" role="img" aria-labelledby="title">
+  <title id="title">Agent Harness — Run a session you can inspect.</title>
+  <rect width="960" height="164" rx="20" fill="#132131"/>
+  <g fill="none" stroke="#cbd5e1" opacity=".18">
+    <circle cx="843" cy="82" r="72"/><circle cx="843" cy="82" r="98"/><circle cx="843" cy="82" r="125"/>
+  </g>
+  <g font-family="system-ui, sans-serif">
+    <text x="42" y="57" fill="#cbd5e1" font-size="21" letter-spacing="2" font-weight="650">SOULSTEADS   /   AGENT HARNESS</text>
+    <text x="39" y="116" fill="white" font-size="42" font-weight="700" letter-spacing="-1">Run a session you can inspect.</text>
+  </g>
+  <g transform="translate(787 26) scale(3.5)">
+  <rect x=".5" y=".5" width="31" height="31" rx="8" fill="#132131" stroke="#b5dbff"/>
+  <g transform="translate(4 4)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4Z" stroke="#b5dbff"/>
+    <path d="M7 9 10 12 7 15M13 15H17" stroke="#ffffff"/>
+  </g>
+  </g>
+</svg>
