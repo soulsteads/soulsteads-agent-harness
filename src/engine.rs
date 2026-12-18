@@ -8,6 +8,11 @@
 
 mod compaction;
 pub mod delegation;
+mod durable_goal;
+mod goal_boundary;
+use crate::journal::goals::{
+    Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
+};
 mod jobs;
 mod tasks;
 
@@ -144,6 +149,7 @@ pub struct Engine {
     pub sink: Arc<dyn EventSink>,
     /// Decides `ask` tools. Defaults to fail-closed [`DenyAsk`].
     pub approver: Arc<dyn Approver>,
+    pub(crate) record_approval_waits: bool,
     pub grants: GrantsIdentity,
     /// MCP connections whose tools are in `registry` (owned by the caller,
     /// which shuts them down; the engine only reports them).
@@ -156,6 +162,7 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
+    pub goal: Option<crate::goal::WorkboardGoal>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,6 +230,7 @@ fn visible_usage(ctx: &Ctx<'_>, limit: u64) -> Option<crate::usage::SessionUsage
 }
 
 struct Ctx<'a> {
+    goal_progress: Option<GoalProgress>,
     child: Option<delegation::ChildHandle>,
     /// This run's background command jobs (never shared across runs).
     jobs: Option<jobs::JobTable>,
@@ -238,6 +246,7 @@ struct Ctx<'a> {
     transcript: Vec<Entry>,
     /// Attempt ids of this run whose tool result was `uncertain`.
     uncertain: Vec<String>,
+    goal_permission_denied: bool,
     /// Set ONLY while a `before_stop` checker runs: attributes every event,
     /// record and tool result produced then to that check, not to the agent.
     check_id: Option<String>,
@@ -766,6 +775,40 @@ impl Engine {
         Ok(id)
     }
 
+    /// Fork admitted conversation history under the exact same identity and
+    /// grants. Does not connect to a provider, run tools, or change workspace files.
+    pub fn fork_session(
+        &self,
+        parent: &str,
+        at: Option<usize>,
+    ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
+        if self.delegation.is_some() {
+            return Err(HarnessError::SessionInvalid(
+                "cannot fork with shared delegation enabled".into(),
+            ));
+        }
+        // Refuse a missing or foreign parent before opening a lock sidecar.
+        self.store.inspect_fork_parent(parent)?;
+        let lock = self.store.lock(parent)?;
+        let source = self.store.fork_source(parent, at, &lock)?;
+        let req = RunRequest {
+            task: String::new(),
+            session_id: Some(parent.to_string()),
+            ack_interrupted: vec![],
+            allow_instruction_change: false,
+            allow_grants_change: false,
+        };
+        self.check_resume(&source.whole, &req)?;
+        self.check_resume(&source.prefix, &req)?;
+        self.check_history_images(parent, &source.messages)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let identity = self.identity(&sha256_hex(self.system_pin_text.as_bytes()));
+        let lineage = self
+            .store
+            .publish_fork(&id, &identity, source, &self.policy.limits)?;
+        Ok((id, lineage))
+    }
+
     /// Offline, read-only prediction of the FIRST working-agent request of
     /// the next run with `req.task` as its input: the same session checks
     /// (live writer, identity, unknown-effect acknowledgement) and the same
@@ -1203,7 +1246,7 @@ impl Engine {
 
     async fn run_inner_impl(
         &self,
-        req: RunRequest,
+        mut req: RunRequest,
         cancel: CancellationToken,
         new_session_id: Option<String>,
         shared_budget: Option<Arc<delegation::Budget>>,
@@ -1291,6 +1334,15 @@ impl Engine {
             && !records.iter().any(|f| matches!(f, Record::ChildFinished { task_id: id, .. } if id == task_id)))) {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
+        let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
+        let mut goal_state = records
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                Record::GoalEvidence { observation } => Some(observation.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         let owned_child = child_of.is_some();
         let budget = if let Some(b) = shared_budget {
             Some(b)
@@ -1305,6 +1357,13 @@ impl Engine {
         let deadline = budget
             .as_ref()
             .map_or(deadline, |b| deadline.min(b.deadline));
+        let deadline = goal_progress.as_ref().map_or(deadline, |goal| {
+            let remaining = goal
+                .binding
+                .deadline_ms
+                .saturating_sub(crate::events::now_ms() as u64);
+            deadline.min(Instant::now() + Duration::from_millis(remaining))
+        });
         if let Some(r) = child_of {
             journal.append(&r)?;
         }
@@ -1319,7 +1378,12 @@ impl Engine {
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
         let mut registry = self.registry.clone();
+        let mcp_selected = self
+            .mcp
+            .as_ref()
+            .map(|host| host.bind_selection(&mut registry));
         registry.bind_a2a_reads(&self.store, &session_id);
+        registry.bind_local_memory(&self.provider.endpoint_id(), self.provider.model());
         // Freeze search evidence before this run's messages or results exist.
         if crate::tools::evidence::NAMES
             .iter()
@@ -1344,6 +1408,7 @@ impl Engine {
             })?;
         }
         let mut ctx = Ctx {
+            goal_progress,
             child: None,
             jobs: None,
             budget,
@@ -1356,6 +1421,7 @@ impl Engine {
             keep: self.before_stop.is_some(),
             transcript: vec![],
             uncertain: vec![],
+            goal_permission_denied: false,
             check_id: None,
             check_transcript: vec![],
             check_attempts: vec![],
@@ -1495,6 +1561,28 @@ impl Engine {
             )?;
         }
 
+        if resumed {
+            if let Some(waiting) = durable_goal::preflight(
+                self,
+                &mut ctx,
+                &state,
+                &mut goal_state,
+                &mut req.task,
+                &cancel,
+                deadline,
+            )
+            .await?
+            {
+                if let Some(goal) = &ctx.goal_progress {
+                    ctx.emit(Event::GoalStatus {
+                        goal_id: goal.binding.goal_id.clone(),
+                        disposition: goal.disposition,
+                        reason: waiting.reason.clone(),
+                    });
+                }
+                return Ok(waiting);
+            }
+        }
         // ---- admit the run ----
         let run_id = uuid::Uuid::new_v4().to_string();
         ctx.run_id = Some(run_id.clone());
@@ -1573,7 +1661,7 @@ impl Engine {
             .filter(|n| ctx.registry.get(n).is_some())
             .cloned()
             .collect();
-        let tool_defs = ctx.registry.defs_for(&granted);
+        let tool_defs = ctx.registry.callback_defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
         // A failed stream can consume unreported tokens. Do not retry it in
@@ -1590,6 +1678,9 @@ impl Engine {
         // schedule model calls or execute tools.
         let outcome = crate::provider::strands::drive(tool_defs.clone(), async |mut driver| {
             let mut pending = None;
+            // Admission is pinned to the exact outbound definition subset per
+            // request, not whichever selectors have run since its response.
+            let mut offered = BTreeSet::new();
             let outcome = 'run: loop {
                 match driver.next().await? {
                     Callback::Model => {
@@ -1722,10 +1813,15 @@ impl Engine {
                                 messages: history,
                             })?;
                         }
+                        let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
+                        let offered_defs: Vec<_> = tool_defs.iter()
+                            .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
+                            .cloned().collect();
+                        offered = offered_defs.iter().map(|def| def.name.clone()).collect();
                         let mreq = ModelRequest {
                             max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                             messages,
-                            tools: tool_defs.clone(),
+                            tools: offered_defs,
                             require_tool_call: false,
                             max_response_bytes: limits.max_model_response_bytes,
                         };
@@ -1765,6 +1861,13 @@ impl Engine {
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
+                            if !durable_goal::reserve(&mut ctx, GoalResource::ModelRequest)? {
+                                drop(slot);
+                                break 'run self.finish(
+                                    &mut ctx, &run_id, RunStatus::LimitExceeded,
+                                    Some("goal_request_budget".into()), None, turns, used, None,
+                                ).await?;
+                            }
                             let ordinal = ctx.next_request();
                             let buffered_text = std::sync::Mutex::new(String::new());
                             let on_text = |t: &str| {
@@ -1871,6 +1974,7 @@ impl Engine {
                             check_id: None,
                             prompt_tokens: resp.usage.prompt_tokens,
                             completion_tokens: resp.usage.completion_tokens,
+                            details: resp.usage.details,
                             served_model: resp.served_model.clone(),
                         };
                         let response_event = Event::ModelResponse {
@@ -1994,6 +2098,21 @@ impl Engine {
                                 }
                                 _ => None,
                             };
+                            if let Some(goal) = &self.goal {
+                                match self.goal_boundary(
+                                    goal, &mut goal_state, &mut ctx, &mut state.messages,
+                                    &run_id, &resp, turns, used, &cancel, deadline,
+                                ).await? {
+                                    StopFlow::Finish(o) => {
+                                        driver.finish_model(resp).await?;
+                                        break 'run o;
+                                    }
+                                    StopFlow::Continue => {
+                                        driver.continue_after_stop(resp)?;
+                                        continue 'run;
+                                    }
+                                }
+                            }
                             let Some(hook) = &self.before_stop else {
                                 driver.finish_model(resp.clone()).await?;
                                 break 'run self.finish(
@@ -2051,6 +2170,8 @@ impl Engine {
                             Some((stop_status(s), stop_reason(s)))
                         } else if used >= limits.max_tool_calls {
                             Some((RunStatus::LimitExceeded, "max_tool_calls".to_string()))
+                        } else if !durable_goal::reserve(&mut ctx, GoalResource::ToolCall)? {
+                            Some((RunStatus::LimitExceeded, "goal_tool_budget".to_string()))
                         } else {
                             None
                         };
@@ -2085,6 +2206,7 @@ impl Engine {
                                 &mut used,
                                 &cancel,
                                 deadline,
+                                Some(&offered),
                             )
                             .await?
                         {
@@ -2139,6 +2261,7 @@ impl Engine {
                             // boundary for these sessions; active compaction has no
                             // delegation charge, so it is not admitted here.
                             && self.delegation.is_none()
+                            && self.goal.is_none()
                             // Child runs carry their authoritative shared delegation
                             // envelope in the context rather than in `self`.
                             && ctx.budget.is_none()
@@ -3036,6 +3159,7 @@ impl Engine {
                 check_id: Some(check_id.to_string()),
                 prompt_tokens: resp.usage.prompt_tokens,
                 completion_tokens: resp.usage.completion_tokens,
+                details: resp.usage.details,
                 served_model: resp.served_model.clone(),
             };
             if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
@@ -3153,6 +3277,7 @@ impl Engine {
                         used,
                         cancel,
                         tool_deadline,
+                        None,
                     )
                     .await?
                 {
@@ -3283,6 +3408,22 @@ impl Engine {
             provider_failure: diag,
             context_limit: context_limit.clone(),
         })?;
+        if ctx.goal_progress.is_some() {
+            let next = match status {
+                RunStatus::Completed => GoalDisposition::Verified,
+                RunStatus::Cancelled => GoalDisposition::Cancelled,
+                RunStatus::Blocked
+                    if reason.as_deref().is_some_and(|s| {
+                        s.starts_with("goal_awaiting_review")
+                            || s.starts_with("goal_no_actionable_work")
+                    }) =>
+                {
+                    GoalDisposition::Waiting
+                }
+                _ => GoalDisposition::Blocked,
+            };
+            durable_goal::transition(ctx, next)?;
+        }
         ctx.emit(Event::RunFinished {
             status: status.as_str().into(),
             reason: reason.clone(),
@@ -3313,27 +3454,37 @@ impl Engine {
         content: &str,
         truncated: bool,
     ) -> Result<(), HarnessError> {
+        // Successful recall bytes reach only the current model request stream;
+        // journal history, event observers, checkers and resumed runs get a receipt.
+        let recorded = if c.name == crate::tools::local_memory::NAME && status == "ok" {
+            crate::tools::local_memory::OMITTED
+        } else {
+            content
+        };
         if ctx.keep && ctx.run_id.is_some() {
             let e = Entry::Result {
                 attempt_id: c.attempt_id.into(),
                 status: status.into(),
-                output: content.into(),
+                output: recorded.into(),
             };
             if c.check_id.is_some() {
                 ctx.check_transcript.push(e);
             } else {
                 ctx.transcript.push(e);
             }
-            if status == "uncertain" {
-                ctx.uncertain.push(c.attempt_id.into());
-            }
+        }
+        if (ctx.keep || self.goal.is_some()) && ctx.run_id.is_some() && status == "uncertain" {
+            ctx.uncertain.push(c.attempt_id.into());
+        }
+        if self.goal.is_some() && status == "denied" {
+            ctx.goal_permission_denied = true;
         }
         ctx.journal.append(&Record::ToolResult {
             run_id: c.run_id.into(),
             attempt_id: c.attempt_id.into(),
             call_id: c.call_id.into(),
             status: status.into(),
-            content: content.into(),
+            content: recorded.into(),
             truncated,
             check_id: c.check_id.map(str::to_string),
         })?;
@@ -3354,7 +3505,7 @@ impl Engine {
             call_id: c.call_id.into(),
             name: c.name.into(),
             status: status.into(),
-            output: content.into(),
+            output: recorded.into(),
             truncated,
         });
         Ok(())
@@ -3430,6 +3581,7 @@ impl Engine {
         used: &mut u32,
         cancel: &CancellationToken,
         deadline: Instant,
+        offered: Option<&BTreeSet<String>>,
     ) -> Result<Option<(RunStatus, String)>, HarnessError> {
         let chk = ctx.check_id.clone();
         let cr = CallRef {
@@ -3451,6 +3603,29 @@ impl Engine {
                 )?;
                 return Ok(Some((RunStatus::LimitExceeded, "shared_tool_limit".into())));
             }
+        }
+        if ctx.registry.is_deferred(&call.name)
+            && !offered.is_some_and(|names| names.contains(&call.name))
+        {
+            let reason = "deferred MCP tool was not offered with its schema on this request";
+            ctx.emit(Event::ToolDenied {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                reason: reason.into(),
+            });
+            self.append_result(ctx, messages, &cr, "denied", reason, false)?;
+            return Ok(None);
+        }
+        if ctx.check_id.is_some() && call.name.starts_with("mcp_discover__") {
+            self.append_result(
+                ctx,
+                messages,
+                &cr,
+                "denied",
+                "deferred MCP discovery is not a checker tool",
+                false,
+            )?;
+            return Ok(None);
         }
         let parsed_args: Option<Value> = serde_json::from_str(&call.arguments).ok();
         let granted = self.policy.authorize_tool(&call.name).is_ok();
@@ -3584,6 +3759,16 @@ impl Engine {
                         arguments: args.clone(),
                         effect,
                     };
+                    if self.record_approval_waits {
+                        // Metadata only. This is not an effect attempt and
+                        // does not change which approver can decide it.
+                        ctx.journal.append(&Record::ApprovalRequested {
+                            run_id: run_id.into(),
+                            attempt_id: attempt_id.into(),
+                            effect: effect.into(),
+                            check_id: cr.check_id.map(str::to_string),
+                        })?;
+                    }
                     match guarded(self.approver.approve(&areq, cancel), cancel, deadline).await {
                         Err(s) => {
                             let (st, why) = (stop_status(s), stop_reason(s));
@@ -3775,14 +3960,18 @@ impl Engine {
                 // an interrupted read cannot leave a remote effect to reconcile.
                 if matches!(
                     call.name.as_str(),
-                    crate::a2a::GET_TOOL | crate::a2a::WAIT_TOOL
+                    crate::a2a::GET_TOOL | crate::a2a::WAIT_TOOL | crate::tools::local_memory::NAME
                 ) {
                     self.append_result(
                         ctx,
                         messages,
                         &cr,
                         "cancelled",
-                        &format!("A2A task read stopped ({why}); no snapshot returned"),
+                        &if call.name == crate::tools::local_memory::NAME {
+                            format!("Memory recall stopped ({why}); no data returned")
+                        } else {
+                            format!("A2A task read stopped ({why}); no snapshot returned")
+                        },
                         false,
                     )?;
                     return Ok(Some((stop_status(s), why)));

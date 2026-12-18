@@ -4,6 +4,7 @@ mod openai;
 mod responses;
 pub(crate) mod strands;
 
+pub(crate) use openai::endpoint_hash;
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
 pub use crate::error::RouterErrorCategory;
@@ -17,9 +18,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) fn from_config(cfg: &ProviderConfig) -> Result<Arc<dyn Provider>, HarnessError> {
+pub(crate) fn from_config(
+    cfg: &ProviderConfig,
+    memory_enabled: bool,
+) -> Result<Arc<dyn Provider>, HarnessError> {
     match cfg.kind()? {
-        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config(cfg)?)),
+        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config_for_memory(
+            cfg,
+            memory_enabled,
+        )?)),
         ProviderKind::Responses => Ok(Arc::new(responses::Responses::from_config(cfg)?)),
     }
 }
@@ -77,10 +84,34 @@ pub struct ModelRequest {
     pub max_response_bytes: usize,
 }
 
+/// Optional breakdowns of reported prompt/completion tokens, not additional tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct UsageDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+impl UsageDetails {
+    pub fn is_empty(&self) -> bool {
+        self.cached_input_tokens.is_none() && self.reasoning_output_tokens.is_none()
+    }
+
+    pub(crate) fn from_wire(value: &Value, input: &str, output: &str) -> Self {
+        Self {
+            cached_input_tokens: value[input]["cached_tokens"].as_u64(),
+            reasoning_output_tokens: value[output]["reasoning_tokens"].as_u64(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "UsageDetails::is_empty")]
+    pub details: UsageDetails,
 }
 
 #[derive(Debug, Clone)]

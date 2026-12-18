@@ -10,11 +10,13 @@
 //! any other process running as the same user.
 
 mod cargo_diagnostics;
+mod cargo_navigation;
 mod code;
 mod command;
 pub mod evidence;
 mod fs;
 pub mod jobs;
+pub(crate) mod local_memory;
 mod read_batch;
 mod rust_declaration;
 
@@ -120,7 +122,9 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     read_batch: Option<Arc<ReadBatch>>,
+    local_memory: Option<local_memory::LocalMemory>,
     a2a_reads: Vec<crate::a2a::TaskTool>,
+    deferred: std::collections::BTreeSet<String>,
 }
 
 impl ToolRegistry {
@@ -132,8 +136,31 @@ impl ToolRegistry {
         self.tools.insert(t.name().to_string(), t);
     }
 
+    pub(crate) fn defer(&mut self, name: &str) {
+        self.deferred.insert(name.to_owned());
+    }
+
+    pub(crate) fn is_deferred(&self, name: &str) -> bool {
+        self.deferred.contains(name)
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    pub(crate) fn register_local_memory(&mut self, memory: local_memory::LocalMemory) {
+        self.register(Arc::new(memory.clone()));
+        self.local_memory = Some(memory);
+    }
+
+    pub(crate) fn bind_local_memory(&mut self, endpoint: &str, model: &str) {
+        if self
+            .local_memory
+            .as_ref()
+            .is_some_and(|source| !source.admits(endpoint, model))
+        {
+            self.tools.remove(local_memory::NAME);
+        }
     }
 
     pub(crate) fn register_a2a_read(&mut self, tool: crate::a2a::TaskTool) {
@@ -186,9 +213,27 @@ impl ToolRegistry {
     }
 
     pub fn defs_for(&self, granted: &std::collections::BTreeSet<String>) -> Vec<ToolDef> {
+        self.filtered_defs_for(granted, false)
+    }
+
+    /// Internal Strands callback aliases only; not a model-visible catalog.
+    pub(crate) fn callback_defs_for(
+        &self,
+        granted: &std::collections::BTreeSet<String>,
+    ) -> Vec<ToolDef> {
+        self.filtered_defs_for(granted, true)
+    }
+
+    fn filtered_defs_for(
+        &self,
+        granted: &std::collections::BTreeSet<String>,
+        include_deferred: bool,
+    ) -> Vec<ToolDef> {
         self.tools
             .values()
-            .filter(|t| granted.contains(t.name()))
+            .filter(|t| {
+                granted.contains(t.name()) && (include_deferred || !self.is_deferred(t.name()))
+            })
             .map(|t| ToolDef {
                 name: t.name().to_string(),
                 description: t.description().to_string(),

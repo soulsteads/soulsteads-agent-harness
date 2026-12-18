@@ -16,6 +16,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "run_command",
     "session_search",
     "session_read",
+    crate::tools::local_memory::NAME,
     "delegate",
     "delegate_group",
     "child_start",
@@ -36,6 +37,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
 /// granted together or not at all.
 pub const JOB_TOOLS: [&str; 4] = ["job_start", "job_status", "job_wait", "job_cancel"];
 const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
+
+pub use crate::tools::local_memory::Config as MemoryConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,9 @@ pub struct Config {
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
     pub commands: Option<CommandsConfig>,
+    /// Explicit local recall only. No memory writer is supported.
+    #[serde(default)]
+    pub memory: Option<MemoryConfig>,
     /// Opt-in kernel identity isolation for the foreground command path.
     #[serde(default)]
     pub trusted_launch: Option<crate::trusted_launch::TrustedLaunch>,
@@ -74,9 +80,22 @@ pub struct Config {
     /// behaves exactly as before hooks existed.
     #[serde(default)]
     pub hooks: HooksConfig,
+    /// Optional authoritative goal check; does not grant tools.
+    #[serde(default)]
+    pub goal: Option<crate::goal::WorkboardGoalConfig>,
+    #[serde(default)]
+    pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
     #[serde(default)]
     pub delegation: Option<crate::engine::delegation::DelegationConfig>,
+}
+
+/// Optional observational journal metadata. Never grants tools or answers an approval.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationConfig {
+    #[serde(default)]
+    pub approval_waits: bool,
 }
 
 /// Operator-configured lifecycle hooks. No external code is loaded or run.
@@ -797,6 +816,13 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Revalidate the exposed tool against the live list immediately before dispatch.
+    /// The startup catalog remains the maximum set offered to this model.
+    #[serde(default)]
+    pub refresh_before_call: bool,
+    /// Offer a compact selector instead of all admitted schemas on the model wire.
+    #[serde(default)]
+    pub defer_tools: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -912,6 +938,12 @@ impl McpServerConfig {
         // recorded grants identity; explicit remote-skill discovery is pinned.
         if self.skills {
             canon["skills"] = serde_json::json!(true);
+        }
+        if self.defer_tools {
+            canon["defer_tools"] = serde_json::json!(true);
+        }
+        if self.refresh_before_call {
+            canon["refresh_before_call"] = serde_json::json!(true);
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
@@ -1310,6 +1342,19 @@ impl Config {
             ));
         }
         self.provider.kind()?;
+        if let Some(goal) = &self.goal {
+            goal.validate()?;
+            if self
+                .hooks
+                .before_stop
+                .as_ref()
+                .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "[goal] and enabled [hooks.before_stop] cannot be used together".into(),
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for t in &self.grants.tools {
             if !KNOWN_TOOLS.contains(&t.as_str()) {
@@ -1325,6 +1370,21 @@ impl Config {
                     "grants.approval names `{t}`, which is not in grants.tools"
                 )));
             }
+        }
+        if let Some(memory) = &self.memory {
+            memory.validate()?;
+            crate::tools::local_memory::validate_recipient(&self.provider.resolve_base_url()?)?;
+        }
+        if self
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::tools::local_memory::NAME)
+            && self.memory.is_none()
+        {
+            return Err(HarnessError::Config(
+                "memory_recall grant requires [memory]".into(),
+            ));
         }
         if !self.grants.tools.is_empty() {
             let ws = self.grants.workspace.as_ref().ok_or_else(|| {

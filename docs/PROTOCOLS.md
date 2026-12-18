@@ -110,6 +110,32 @@ Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
 names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
 OAuth, sampling, elicitation, or prompt browsing surface.
+For operator-configured servers, opt into `refresh_before_call = true` to
+recheck the exact advertised definition on the same bounded MCP connection
+immediately before sending each call. A removed, changed, duplicate or
+inaccessible definition is not dispatched. The startup catalog and its
+approval modes stay fixed; newly listed tools are never picked up mid-run.
+This is a best-effort check against server drift, not an atomic server-side
+assertion: use this only with servers you trust to execute the listed tool.
+Omit the option to retain the existing direct-mode behavior.
+
+### Deferred tool schemas
+
+Set `defer_tools = true` on an operator-configured server to send only
+`mcp_discover__SERVER` initially. The selector lists the names of already
+authorized tools, with an optional page offset. To load one schema, select
+its exact namespaced name. The exact schema appears on the next model
+request, not in the response that asked to select it. A guessed tool or a
+call in that same response does not dispatch. Up to eight selections
+(up to 32 KiB total) are scoped to the current run; a new or resumed run
+starts with none. Unselected provider schemas remain off the wire.
+
+The catalog does not add grants or change approvals. Selection and dispatch
+both recheck the startup definition on the configured MCP connection, so
+new, removed, revoked or changed tools do not silently replace it. Reconnect
+to review and adopt an intentional server-side catalog change. This reduces
+the model request size; it does not avoid the initial MCP
+`tools/list` needed to validate the catalog. Direct mode is unchanged.
 
 ### Skills-over-MCP (read-only preview)
 
@@ -165,8 +191,8 @@ Grant `a2a_send` and configure a named peer under `[a2a_peers.NAME]` with a
 literal loopback address and a bearer `token_env` reference. A send needs
 operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
 It does not inherit the coordinator's conversation or tools. A successful
-response contains a task ID, a peer-reported state and optional bounded
-untrusted text. With `return_immediately = true` the coordinator can return
+response contains a task ID, a peer-reported state, a peer-context hash for
+reconciliation and optional bounded untrusted text. With `return_immediately = true` the coordinator can return
 while the peer is still working. A lost or unusable receipt means uncertainty.
 The harness never resends automatically.
 
@@ -197,6 +223,32 @@ and credentials. `get-task` makes one read through the configured alias and
 checks the exact returned task ID. An explicit `--wait SECONDS` (1–60) reads
 serially until a terminal state, the first error, or expiry. Expiry reports
 the last observed state if available. Use evidence to verify completion.
+
+### Reconcile a recorded independent peer send
+
+After the coordinator stops, list the original send attempts and choose the
+exact local attempt UUID. One reconciliation reads one current snapshot of
+that same peer task; it never submits, restarts, or cancels anything.
+
+```bash
+soulsteads-harness --config agent.toml a2a receipts SESSION
+soulsteads-harness --config agent.toml a2a reconcile SESSION ATTEMPT
+```
+
+Leave the original peer configured and keep both `a2a_send` and
+`a2a_get_task` granted. The read must be allowed without overriding the
+configured approval policy. The command checks the complete local journal's
+approved send attempt and peer binding, and verifies both the returned task
+ID and a hash of its original peer context. It neither needs nor prints the
+peer's context ID. A changed or revoked route, missing send acknowledgement,
+cancelled coordinator, or historical receipt without a context binding is
+reported as non-success. A live coordinator still holds its session lock;
+stop it before attempting recovery.
+
+Exit 0 means only that the peer reports Completed; other reported task states
+are returned as JSON with exit 6. Peer text remains untrusted. The result is
+operator evidence: it does not update the journal, transfer authority, restart
+a parent-owned child, automatically advance a goal, or retry a lost send.
 
 ### A2A server
 

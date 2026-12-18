@@ -20,7 +20,10 @@
 
 pub mod children;
 pub mod compaction;
+pub mod consumer;
 pub mod evidence;
+pub mod fork;
+pub mod goals;
 pub mod jobs;
 pub mod observation;
 
@@ -77,6 +80,20 @@ pub struct ContextLimit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
+    GoalBound {
+        binding: goals::Binding,
+    },
+    GoalEvidence {
+        observation: crate::goal::GoalState,
+    },
+    GoalReserved {
+        resource: goals::Resource,
+        ordinal: u32,
+    },
+    GoalDisposition {
+        disposition: goals::Disposition,
+        revision: u64,
+    },
     /// Immutable aggregate allowance, persisted before any parent/child call.
     DelegationEnvelope {
         policy_sha256: String,
@@ -199,6 +216,11 @@ pub enum Record {
         check_id: Option<String>,
         prompt_tokens: Option<u64>,
         completion_tokens: Option<u64>,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::provider::UsageDetails::is_empty"
+        )]
+        details: crate::provider::UsageDetails,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         served_model: Option<String>,
     },
@@ -231,9 +253,13 @@ pub enum Record {
         messages_sha256: String,
     },
     /// Reservation charged durably before the single tool-free summary call.
-    CompactionStarted { request: compaction::Reservation },
+    CompactionStarted {
+        request: compaction::Reservation,
+    },
     /// A summary completion is never a task/run completion.
-    CompactionFinished { result: compaction::Completion },
+    CompactionFinished {
+        result: compaction::Completion,
+    },
     SessionStarted {
         agent_id: String,
         session_id: String,
@@ -251,6 +277,14 @@ pub enum Record {
         /// Sorted granted tool names. Absent in journals written before M2.
         #[serde(default)]
         tools: Option<Vec<String>>,
+    },
+    /// Provenance only: no inherited tool authority, job, or active run.
+    SessionForked {
+        lineage: fork::Lineage,
+    },
+    /// Inherited, admitted conversation data; never an executable tool attempt.
+    ForkContext {
+        message: Message,
     },
     /// Operator explicitly allowed a changed instruction set on resume.
     InstructionsChanged {
@@ -270,6 +304,15 @@ pub enum Record {
     SkillsDiscovered {
         skills: Vec<serde_json::Value>,
         diagnostics: serde_json::Value,
+    },
+    /// Optional, informational record written before the existing approver is
+    /// invoked. Not a tool attempt, a decision or replay authority.
+    ApprovalRequested {
+        run_id: String,
+        attempt_id: String,
+        effect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_id: Option<String>,
     },
     /// The approval decision for an `ask` tool (or a policy denial), made
     /// durable BEFORE the effect (before the `tool_attempt`, which only follows
@@ -292,7 +335,9 @@ pub enum Record {
     /// The run was accepted: session opened, identity and grants verified,
     /// interrupted work reconciled. Written before anything of the run runs.
     /// Absent in journals written before M6a (legacy; see [`derive_runs`]).
-    RunAdmitted { run_id: String },
+    RunAdmitted {
+        run_id: String,
+    },
     /// The run is about to make its first model request (written after
     /// `run_admitted` and the user message). Before M6a it was written first.
     RunStarted {
@@ -393,6 +438,12 @@ pub enum Record {
     /// `blocked`, or a fail-closed outcome: `invalid`, `error`, `timeout`,
     /// `cancelled`, `interrupted`. For `continue`, `feedback` is the message
     /// delivered to the agent (replayed into the session context on resume).
+    GoalDecision {
+        run_id: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
     BeforeStopDecision {
         run_id: String,
         check_id: String,
@@ -501,6 +552,7 @@ pub struct SessionState {
     pub recorded_uncertainty: bool,
     /// Assistant tool calls never attempted and never answered (safe to mark not executed).
     pub unattempted: Vec<Pending>,
+    pub forked_from: Option<fork::Lineage>,
     pub records: usize,
     pub torn_tail: Option<TornTail>,
     /// The last record was complete but lacked its newline terminator.
@@ -807,6 +859,15 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
+        self.create_with_records(session_id, id, &[])
+    }
+
+    fn create_with_records(
+        &self,
+        session_id: &str,
+        id: &SessionIdentity,
+        initial: &[Record],
+    ) -> Result<Journal, HarnessError> {
         let path = self.path(session_id)?;
         crate::private::ensure_dirs(&self.home, &self.dir)?;
         // Atomic creation: the header is written and fsynced into a hidden
@@ -837,6 +898,7 @@ impl SessionStore {
                 workspace: id.workspace.clone(),
                 tools: Some(id.tools.clone()),
             })
+            .and_then(|_| initial.iter().try_for_each(|r| j.append(r)))
             .and_then(|_| {
                 self.rename_into_place(&tmp, &path)
                     .map_err(HarnessError::from)
@@ -1008,6 +1070,24 @@ impl SessionStore {
             .ok()
             .and_then(|_| s.trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    /// Hold a stopped session's existing lock against concurrent runs. This
+    /// opens read-only and does not create, truncate or change its PID marker.
+    pub(crate) fn lock_existing_for_read(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionLock, HarnessError> {
+        let path = self.path(session_id)?.with_extension("lock");
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(SessionLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(HarnessError::SessionLocked(holder_pid(&mut file)))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// Exclusive advisory lock (`flock`, via `File::try_lock`) held for the
@@ -1428,6 +1508,13 @@ fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
             "journal has no session_started header".into(),
         ));
     }
+    if st
+        .forked_from
+        .as_ref()
+        .is_some_and(|lineage| st.records < lineage.context_messages.saturating_add(2))
+    {
+        return Err(corrupt(0, "incomplete inherited fork context"));
+    }
     let Scan {
         resolved,
         attempted,
@@ -1476,8 +1563,21 @@ fn apply(
     scan: &mut Scan,
     offset: usize,
 ) -> Result<(), HarnessError> {
+    if st.forked_from.as_ref().is_some_and(|lineage| {
+        st.records <= lineage.context_messages.saturating_add(2)
+            && !matches!(r, Record::ForkContext { .. })
+    }) {
+        return Err(corrupt(
+            offset,
+            "inherited fork context must precede live records",
+        ));
+    }
     match r {
-        Record::ProviderDispatch { .. }
+        Record::GoalBound { .. }
+        | Record::GoalEvidence { .. }
+        | Record::GoalReserved { .. }
+        | Record::GoalDisposition { .. }
+        | Record::ProviderDispatch { .. }
         | Record::GroupState { .. }
         | Record::DelegationEnvelope { .. }
         | Record::DelegationCharge { .. }
@@ -1542,6 +1642,29 @@ fn apply(
                 "record before session_started".into(),
             ))
         }
+        Record::SessionForked { lineage } => {
+            if st.records != 2
+                || !valid_session_id(&lineage.parent_session_id)
+                || lineage.parent_session_id == st.session_id
+                || lineage.parent_record == 0
+                || lineage.context_messages == 0
+            {
+                return Err(corrupt(offset, "invalid fork lineage"));
+            }
+            st.forked_from = Some(lineage);
+        }
+        Record::ForkContext { message } => {
+            let Some(lineage) = &st.forked_from else {
+                return Err(corrupt(offset, "inherited context without fork lineage"));
+            };
+            if st.records > lineage.context_messages.saturating_add(2)
+                || st.messages.len() >= lineage.context_messages
+                || matches!(message, Message::System { .. })
+            {
+                return Err(corrupt(offset, "unexpected inherited fork context"));
+            }
+            st.messages.push(message);
+        }
         Record::InstructionsChanged { new_sha256, .. } => st.system_sha256 = new_sha256,
         Record::SkillsDiscovered { .. } => {}
         Record::GrantsChanged {
@@ -1552,6 +1675,27 @@ fn apply(
             st.grants_recorded = true;
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
+        }
+        Record::ApprovalRequested {
+            run_id,
+            attempt_id,
+            check_id,
+            ..
+        } => {
+            if st.open_run.as_deref() != Some(run_id.as_str())
+                || !scan.pending.iter().rev().any(|entry| {
+                    entry.run_id == run_id
+                        && entry.attempt_id == attempt_id
+                        && entry.check_id == check_id
+                })
+                || scan.attempted.contains(&attempt_id)
+                || scan.resolved.contains(&attempt_id)
+            {
+                return Err(corrupt(
+                    offset,
+                    "approval_requested does not identify an open pending attempt",
+                ));
+            }
         }
         Record::ApprovalDecision { attempt_id, .. } => {
             if !scan.known.contains(&attempt_id) {
@@ -1669,6 +1813,15 @@ fn apply(
         Record::BeforeStopCheck {
             run_id, check_id, ..
         } => st.pending_check = Some((run_id, check_id)),
+        Record::GoalDecision {
+            decision, feedback, ..
+        } => {
+            if decision == "continue" {
+                if let Some(content) = feedback {
+                    st.messages.push(Message::User { content });
+                }
+            }
+        }
         Record::BeforeStopDecision {
             check_id,
             decision,
