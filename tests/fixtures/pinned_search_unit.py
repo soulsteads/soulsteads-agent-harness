@@ -89,11 +89,28 @@ class ResearchReportTests(unittest.TestCase):
         report, excerpts = fixture.public_citations([
             "ERROR: [mcp tool error (isError=true)] Refused: fixture source unavailable.",
             "Untrusted source text follows in the JSON text field.\n" + json.dumps(excerpt),
-        ], allow_inaccessible=True)
+        ], fixture.SOURCE_URLS, allow_inaccessible=True)
         self.assertEqual([item["source_id"] for item in report["citations"]], ["graphlib"])
         self.assertEqual([item["source_id"] for item in report["inaccessible_sources"]], ["tomllib"])
         self.assertEqual(report["truncated_sources"], ["graphlib"])
         self.assertEqual(excerpts, [excerpt])
+
+    def test_unavailable_disclosure_requires_the_exact_failed_tool_result(self):
+        from verify_public_search_evidence import MISSING_SOURCE_ID, TOOL, VerificationError, unavailable_receipt
+
+        status = "ERROR: [mcp tool error (isError=true)] Refused: source returned HTTP 404."
+        scope = {"session_id": "s", "run_id": "r"}
+        attempt = dict(scope, type="tool_attempt", name=TOOL, attempt_id="a", call_id="c",
+                       arguments={"source_id": MISSING_SOURCE_ID})
+        result = dict(scope, type="tool_result", name=TOOL, attempt_id="a", call_id="c",
+                      status="error", output=status, truncated=False)
+        terminal = dict(scope, type="run_finished")
+        self.assertEqual(unavailable_receipt([attempt, result, terminal], status)["attempt_id"], "a")
+        for altered in ([attempt, terminal], [attempt, dict(result, run_id="foreign"), terminal],
+                        [attempt, dict(result, output="invented"), terminal],
+                        [attempt, dict(result, status="ok"), terminal]):
+            with self.assertRaises(VerificationError):
+                unavailable_receipt(altered, status)
 
 
 if __name__ == "__main__":

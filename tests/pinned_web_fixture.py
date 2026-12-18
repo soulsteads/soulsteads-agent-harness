@@ -21,6 +21,9 @@ SOURCE_URLS = {
            "8183fa5e3f78ca6ab862de7fb8b14f3d929421e0/Doc/library/" + name + ".rst")
     for name in ("tomllib", "graphlib")
 }
+MISSING_SOURCE_ID = "qualification-missing"
+MISSING_SOURCE_URL = SOURCE_URLS["tomllib"].removesuffix("tomllib.rst") + "soulsteads-qualification-missing.rst"
+PUBLIC_SEARCH_URLS = SOURCE_URLS | {MISSING_SOURCE_ID: MISSING_SOURCE_URL}
 QUESTION = "Use the two pinned Python documentation sources to report how tomllib opens a file and how graphlib orders a graph. Cite exact supporting excerpts with source IDs and URLs."
 QUOTES = {
     "tomllib": "a readable and binary file object",
@@ -147,17 +150,17 @@ def extract(message):
     return result
 
 
-def public_citations(results, allow_inaccessible=False):
+def public_citations(results, urls, allow_inaccessible=False):
     report = {"citations": [], "inaccessible_sources": [], "truncated_sources": []}
     excerpts = []
-    for result, name in zip(results, SOURCE_URLS, strict=True):
+    for result, name in zip(results, urls, strict=True):
         if result.startswith("ERROR:") and allow_inaccessible:
             report["inaccessible_sources"].append({
-                "source_id": name, "url": SOURCE_URLS[name], "reason": result,
+                "source_id": name, "url": urls[name], "reason": result,
             })
             continue
         passage = extract(result)
-        assert passage["source_id"] == name and passage["url"] == SOURCE_URLS[name]
+        assert passage["source_id"] == name and passage["url"] == urls[name]
         excerpts.append(passage)
         if passage["truncated"]:
             report["truncated_sources"].append(name)
@@ -192,14 +195,14 @@ class Model(Handler):
                 before, typed = search_output.rsplit("\n[structuredContent] ", 1)
                 assert "not citations until read" in before
                 found = json.loads(typed)
-                urls = SOURCE_URLS if public else {"read": "https://docs.example.test/read"}
+                urls = s.public_urls if public else {"read": "https://docs.example.test/read"}
                 assert found == {"kind": "pinned_source_search", "scope": "operator_catalog",
                                  "matches": len(urls), "truncated": False,
                                  "results": [{"source_id": name, "url": urls[name]}
                                              for name in sorted(urls)]}
             read_step = step - searching
-            if public and read_step == 3:
-                report, s.public_excerpts = public_citations(results, allow_inaccessible=searching)
+            if public and read_step == len(s.public_urls) + 1:
+                report, s.public_excerpts = public_citations(results, s.public_urls, allow_inaccessible=searching)
                 if not searching:
                     report = {"citations": report["citations"]}
             elif read_step == 2 and not public:
@@ -224,8 +227,8 @@ class Model(Handler):
                 message = {"role": "assistant", "tool_calls": [{"id": "discover", "type": "function",
                            "function": {"name": SEARCH, "arguments": json.dumps({"query": "library" if public else "read"})}}]}
                 stop = "tool_calls"
-            elif (read_step == 1 and s.case != "off") or (public and read_step == 2):
-                args = {"source_id": ("tomllib" if read_step == 1 else "graphlib") if public else source_case}
+            elif (read_step == 1 and s.case != "off") or (public and 1 < read_step <= len(s.public_urls)):
+                args = {"source_id": tuple(s.public_urls)[read_step - 1] if public else source_case}
                 if s.case == "url":
                     args = {"source_id": "read", "url": "http://127.0.0.1/forbidden"}
                 message = {"role": "assistant", "tool_calls": [{"id": f"read-{step}", "type": "function",
@@ -268,12 +271,13 @@ def run(binary, helper, out, case):
     work.mkdir()
     model, model_thread = start(Model)
     model.case = case
+    model.public_urls = PUBLIC_SEARCH_URLS if case == "public-search" else SOURCE_URLS
     origin = None
     proc = None
     try:
         catalog = out / "sources.json"
         if case in PUBLIC_CASES:
-            write_json(catalog, SOURCE_URLS)
+            write_json(catalog, model.public_urls)
             invocation = ["/usr/bin/python3", "-I", "-B", str(helper), str(catalog), sha256(catalog.read_bytes()).hexdigest()]
             if case == "public-search":
                 invocation.append("--search")
@@ -308,8 +312,8 @@ model = "web-scripted"
 workspace = {json.dumps(str(work))}
 tools = []
 [limits]
-max_turns = {5 if case == "public-search" else 4}
-max_tool_calls = {3 if case == "public-search" else 2}
+max_turns = {6 if case == "public-search" else 4}
+max_tool_calls = {4 if case == "public-search" else 2}
 deadline_secs = 20
 mcp_call_timeout_secs = 7
 """)
@@ -366,7 +370,7 @@ read_source = "allow"
             return
         assert status == (4 if case == "hold" else 0), events
         assert events[-1]["status"] == ("cancelled" if case == "hold" else "completed")
-        assert len(model.trace) == (1 if case in ("hold", "off") else 4 if case == "public-search"
+        assert len(model.trace) == (1 if case in ("hold", "off") else 5 if case == "public-search"
                                     else 3 if case in ("public", "read-search") else 2)
         if case == "hold":
             assert elapsed < 5 and any(e["type"] == "tool_interrupted" for e in events)
@@ -400,7 +404,10 @@ read_source = "allow"
             write_json(out / "CITATIONS.json", {"citations": report["citations"]})
             if case == "public-search":
                 write_json(out / "RESEARCH.json", report)
-                passed = not report["inaccessible_sources"]
+                unavailable = report["inaccessible_sources"]
+                passed = (len(unavailable) == 1 and unavailable[0]["source_id"] == MISSING_SOURCE_ID
+                          and unavailable[0]["url"] == MISSING_SOURCE_URL
+                          and "source returned HTTP 404" in unavailable[0]["reason"])
         write_json(out / "RESULT.json", {"passed": passed, "case": case, "exit": status,
                    "scripted_requests": len(model.trace), "upstream_model_requests": 0,
                    "cancel_exit_seconds": elapsed, "wall_seconds": wall_seconds,
