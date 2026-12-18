@@ -123,6 +123,11 @@ impl Dir {
         Ok(Dir { fd: f.into() })
     }
 
+    /// Open another owned descriptor for this verified directory.
+    pub(crate) fn dup_fd(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
     /// Resolve `rel` as a directory beneath `self`. With `create_mode`, missing
     /// directories are created (`mkdirat`) and then re-opened without following
     /// symlinks, so a component swapped in between is refused, not followed.
