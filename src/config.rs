@@ -837,9 +837,9 @@ pub struct McpServerConfig {
     /// Offer a compact selector instead of all admitted schemas on the model wire.
     #[serde(default)]
     pub defer_tools: bool,
-    /// Explicitly opt this stdio server into the non-interactive 2026-07-28
-    /// Tasks extension. The client never advertises Tasks for HTTP or legacy
-    /// negotiation, and task state is foreground-only (never persisted).
+    /// Explicitly opt this server into the non-interactive 2026-07-28 Tasks
+    /// extension. Task state is foreground-only (never persisted), and legacy
+    /// negotiation never advertises the extension.
     #[serde(default)]
     pub tasks: bool,
     #[serde(skip)]
@@ -870,6 +870,7 @@ impl McpServerConfig {
                 || self.header_name.is_some()
                 || self.header_value_env.is_some()
                 || self.skills
+                || self.tasks
                 || self.default_approval != ApprovalMode::Deny
                 || self.tools.len() != 1
                 || !matches!(
@@ -877,13 +878,8 @@ impl McpServerConfig {
                     Some(ApprovalMode::Ask | ApprovalMode::Allow)
                 )
             {
-                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
+                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants, remote skills, and MCP tasks are excluded".into()));
             }
-        }
-        if self.tasks && !matches!(self.transport, McpTransport::Stdio) {
-            return Err(bad(
-                "tasks is currently supported only for transport = \"stdio\"".into(),
-            ));
         }
         match self.transport {
             McpTransport::Stdio => {
