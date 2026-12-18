@@ -53,7 +53,31 @@ enum ObservedEvent {
 }
 
 #[derive(Subcommand)]
+enum WorkspaceCheckpointCmd {
+    /// Capture existing files; does not include Git history or remote effects.
+    Create {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Preview by default. Apply only with the exact plan token from a preview.
+    Restore {
+        #[arg(long)]
+        workspace: PathBuf,
+        checkpoint: String,
+        #[arg(long, value_name = "PLAN_TOKEN")]
+        apply_plan: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Checkpoint explicitly selected local file contents, or preview a restore.
+    WorkspaceCheckpoint {
+        #[command(subcommand)]
+        cmd: WorkspaceCheckpointCmd,
+    },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
         #[command(subcommand)]
@@ -129,7 +153,14 @@ enum Cmd {
         cmd: A2aCmd,
     },
     /// Read an exact session's durable goal state without inference or a Workboard request.
-    GoalStatus { session: String },
+    GoalStatus {
+        session: String,
+        /// Poll local metadata for up to 15 seconds, stopping on a terminal goal.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=15))]
+        watch_secs: u64,
+    },
+    /// Cancel one inactive durable goal from this agent's local state.
+    CancelGoal { session: String, goal: String },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -457,6 +488,29 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         };
     }
+    if let Cmd::WorkspaceCheckpoint { cmd } = &cli.cmd {
+        use soulsteads_harness::workspace_checkpoint;
+        let result = match cmd {
+            WorkspaceCheckpointCmd::Create { workspace, paths } => {
+                workspace_checkpoint::create(&home, workspace, paths)
+            }
+            WorkspaceCheckpointCmd::Restore {
+                workspace,
+                checkpoint,
+                apply_plan,
+            } => workspace_checkpoint::restore(&home, workspace, checkpoint, apply_plan.as_deref()),
+        };
+        return match result {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("workspace checkpoint refused: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let jsonl = !matches!(
         &cli.cmd,
         Cmd::Run {
@@ -504,7 +558,9 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::Plugin { .. } | Cmd::WorkspaceCheckpoint { .. } => {
+            unreachable!("handled without an agent config")
+        }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
             let signal_cancel = cancel.clone();
@@ -888,30 +944,79 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
-        Cmd::GoalStatus { session } => {
-            use soulsteads_harness::journal::{goals, Record};
+        Cmd::CancelGoal { session, goal } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
-            let result = store.records_with_ts(&session).and_then(|records| {
-                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
-                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
-                let ts = records.iter().rev().find_map(|(ts, record)| {
-                    matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
-                });
-                Ok(json!({
-                    "type": "durable_goal_status", "version": 1, "session_id": session,
-                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
-                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
-                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
-                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
-                    "last_readback_at_ms": ts,
-                }))
-            });
-            match result {
-                Ok(snapshot) => {
-                    println!("{snapshot}");
+            match soulsteads_harness::journal::goals::cancel_inactive(&store, &session, &goal) {
+                Ok(progress) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "type": "durable_goal_status", "version": 1, "session_id": session,
+                            "goal_id": goal, "revision": progress.revision, "disposition": progress.disposition,
+                        })
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::GoalStatus {
+            session,
+            watch_secs,
+        } => {
+            use soulsteads_harness::journal::{goals, Record};
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(watch_secs);
+            let mut previous = None;
+            loop {
+                let result = store.records_with_ts(&session).and_then(|records| {
+                    let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                        .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                    let ts = records.iter().rev().find_map(|(ts, record)| {
+                        matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
+                    });
+                    let mut recorded_active_run = None;
+                    for (_, record) in &records {
+                        match record {
+                            Record::RunStarted { run_id, .. } => recorded_active_run = Some(run_id.as_str()),
+                            Record::RunFinished { run_id, .. } if recorded_active_run == Some(run_id.as_str()) => recorded_active_run = None,
+                            _ => {}
+                        }
+                    }
+                    let usage = soulsteads_harness::usage::SessionUsage::from_record_iter(records.iter().map(|(_, record)| record));
+                    let result = json!({
+                        "type": "durable_goal_status", "version": 1, "session_id": session,
+                        "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                        "reason": goal.reason, "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                        "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                        "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                        "last_readback_at_ms": ts,
+                        // Polling must not contend with exclusive owner admission.
+                        "owner_live": null, "recorded_open_run_id": recorded_active_run,
+                        "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
+                    });
+                    Ok((result, goal.disposition.terminal()))
+                });
+                match result {
+                    Ok((snapshot, terminal)) => {
+                        if previous.as_ref() != Some(&snapshot) {
+                            println!("{snapshot}");
+                            if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+                                return ExitCode::from(1);
+                            }
+                            previous = Some(snapshot);
+                        }
+                        if terminal || tokio::time::Instant::now() >= deadline {
+                            break ExitCode::SUCCESS;
+                        }
+                        tokio::time::sleep_until(
+                            (tokio::time::Instant::now() + std::time::Duration::from_millis(250))
+                                .min(deadline),
+                        )
+                        .await;
+                    }
+                    Err(e) => break fail(&e, true),
+                }
             }
         }
         Cmd::ObserveConsumer {

@@ -10,6 +10,7 @@ pub struct OpenAiCompat {
     api_key: Option<String>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning: Option<crate::reasoning::ReasoningPolicy>,
     extra: Option<serde_json::Map<String, Value>>,
     stream: bool,
     /// Declared by the operator (`provider.vision`), never probed.
@@ -30,6 +31,9 @@ impl OpenAiCompat {
             return Err(HarnessError::Unsupported(
                 "Chat Completions requires openai-compat".into(),
             ));
+        }
+        if let Some(reasoning) = &cfg.reasoning {
+            reasoning.validate(cfg)?;
         }
         let model = cfg.resolve_model()?;
         let base = cfg.resolve_base_url()?;
@@ -64,6 +68,7 @@ impl OpenAiCompat {
             api_key,
             temperature: cfg.temperature,
             max_tokens: cfg.max_tokens,
+            reasoning: cfg.reasoning.clone(),
             extra,
             stream: cfg.stream.unwrap_or(false),
             vision: cfg.vision.unwrap_or(false),
@@ -124,6 +129,24 @@ impl OpenAiCompat {
             obj.remove("function_call");
             obj.remove("tool_choice");
             obj.remove("parallel_tool_calls");
+        }
+        let reasoning_profile = self.reasoning.as_ref().filter(|p| p.model == self.model);
+        // The cap field is a property of the model profile, not whether this
+        // particular request opts into effort. Checkers and summaries omit effort.
+        if reasoning_profile.is_some() {
+            if let Some(cap) = obj.remove("max_tokens") {
+                obj.insert("max_completion_tokens".into(), cap);
+            }
+        }
+        if let Some(effort) = req.reasoning_effort {
+            if !reasoning_profile.is_some_and(|p| p.supported_levels.contains(&effort)) {
+                return Err(HarnessError::Unsupported(
+                    "reasoning effort is not declared for the configured Chat Completions model"
+                        .into(),
+                ));
+            }
+            obj.insert("reasoning_effort".into(), json!(effort));
+            obj.insert("n".into(), json!(1));
         }
         Ok(body)
     }
@@ -271,6 +294,10 @@ fn message_json(m: &Message) -> Result<Value, HarnessError> {
 
 #[async_trait]
 impl Provider for OpenAiCompat {
+    fn reasoning_policy(&self) -> Option<&crate::reasoning::ReasoningPolicy> {
+        self.reasoning.as_ref()
+    }
+
     fn capabilities(&self) -> Capabilities {
         declared(
             ProviderKind::ChatCompletions,
@@ -939,6 +966,7 @@ mod tests {
         let mut image = crate::image::ImageRef::from_bytes(data, None, 1024).unwrap();
         image.sha256 = "0".repeat(64);
         let req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: None,
             messages: vec![Message::UserImages {
                 content: "inspect".into(),
@@ -956,6 +984,7 @@ mod tests {
         let cfg: ProviderConfig = toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nmax_completion_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'").unwrap();
         let p = OpenAiCompat::from_config(&cfg).unwrap();
         let req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: Some(1024),
             messages: vec![],
             tools: vec![],
@@ -976,6 +1005,7 @@ mod tests {
             toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'").unwrap();
         let mut p = OpenAiCompat::from_config(&cfg).unwrap();
         let mut req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: None,
             messages: vec![Message::User {
                 content: "verify".into(),

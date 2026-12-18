@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod policy;
 pub mod private;
 pub mod provider;
+pub mod reasoning;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(not(target_os = "linux"))]
@@ -772,3 +773,5 @@ fn command_tool(
         None => command,
     })
 }
+
+pub mod workspace_checkpoint;

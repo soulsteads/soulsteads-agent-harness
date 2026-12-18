@@ -6,7 +6,7 @@ use crate::error::HarnessError;
 use crate::goal::{GoalDecision, GoalState};
 use crate::instructions::sha256_hex;
 use crate::journal::{
-    goals::{self, Binding, Disposition, Progress, Resource},
+    goals::{self, Binding, Disposition, Progress, Reason, Resource},
     Journal, Record, SessionState,
 };
 use tokio::time::Instant;
@@ -63,19 +63,24 @@ pub(super) fn bind(
     Ok(Some(Progress::new(binding)))
 }
 
-pub(super) fn transition(ctx: &mut Ctx<'_>, state: Disposition) -> Result<(), HarnessError> {
+pub(super) fn transition(
+    ctx: &mut Ctx<'_>,
+    state: Disposition,
+    reason: Option<Reason>,
+) -> Result<(), HarnessError> {
     if let Some(goal) = ctx.goal_progress.as_mut() {
-        if goal.disposition == state {
+        if goal.disposition == state && goal.reason == reason {
             return Ok(());
         }
         let revision = goal
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("goal revision exhausted"))?;
-        goal.transition(state, revision)?;
+        goal.transition(state, revision, reason)?;
         ctx.journal.append(&Record::GoalDisposition {
             disposition: state,
             revision,
+            reason,
         })?;
     }
     Ok(())
@@ -133,7 +138,7 @@ pub(super) async fn preflight(
     if disposition == Disposition::Cancelled || cancel.is_cancelled() {
         let result = paused(RunStatus::Cancelled, "goal_cancelled".into());
         if disposition != Disposition::Verified {
-            transition(ctx, Disposition::Cancelled)?;
+            transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
         }
         return Ok(Some(result));
     }
@@ -143,7 +148,7 @@ pub(super) async fn preflight(
             "goal_unknown_effect: inspect and reconcile; no replay".into(),
         );
         if !disposition.terminal() {
-            transition(ctx, Disposition::Blocked)?;
+            transition(ctx, Disposition::Blocked, Some(Reason::UnknownEffect))?;
         }
         return Ok(Some(result));
     }
@@ -175,7 +180,7 @@ pub(super) async fn preflight(
     Ok(match decision {
         Ok(GoalDecision::Finish) => {
             if !disposition.terminal() {
-                transition(ctx, Disposition::Verified)?;
+                transition(ctx, Disposition::Verified, Some(Reason::Verified))?;
             }
             Some(status(RunStatus::Completed, "goal_verified".into()))
         }
@@ -187,7 +192,7 @@ pub(super) async fn preflight(
             // Check once here; the run has its own durable reservation before
             // the first model call. A repeated wake while still waiting never
             // reaches request admission.
-            transition(ctx, Disposition::Runnable)?;
+            transition(ctx, Disposition::Runnable, None)?;
             task.push_str(
                 "
 
@@ -208,6 +213,7 @@ pub(super) async fn preflight(
                     } else {
                         Disposition::Blocked
                     },
+                    Some(Reason::classify(&reason)),
                 )?;
             }
             Some(status(RunStatus::Blocked, reason))
@@ -215,7 +221,7 @@ pub(super) async fn preflight(
         Err(stop) => {
             let next_status = stop_status(stop);
             if next_status == RunStatus::Cancelled && !disposition.terminal() {
-                transition(ctx, Disposition::Cancelled)?;
+                transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
             }
             Some(status(next_status, stop_reason(stop)))
         }
