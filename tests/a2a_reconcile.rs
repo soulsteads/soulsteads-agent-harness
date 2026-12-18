@@ -323,3 +323,253 @@ async fn cancelled_parent_refuses_recovery_even_with_a_receipt() {
     );
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
 }
+
+struct GoalBoard {
+    address: std::net::SocketAddr,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn goal_board() -> GoalBoard {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = done.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/api/issues/DEMO-1", axum::routing::get(move |headers: HeaderMap| {
+        let state = state.clone();
+        async move {
+            assert_eq!(headers["authorization"], "Bearer wbv_reviewer_fixture");
+            let (state, revision) = if state.load(std::sync::atomic::Ordering::Relaxed) {
+                ("done", 2)
+            } else {
+                ("in_review", 1)
+            };
+            ([("content-type","application/json")], json!({
+                "issue":{"project":"DEMO","key":"DEMO-1","kind":"epic","created_at":123,"revision":revision,
+                    "state":state,"parent":null,"assignee":"worker",
+                    "submission":{"id":"evidence","actor":"worker"},
+                    "review":{"approved":true,"actor":"independent","submission_id":"evidence"}
+                },
+                "children":[], "blockers":[]
+            }).to_string())
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    GoalBoard { address, done }
+}
+
+fn goal_config(
+    dir: &Path,
+    model: &FakeServer,
+    peer: std::net::SocketAddr,
+    board: &GoalBoard,
+) -> PathBuf {
+    goal_config_with_policy(dir, model, peer, board, &["a2a_send", "a2a_get_task"], "")
+}
+
+fn goal_config_with_policy(
+    dir: &Path,
+    model: &FakeServer,
+    peer: std::net::SocketAddr,
+    board: &GoalBoard,
+    tools: &[&str],
+    approval: &str,
+) -> PathBuf {
+    let cfg = config(dir, model, peer, tools, approval);
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{original}\n[goal]\nurl='http://{}'\nviewer_key_env='WORKBOARD_REVIEWER_FIXTURE'\nproject='DEMO'\nepic='DEMO-1'\ncreated_at=123\nworker='worker'\nindependent_reviewer='reviewer'\n", board.address)).unwrap();
+    cfg
+}
+
+fn goal_cli(dir: &Path, cfg: &Path) -> Command {
+    let mut command = cli(dir, cfg);
+    command.env("WORKBOARD_REVIEWER_FIXTURE", "wbv_reviewer_fixture");
+    command
+}
+
+async fn resume_goal(dir: &Path, cfg: &Path, session: &str, flags: &[&str]) -> (i32, String) {
+    let output = goal_cli(dir, cfg)
+        .args(["run", "--session", session])
+        .args(flags)
+        .arg("Continue the goal using its existing reviewer.")
+        .output()
+        .await
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_restart_repairs_receipt_and_only_workboard_can_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, peer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("goal_awaiting_review"), "{output}");
+    assert!(!output.contains("Independent peer report."));
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    let output = goal_cli(dir.path(), &cfg)
+        .args(["goal-status", &session])
+        .output()
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["tools_reserved"], 2);
+    assert_eq!(state["reviewer"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(state["reviewer"]["receipt_recorded"], true);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    board.done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("goal_verified"), "{output}");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    let path = dir
+        .path()
+        .join("home/agents/tester/sessions")
+        .join(format!("{session}.jsonl"));
+    let journal = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        journal
+            .matches("\"kind\":\"goal_reviewer_dispatch_reserved\"")
+            .count(),
+        1
+    );
+    assert_eq!(
+        journal
+            .matches("\"kind\":\"goal_reviewer_receipt\"")
+            .count(),
+        1
+    );
+    assert!(!journal.contains("Independent peer report."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_unknown_ack_and_cancelled_parent_never_read_or_resend() {
+    for lose_ack in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = peer(lose_ack).await;
+        let board = goal_board().await;
+        let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+        let cfg = goal_config(dir.path(), &model, peer.address, &board);
+        let (mut child, session) = coordinator(dir.path(), &cfg).await;
+        if lose_ack {
+            tokio::time::timeout(ACK_TIMEOUT, peer.notify_on_send.notified())
+                .await
+                .unwrap();
+            child.kill().await.unwrap();
+        } else {
+            tokio::time::timeout(ACK_TIMEOUT, followup)
+                .await
+                .unwrap()
+                .unwrap();
+            let pid = child.id().unwrap().to_string();
+            assert!(std::process::Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success());
+        }
+        tokio::time::timeout(ACK_TIMEOUT, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+        assert_ne!(0, code, "{output}");
+        assert!(
+            output.contains(if lose_ack {
+                "interrupted_effect"
+            } else {
+                "goal_cancelled"
+            }),
+            "{output}"
+        );
+        assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_refuses_a_changed_reviewer_even_when_grant_changes_are_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = peer(false).await;
+    let replacement = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, original.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let cfg = goal_config(dir.path(), &model, replacement.address, &board);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &["--allow-grants-change"]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("peer_changed"), "{output}");
+    assert_eq!(*original.seen.lock().unwrap(), ["SendMessage"]);
+    assert!(replacement.seen.lock().unwrap().is_empty());
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_refuses_revoked_reviewer_read_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let reviewer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, reviewer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = receipt(dir.path(), &cfg, &session).await;
+    assert_eq!(sent["task_id"], "test-task");
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let both_tools = ["a2a_send", "a2a_get_task"];
+    for (tools, approval, reason) in [
+        (&["a2a_send"][..], "", "config_invalid"),
+        (
+            &both_tools[..],
+            "approval = { a2a_get_task = 'deny' }",
+            "read_permission_required",
+        ),
+    ] {
+        let restricted = goal_config_with_policy(
+            dir.path(),
+            &model,
+            reviewer.address,
+            &board,
+            tools,
+            approval,
+        );
+        let (code, output) = resume_goal(
+            dir.path(),
+            &restricted,
+            &session,
+            &["--allow-grants-change"],
+        )
+        .await;
+        assert_ne!(code, 0, "{output}");
+        assert!(output.contains(reason), "{output}");
+        assert!(!output.contains("goal_verified"), "{output}");
+        assert_eq!(*reviewer.seen.lock().unwrap(), ["SendMessage"]);
+        assert_eq!(model.requests.lock().unwrap().len(), 2);
+    }
+}
