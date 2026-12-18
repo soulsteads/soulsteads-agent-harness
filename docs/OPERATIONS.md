@@ -60,7 +60,8 @@ enabled. Reads and UDP remain outside that boundary. The writable roots
 must not include harness state and control files. `sandbox = "none"` explicitly
 runs trusted commands with your OS privileges. Commands have bounded output
 and time limits. The harness cleans up its owned process group during normal
-cancellation. A crash or forcible kill can leave processes alive.
+cancellation. A crash or forcible kill can leave processes alive. See the
+[platform matrix and installed checks](COMMAND_ISOLATION.md).
 
 ### Verify Rust compiler locations
 

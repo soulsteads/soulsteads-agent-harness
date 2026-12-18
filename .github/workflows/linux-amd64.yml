@@ -32,6 +32,8 @@ jobs:
           cache-bin: 'false'
           save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - run: cargo build --locked
+      - name: Qualify commands and unavailable Landlock on macOS
+        run: python3 -B tests/fixtures/command_isolation.py target/debug/soulsteads-harness
       - run: cargo test --locked --no-fail-fast
 
   build:
@@ -119,6 +121,7 @@ jobs:
           test "$(dpkg-query -W -f='${Status}' soulsteads-harness)" = 'install ok installed'
           test "$(/usr/bin/soulsteads-harness --version)" = "soulsteads-harness $version"
           timeout -k 5s 60s python3 tests/fixtures/nh4_mcp_read.py /usr/bin/soulsteads-harness "$RUNNER_TEMP/installed-smoke"
+          timeout -k 5s 90s python3 -B tests/fixtures/command_isolation.py /usr/bin/soulsteads-harness --require-landlock
       # Public redistribution needs a separate license and notice review.
       - name: Retain private CI artifacts
         if: ${{ github.event.repository.private && !(github.event_name == 'workflow_dispatch' && inputs.release_id != '') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
