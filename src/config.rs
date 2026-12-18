@@ -66,6 +66,10 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -1529,6 +1533,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()
