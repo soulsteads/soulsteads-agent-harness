@@ -733,6 +733,16 @@ async fn interrupted_compaction_retains_charge_without_retry_after_reopen() {
     const GOOD: &str = "CKPT-GOOD-ALPHA retain exact evidence; review pending.";
     let d = tempfile::tempdir().unwrap();
     let mut steps = initial();
+    // Keep the same four initial provider rounds. The first model response
+    // requests one read and one real, authorized workspace write.
+    steps[0] = ok(calls_body(&[
+        ("a", "read_file", r#"{"path":"old.txt"}"#),
+        (
+            "write-once",
+            "write_file",
+            r#"{"path":"review.txt","content":"initial draft"}"#,
+        ),
+    ]));
     steps.extend([
         ok(text_body(GOOD)),
         ok(text_body("Checked the evidence; review is pending.")),
@@ -751,7 +761,8 @@ async fn interrupted_compaction_retains_charge_without_retry_after_reopen() {
         )),
     ]);
     let srv = start(steps).await;
-    let s = Setup::new(d.path(), &srv.url);
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.grants_extra = r#"approval = { write_file = "allow" }"#;
     assert!(srv.url.starts_with("http://127.0.0.1:"));
     std::fs::write(s.workspace().join("old.txt"), "17.50\n".repeat(300)).unwrap();
     std::fs::write(s.workspace().join("new.txt"), "recent").unwrap();
@@ -781,6 +792,11 @@ async fn interrupted_compaction_retains_charge_without_retry_after_reopen() {
         .unwrap(),
     );
     let sid = r1["session_id"].as_str().unwrap().to_string();
+    let review = s.workspace().join("review.txt");
+    assert_eq!(std::fs::read_to_string(&review).unwrap(), "initial draft");
+    // A newer local edit makes a replay visible even if the write's original
+    // arguments and return value were identical.
+    std::fs::write(&review, "operator revision").unwrap();
     t(strs(&[
         "run",
         "--session",
@@ -1090,6 +1106,33 @@ async fn interrupted_compaction_retains_charge_without_retry_after_reopen() {
         })
         .unwrap();
     assert_eq!(used, recovered_id);
+    assert_eq!(
+        std::fs::read_to_string(&review).unwrap(),
+        "operator revision"
+    );
+    let final_records = SessionStore::new(&s.home(), "tester")
+        .records(&sid)
+        .unwrap();
+    assert_eq!(
+        final_records
+            .iter()
+            .filter(|r| matches!(r,
+                Record::ToolAttempt { name, .. } if name == "write_file"
+            ))
+            .count(),
+        1,
+        "a finished write must not be attempted again during compaction or recovery"
+    );
+    assert_eq!(
+        final_records
+            .iter()
+            .filter(|r| matches!(r,
+                Record::ToolResult { call_id, .. } if call_id == "write-once"
+            ))
+            .count(),
+        1,
+        "a finished write must keep exactly one result receipt"
+    );
 }
 
 /// Rewrite ONE journal line (the first whose text contains every needle) as
