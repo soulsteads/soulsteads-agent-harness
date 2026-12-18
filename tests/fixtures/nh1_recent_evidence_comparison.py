@@ -14,7 +14,7 @@ from nh1_evidence_kind_filter import FILES, Peer, qualify
 from nh1_run_scoped_evidence import WAIT
 
 
-def compare(candidate, baseline, root):
+def compare(candidate, baseline, root, expect_gap_read):
     with HTTPServer(("127.0.0.1", 0), Peer) as peer:
         peer.requests, peer.errors = [], []
         thread = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
@@ -77,10 +77,32 @@ def compare(candidate, baseline, root):
             exact, _ = run_cli(binary, "session_read",
                                {"source": hit["source"], "offset": 0, "max_bytes": 128})
             assert exact["result"]["content"].encode() == FILES["selected.txt"].encode()
+            if expect_gap_read:
+                cursor = middle["next_gap_offset"]
+                seen = set()
+                for _ in range(4):
+                    assert cursor not in seen, "gap cursor did not advance"
+                    seen.add(cursor)
+                    page, _ = run_cli(binary, "session_search", {
+                        "query": "comparison middle marker", "max_results": 2,
+                        "max_bytes": 128, "gap_offset": cursor,
+                    })
+                    if page["outcome"] == "matches_found":
+                        middle_hit, = page["results"]
+                        exact, _ = run_cli(binary, "session_read", {
+                            "source": middle_hit["source"], "offset": 0, "max_bytes": 128,
+                        })
+                        assert exact["result"]["content"] == "comparison middle marker"
+                        break
+                    cursor = page["next_gap_offset"]
+                else:
+                    raise AssertionError("failed to find known middle evidence")
         else:
             assert late["matches_in_coverage"] == 0 and late["outcome"] == "inconclusive"
         report[label] = {"recent": late["outcome"], "middle": middle["outcome"],
                          "recent_cli_ms": elapsed, "binary_sha256": sha256(binary.read_bytes()).hexdigest()}
+    if expect_gap_read:
+        report["paged_middle_exact_readback"] = True
     return report
 
 
@@ -89,11 +111,12 @@ if __name__ == "__main__":
     parser.add_argument("candidate", type=Path)
     parser.add_argument("output", type=Path, help="new directory for fixture evidence")
     parser.add_argument("--baseline", type=Path, help="optional binary built from PR #135")
+    parser.add_argument("--expect-gap-read", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     root = args.output.resolve()
     root.mkdir(mode=0o700)
     result = compare(args.candidate.resolve(strict=True),
-                     args.baseline.resolve(strict=True) if args.baseline else None, root)
+                     args.baseline.resolve(strict=True) if args.baseline else None, root, args.expect_gap_read)
     (root / "COMPARISON.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
