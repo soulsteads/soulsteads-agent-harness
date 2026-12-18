@@ -172,6 +172,18 @@ enum Cmd {
         #[arg(long, default_value_t = observation::MAX_EVENTS)]
         limit: u32,
     },
+    /// Export one read-only lifecycle page to an explicitly approved consumer.
+    ObserveConsumer {
+        /// Private, operator-owned TOML containing the exact authorized scope.
+        #[arg(long)]
+        declaration: PathBuf,
+        /// Cursor JSON from the previous consumer page (same declaration).
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum events on one page (1-100).
+        #[arg(long, default_value_t = observation::MAX_EVENTS)]
+        limit: u32,
+    },
     /// Inspect this agent's delegated children/groups without model calls or writes.
     Children {
         session: String,
@@ -391,6 +403,19 @@ fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     })
 }
 
+fn print_observation(result: Result<observation::Page, HarnessError>) -> ExitCode {
+    match result.and_then(|page| {
+        serde_json::to_string(&page)
+            .map_err(|_| HarnessError::Journal("could not encode observation page".into()))
+    }) {
+        Ok(page) => {
+            println!("{page}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e, true),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -439,7 +464,11 @@ async fn main() -> ExitCode {
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
-            Cmd::Run { .. } | Cmd::Sessions | Cmd::Show { .. } | Cmd::Observe { .. }
+            Cmd::Run { .. }
+                | Cmd::Sessions
+                | Cmd::Show { .. }
+                | Cmd::Observe { .. }
+                | Cmd::ObserveConsumer { .. }
         )
     {
         return fail(
@@ -779,16 +808,7 @@ async fn main() -> ExitCode {
             } else {
                 store.observe_filtered(&session, from_offset, limit, kind, run_id.as_deref())
             };
-            match observed.and_then(|page| {
-                serde_json::to_string(&page)
-                    .map_err(|_| HarnessError::Journal("could not encode observation page".into()))
-            }) {
-                Ok(page) => {
-                    println!("{page}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => fail(&e, true),
-            }
+            print_observation(observed)
         }
         Cmd::Fork {
             session,
@@ -841,6 +861,17 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::ObserveConsumer {
+            declaration,
+            cursor,
+            limit,
+        } => print_observation(soulsteads_harness::journal::consumer::read_page(
+            &declaration,
+            &home,
+            &loaded.config.agent.id,
+            limit,
+            cursor.as_deref(),
+        )),
         Cmd::Show { session, human } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             // Read-only: never repairs or creates anything. Repair happens only when a run owns the session.

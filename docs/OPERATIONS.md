@@ -388,3 +388,5 @@ approval or signal a process. This is a local polling contract, not a hosted
 status service or a cancellation endpoint.
 
 See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
+
+For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).

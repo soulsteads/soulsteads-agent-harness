@@ -447,3 +447,100 @@ fn reconnectable_exact_run_catches_up_without_losing_or_repeating_terminal() {
         "a replaced journal expires the cursor"
     );
 }
+
+#[test]
+fn consumer_needs_private_explicit_scope_and_cannot_attach_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let s = Setup::new(temp.path(), UNUSED_PROVIDER);
+    let path = temp.path().join("consumer.toml");
+    let arg = path.to_str().unwrap();
+    let run = "01234567-89ab-4cde-8123-456789abcdef";
+    let other = "01234567-89ab-4cde-8123-456789abcdee";
+    let journal = s.seed(
+        SID,
+        &[
+            rec("run_finished", json!({"run_id": other, "status": "failed"})),
+            rec(
+                "run_finished",
+                json!({"run_id": run, "status": "completed", "final_text": "PRIVATE_DATA"}),
+            ),
+        ],
+    );
+    let prior = fs::read(&journal).unwrap();
+    let manifest = format!(
+        "contract = 'soulsteads-harness/lifecycle'\nversion = 1\nagent_id = '{}'\nsession_id = '{SID}'\nrun_id = '{run}'\n",
+        s.agent
+    );
+    let args = ["observe-consumer", "--declaration", arg];
+    let no_arg = cli(&s, &["observe-consumer"]);
+    assert!(!no_arg.status.success());
+    assert!(no_arg.stdout.is_empty());
+    assert_rejected(cli(&s, &args)); // no auto-discovery or undeclared attachment
+
+    let write_manifest = |text: &str| {
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    for bad in [
+        manifest.replace("version = 1", "version = 2"),
+        manifest.replace(&format!("agent_id = '{}'", s.agent), "agent_id = 'other'"),
+        format!("{manifest}approval = true\n"),
+        format!("{manifest}tools = ['exec']\n"),
+        format!("{manifest}completion_evidence = 'claimed'\n"),
+    ] {
+        write_manifest(&bad);
+        assert_rejected(cli(&s, &args));
+    }
+    write_manifest(&manifest);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_rejected(cli(&s, &args));
+    write_manifest(&manifest);
+    let alias = temp.path().join("symlink.toml");
+    symlink(&path, &alias).unwrap();
+    assert_rejected(cli(
+        &s,
+        &["observe-consumer", "--declaration", alias.to_str().unwrap()],
+    ));
+    let page1 = page(&s, &args);
+    assert_eq!(page1["version"], 1);
+    assert_eq!(page1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["events"][0]["run_id"], run);
+    assert_eq!(page1["events"][0]["recorded_status"], "completed");
+    assert!(!page1.to_string().contains("PRIVATE_DATA"));
+    // Optional qualification of the separately executed example. Standard
+    // Cargo tests do not acquire a dependency on a Python installation.
+    if let Some(python) = std::env::var_os("HARNESS_LIFECYCLE_TEST_PYTHON") {
+        use std::process::Stdio;
+        let mut reader = Command::new(python)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/examples/lifecycle_consumer.py"
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(reader.stdin.take().unwrap(), &page1).unwrap();
+        let summary = reader.wait_with_output().unwrap();
+        assert!(summary.status.success(), "{summary:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&summary.stdout).unwrap(),
+            json!({"run_finished": 1})
+        );
+    }
+
+    let cursor = page1["next_cursor"].to_string();
+    write_manifest(&manifest.replace(run, other));
+    assert_rejected(cli(&s, &[args[0], args[1], args[2], "--cursor", &cursor]));
+    write_manifest(&manifest);
+    assert_eq!(
+        page(&s, &[args[0], args[1], args[2], "--cursor", &cursor])["events"],
+        json!([])
+    );
+    let override_scope = cli(&s, &[args[0], args[1], args[2], "--run", other]);
+    assert!(!override_scope.status.success());
+    assert!(override_scope.stdout.is_empty());
+    assert_eq!(fs::read(journal).unwrap(), prior);
+}

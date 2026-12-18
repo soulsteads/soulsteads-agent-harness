@@ -20,6 +20,7 @@
 
 pub mod children;
 pub mod compaction;
+pub mod consumer;
 pub mod evidence;
 pub mod fork;
 pub mod goals;
