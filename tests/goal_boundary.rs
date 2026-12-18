@@ -582,3 +582,76 @@ async fn canceling_an_admitted_goal_survives_a_fresh_cli_and_keeps_its_reservati
         soulsteads_harness::journal::goals::Disposition::Cancelled
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goals_do_not_admit_a_separate_compaction_request() {
+    let board = board(vec![current(epic("done", 3))]).await;
+    let mut steps: Vec<_> = (0..4)
+        .map(|i| {
+            ok(calls_body(&[(
+                &format!("read-{i}"),
+                "read_file",
+                r#"{"path":"fixture.txt"}"#,
+            )]))
+        })
+        .collect();
+    steps.push(ok(text_body("The goal is ready for independent readback.")));
+    let model = start(steps).await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        board.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    setup.limits = "max_turns = 5\nmax_tool_calls = 5";
+    let config = setup.config_path();
+    std::fs::write(
+        setup.workspace().join("fixture.txt"),
+        "Evidence.\n".repeat(300),
+    )
+    .unwrap();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home())
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer");
+        cmd
+    };
+    let goal = invoke()
+        .args(["run", "Check the evidence and review."])
+        .output()
+        .await
+        .unwrap();
+    assert!(goal.status.success(), "{goal:?}");
+    let events: Vec<Value> = String::from_utf8(goal.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let sid = events
+        .iter()
+        .find_map(|e| e["session_id"].as_str())
+        .unwrap();
+    let journal = setup.session_path(sid);
+    let before = std::fs::read(&journal).unwrap();
+    let compact = invoke()
+        .args(["context", "compact", "--session", sid])
+        .output()
+        .await
+        .unwrap();
+    assert!(!compact.status.success(), "{compact:?}");
+    assert_eq!(
+        model.requests.lock().unwrap().len(),
+        5,
+        "unexpected compaction request"
+    );
+    assert!(
+        String::from_utf8_lossy(&compact.stdout)
+            .contains("compaction is not admitted for durable goal sessions"),
+        "{compact:?}"
+    );
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+}

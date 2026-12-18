@@ -35,6 +35,20 @@ impl Engine {
             ));
         }
         let records = self.store.records(sid)?;
+        // A manual checkpoint does not participate in the durable goal's
+        // cumulative reservation or persisted deadline. Keep both checkpoint
+        // entry points closed until that accounting is proven. The journal
+        // check also covers an operator reopening with a different config.
+        if self.goal.is_some()
+            || records
+                .iter()
+                .any(|record| matches!(record, Record::GoalBound { .. }))
+        {
+            return Err(HarnessError::Unsupported(
+                "compaction is not admitted for durable goal sessions".into(),
+            ));
+        }
+
         if self.delegation.is_some()
             || records.iter().any(|r| {
                 matches!(

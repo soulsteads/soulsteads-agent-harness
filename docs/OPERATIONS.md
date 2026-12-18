@@ -271,7 +271,9 @@ lossy text, does not claim line numbers, and can be continued with
 
 Automatic attempts are bounded, skip ineligible histories, and suspend after
 two consecutive unusable results until explicit compaction succeeds. No
-automatic A2A or delegated compaction is provided.
+automatic A2A or delegated compaction is provided. Both manual and automatic
+compaction stay disabled for durable goals: checkpoints are not yet accounted
+against the goal's stored request budget and deadline.
 
 The [scripted Linux continuity fixture](../tests/fixtures/nh1_nh3_core_continuity.py)
 combines two linked explicit reductions, run-scoped evidence retrieval, an
