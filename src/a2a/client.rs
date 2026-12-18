@@ -26,6 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct SendTool {
+    review_mode: bool,
     peers: BTreeMap<String, A2aPeerConfig>,
     output_bytes: usize,
 }
@@ -39,8 +40,18 @@ struct CheckedSend<'a> {
 
 impl SendTool {
     pub(crate) fn new(config: &Config) -> Self {
+        let reviewer = config
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.independent_reviewer.as_deref());
         Self {
-            peers: config.a2a_peers.clone(),
+            review_mode: reviewer.is_some(),
+            peers: config
+                .a2a_peers
+                .iter()
+                .filter(|(alias, _)| reviewer.is_none_or(|target| target == alias.as_str()))
+                .map(|(alias, peer)| (alias.clone(), peer.clone()))
+                .collect(),
             output_bytes: config.limits.tool_output_max_bytes.min(OUTPUT_BYTES),
         }
     }
@@ -334,11 +345,19 @@ impl Tool for SendTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{
+        let mut schema = json!({"type":"object","properties":{
             "peer":{"type":"string","enum":self.peers.keys().collect::<Vec<_>>()},
             "brief":{"type":"string","minLength":1,"maxLength":BRIEF_BYTES,"description":"At most 2048 UTF-8 bytes."},
             "return_immediately":{"type":"boolean","default":false,"description":"Ask for a task receipt as soon as the peer admits the brief."}
-        },"required":["peer","brief"],"additionalProperties":false})
+        },"required":["peer","brief"],"additionalProperties":false});
+        if self.review_mode {
+            schema["properties"]["return_immediately"] = json!({
+                "type":"boolean","enum":[true],
+                "description":"The durable goal requires an acknowledgement as soon as the single selected reviewer admits the task."
+            });
+            schema["required"] = json!(["peer", "brief", "return_immediately"]);
+        }
+        schema
     }
 
     fn effect(&self) -> Effect {
@@ -746,15 +765,41 @@ pub(super) async fn reconcile_task(
     task: &str,
     context_sha256: &str,
 ) -> Result<String, HarnessError> {
-    let reader = TaskRead::new(config, alias, task)?;
-    let max = config.limits.tool_output_max_bytes.min(OUTPUT_BYTES);
-    let snapshot =
-        fetch_task_with_context(reader.peer, &reader.token, task, max, Some(context_sha256))
-            .await?;
+    let peer = config
+        .a2a_peers
+        .get(alias)
+        .ok_or(HarnessError::A2aReadback("unconfigured A2A peer"))?;
+    reconcile_configured_task(
+        peer,
+        task,
+        context_sha256,
+        config.limits.tool_output_max_bytes,
+    )
+    .await
+}
+
+pub(crate) async fn reconcile_configured_task(
+    peer: &A2aPeerConfig,
+    task: &str,
+    context_sha256: &str,
+    max: usize,
+) -> Result<String, HarnessError> {
+    let token = bearer(peer).map_err(HarnessError::A2aReadback)?;
+    if !valid_task_id(task) || task.contains(&token) {
+        return Err(HarnessError::A2aReadback("invalid A2A task ID"));
+    }
+    let snapshot = fetch_task_with_context(
+        peer,
+        &token,
+        task,
+        max.min(OUTPUT_BYTES),
+        Some(context_sha256),
+    )
+    .await?;
     Ok(snapshot.json)
 }
 
-pub(super) fn valid_task_state(state: &str) -> bool {
+pub(crate) fn valid_task_state(state: &str) -> bool {
     matches!(
         state,
         "TASK_STATE_SUBMITTED"
@@ -993,6 +1038,7 @@ mod tests {
         let token_env = format!("FIXTURE_A2A_{}", uuid::Uuid::new_v4().simple());
         std::env::set_var(&token_env, TOKEN);
         let tool = SendTool {
+            review_mode: false,
             peers: BTreeMap::from([(
                 "reviewer".into(),
                 A2aPeerConfig {
