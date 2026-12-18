@@ -1,5 +1,7 @@
 # Bounded current-session evidence
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 Opt in with `grants.tools = ["session_search", "session_read"]` (alongside any
 other deliberately granted tools). Existing workspace configuration is still
 required. Both are read-only native tools, bound per admitted Engine run, usable

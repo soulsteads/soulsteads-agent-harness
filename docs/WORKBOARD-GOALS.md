@@ -1,5 +1,7 @@
 # Work toward a Workboard epic
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 A normal Harness run stops when the assistant answers without calling a tool.
 Add a `[goal]` to check a specific Workboard epic at that point instead.
 Harness continues only when Workboard shows a next item the configured worker
