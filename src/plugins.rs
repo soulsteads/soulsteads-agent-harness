@@ -77,6 +77,9 @@ impl Manifest {
             skills: false,
             refresh_before_call: false,
             defer_tools: false,
+            // HTTP Tasks is intentionally unavailable until exact routing
+            // identity/header propagation is qualified.
+            tasks: false,
             source: Default::default(),
             require_single_link: false,
         }

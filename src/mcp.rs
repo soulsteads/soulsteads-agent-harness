@@ -25,9 +25,10 @@ use async_trait::async_trait;
 #[allow(deprecated)]
 use rmcp::model::ListRootsResult;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ErrorCode,
-    ErrorData, GetSkillRequestParams, Implementation, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ResourceContents, Skill, SkillResources,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    ClientConfig, ErrorCode, ErrorData, GetSkillRequestParams, GetTaskParams, Implementation,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ResourceContents, Skill, SkillResources, TaskPayload,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, RoleClient, RunningService};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -199,6 +200,9 @@ struct Server {
     group: Option<ProcGroup>,
     tools: Vec<ToolEntry>,
     skills_enabled: bool,
+    /// Foreground-only Tasks is admitted only after this exact connection
+    /// negotiated the modern extension on stdio.
+    tasks_enabled: bool,
     remote_skills: Vec<RemoteSkillEntry>,
     denied: DeniedNames,
     report: McpReport,
@@ -275,9 +279,18 @@ fn tail_text(tail: &Arc<Mutex<VecDeque<u8>>>) -> String {
     }
 }
 
-fn client_info() -> ClientConfig {
+fn client_info(tasks: bool) -> ClientConfig {
+    let mut capabilities = ClientCapabilities::default();
+    if tasks {
+        // Empty extension settings: this client expresses no task preference;
+        // the server decides whether to return a task for an admitted call.
+        capabilities.extensions = Some(std::collections::BTreeMap::from([(
+            "io.modelcontextprotocol/tasks".to_string(),
+            serde_json::Map::new(),
+        )]));
+    }
     ClientConfig::new(
-        ClientCapabilities::default(),
+        capabilities,
         Implementation::new("soulsteads-harness", env!("CARGO_PKG_VERSION")),
     )
 }
@@ -693,7 +706,11 @@ async fn start_transport(
     oauth: Option<&SessionSlot>,
 ) -> Result<Started, (HarnessError, bool)> {
     let name = cfg.name.as_str();
-    let mut info = client_info();
+    // HTTP routing identities (including Mcp-Name) are transport-owned and
+    // not qualified for Tasks here. A legacy retry must also omit Tasks: they
+    // are a 2026-07-28-only extension, never a resolver fallback.
+    let tasks_advertised = cfg.tasks && matches!(cfg.transport, McpTransport::Stdio) && !legacy;
+    let mut info = client_info(tasks_advertised);
     if legacy {
         info.protocol_version = ProtocolVersion::V_2025_11_25;
     }
@@ -921,6 +938,13 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         )
         .await);
     }
+    // Tasks is deliberately narrower than ordinary tools: only an explicit
+    // stdio opt-in, the exact modern protocol, and a peer declaration admit
+    // polling. No task request is sent for any other connection.
+    let tasks_enabled = cfg.tasks
+        && matches!(cfg.transport, McpTransport::Stdio)
+        && negotiated == ProtocolVersion::V_2026_07_28
+        && info.capabilities.supports_tasks();
     let lifecycle_name = if negotiated.has_initialize() {
         "initialize"
     } else {
@@ -1067,6 +1091,7 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         group,
         tools,
         skills_enabled,
+        tasks_enabled,
         remote_skills,
         denied,
         report,
@@ -1457,6 +1482,8 @@ struct McpTool {
     peer: Peer<RoleClient>,
     call_timeout: Duration,
     max_result_bytes: usize,
+    /// True only for this connection's explicit, modern stdio task grant.
+    tasks_enabled: bool,
     refresh: Option<(Arc<Limits>, rmcp::model::Tool)>,
     oauth: Option<Arc<SessionSlot>>,
     limits: Limits,
@@ -1472,6 +1499,7 @@ impl Server {
             peer: self.peer.clone(),
             call_timeout: Duration::from_secs(limits.mcp_call_timeout_secs),
             max_result_bytes: limits.mcp_max_result_bytes,
+            tasks_enabled: self.tasks_enabled,
             refresh: self.refresh_limits.clone().zip(t.remote_def.clone()),
             oauth: self.oauth.clone(),
             limits: limits.clone(),
@@ -1703,6 +1731,100 @@ impl McpTool {
     }
 }
 
+impl McpTool {
+    fn task_interrupted() -> ToolError {
+        ToolError::Interrupted(
+            "MCP task did not yield a terminal result before the call boundary; effect may be unknown"
+                .into(),
+        )
+    }
+
+    async fn poll_task(
+        &self,
+        seed: rmcp::model::CreateTaskResult,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<ToolOutput, ToolError> {
+        // The task ID is opaque transport data: retain it only to bind the
+        // exact peer's get/cancel requests and never include it in output.
+        let task_id = seed.task.task_id;
+        let mut interval_ms = seed.task.poll_interval_ms.unwrap_or(100).max(1);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Self::task_interrupted());
+            }
+            let wake = std::cmp::min(deadline, now + Duration::from_millis(interval_ms));
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Self::task_interrupted()),
+                _ = tokio::time::sleep_until(wake) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Self::task_interrupted());
+            }
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Self::task_interrupted()),
+                next = tokio::time::timeout_at(deadline, self.peer.get_task(GetTaskParams::new(task_id.clone()))) => {
+                    match next {
+                        Ok(Ok(next)) => next,
+                        Ok(Err(_)) | Err(_) => return Err(Self::task_interrupted()),
+                    }
+                }
+            };
+            // rmcp confirms only the `tasks/get` response type. Bind the
+            // returned state to this call's opaque handle before accepting its
+            // suggested interval, payload, or cancellation instruction.
+            if next.task.task.task_id != task_id {
+                return Err(Self::task_interrupted());
+            }
+            interval_ms = next
+                .task
+                .task
+                .poll_interval_ms
+                .unwrap_or(interval_ms)
+                .max(1);
+            match next.task.payload {
+                TaskPayload::Working => continue,
+                TaskPayload::Completed { result } => {
+                    // Tasks carry an untyped object; require the exact decoder
+                    // used for a direct `tools/call` completion before publish.
+                    let result: CallToolResult = serde_json::from_value(Value::Object(result))
+                        .map_err(|_| Self::task_interrupted())?;
+                    let v = serde_json::to_value(result).unwrap_or(Value::Null);
+                    let (is_error, text) = map_result(&v, self.max_result_bytes);
+                    return if is_error {
+                        Err(ToolError::Failed(format!(
+                            "[mcp tool error (isError=true)] {text}"
+                        )))
+                    } else {
+                        Ok(ToolOutput { text })
+                    };
+                }
+                TaskPayload::Failed { .. } | TaskPayload::Cancelled => {
+                    return Err(ToolError::Failed(
+                        "[mcp] task did not complete successfully".into(),
+                    ));
+                }
+                TaskPayload::InputRequired { .. } => {
+                    // This non-interactive slice never invents input. The
+                    // acknowledgement is only cancellation intent; the result
+                    // remains unknown unless a later poll proved it terminal.
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        self.peer
+                            .cancel_task(CancelTaskParams::new(task_id.clone())),
+                    )
+                    .await;
+                    return Err(Self::task_interrupted());
+                }
+                _ => return Err(Self::task_interrupted()),
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for McpTool {
     fn name(&self) -> &str {
@@ -1748,12 +1870,13 @@ impl Tool for McpTool {
             .map_err(|_| ToolError::Failed("OAuth MCP dispatch authorization refused".into()))?;
         let mut params = CallToolRequestParams::new(self.server_tool.clone());
         params.arguments = Some(map.clone());
+        let deadline = tokio::time::Instant::now() + self.call_timeout;
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 return Err(ToolError::Interrupted("cancelled while the MCP call was in flight".into()))
             }
-            r = tokio::time::timeout(self.call_timeout, self.peer.call_tool_once(params)) => r,
+            r = tokio::time::timeout_at(deadline, self.peer.call_tool_once(params)) => r,
         };
         let resp = match resp {
             Err(_) => {
@@ -1783,8 +1906,15 @@ impl Tool for McpTool {
             Ok(CallToolResponse::InputRequired(_)) => Err(ToolError::Failed(
                 "[mcp] the server asked for more input (input_required/elicitation), which this client does not support".into(),
             )),
+            Ok(CallToolResponse::Task(task)) if self.tasks_enabled => {
+                self.poll_task(task, cancel, deadline).await
+            }
+            // Never poll an unsolicited or unnegotiated task. It may already
+            // represent a remote effect, so preserve the engine's unknown-effect
+            // fence rather than recording an ordinary terminal tool failure.
+            Ok(CallToolResponse::Task(_)) => Err(Self::task_interrupted()),
             Ok(_) => Err(ToolError::Failed(
-                "[mcp] the server returned an unsupported response type (e.g. a task); not supported".into(),
+                "[mcp] the server returned an unsupported response type".into(),
             )),
             Err(ServiceError::McpError(e)) => Err(ToolError::Failed(format!(
                 "[mcp protocol error {}] {}",
@@ -1810,7 +1940,8 @@ pub fn client_matrix() -> Value {
         "features": {"tools": true, "tools_pagination": true, "tools_list_changed": "observed, not acted on",
                      "resources": {"read": "skills_only_opt_in", "list": false, "subscribe": false},
                      "prompts": false, "sampling": false, "elicitation": false,
-                     "roots": false, "completions": false, "logging": false, "oauth": false, "tasks": false}
+                     "roots": false, "completions": false, "logging": false, "oauth": false,
+                     "tasks": "stdio_foreground_opt_in_2026_07_28_non_interactive_non_persistent"}
     })
 }
 
@@ -1936,7 +2067,7 @@ where
     }
     let make_transport = || oauth_transport(client.clone(), url, access_token);
     let handler = || Handler {
-        info: client_info(),
+        info: client_info(false),
         tools_changed: Arc::default(),
     };
     let mut service = match handler()
