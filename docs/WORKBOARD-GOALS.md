@@ -66,3 +66,31 @@ verification and does not itself authorize another run.
 A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
+
+## Follow one goal in the foreground
+
+After a run stops waiting for review or authorized work, an operator can keep
+that same pinned session open without typing another prompt:
+
+```bash
+soulsteads-harness --config agent.toml goal-follow SESSION_ID --wait-seconds 30
+```
+
+This opt-in command accepts one existing waiting Workboard goal and scoped
+local file tools only. An optional `--task` supplies an instruction when you
+start waiting, not after a review. It does not start a background service, connect MCP
+servers, switch models, allow command tools or override tool approvals. A
+poll checks current Workboard evidence under the ordinary session lock; polls
+that still find waiting work do not call the model. Only newly actionable
+work can start a model turn, without automatic compaction. The shorter of
+the foreground time limit and the saved goal deadline applies, and prior
+requests and tools remain charged to the same goal.
+
+A revoked viewer key, changed configuration, unavailable evidence, unknown
+effect or changed goal state stops following rather than guessing or
+retrying an uncertain write. Ctrl-C or SIGTERM stops the foreground process;
+if the process was only waiting, the goal remains available to an operator.
+After completion, a new foreground follow of that terminal goal is refused.
+
+See [foreground qualification](FOREGROUND-GOAL-QUALIFICATION.md) to reproduce
+the CLI and live local-model checks.

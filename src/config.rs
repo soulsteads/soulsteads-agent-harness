@@ -1280,6 +1280,9 @@ pub struct Loaded {
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
+    /// In-memory identity of the exact config bytes loaded from one descriptor.
+    /// Never written to a journal, where its inputs could include credentials.
+    pub source_sha256: String,
 }
 
 impl Config {
@@ -1326,6 +1329,7 @@ impl Config {
             config,
             config_dir: dir,
             config_file: path.to_path_buf(),
+            source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
         })
     }
 

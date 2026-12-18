@@ -125,6 +125,8 @@ struct RunInputs {
     skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// Foreground follow-through may resume only this exact waiting goal.
+    waiting_goal: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1043,6 +1045,7 @@ impl Engine {
                 images: vec![],
                 skill: Some(skill),
                 deadline: Some(deadline),
+                ..RunInputs::default()
             },
         )
         .await
@@ -1130,6 +1133,32 @@ impl Engine {
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Its disposition and identity are checked under the session writer lock.
+    pub async fn follow_waiting_goal(
+        &self,
+        session: String,
+        goal_id: String,
+        task: Option<String>,
+        foreground_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: task.unwrap_or_else(|| "The fresh Workboard check below confirmed that the original goal can make progress. Take the next authorized action from the original task for the verified issue below. Do not just restate the task. Keep the existing tool and approval limits.".into()),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs { waiting_goal: Some(goal_id), deadline: Some(foreground_deadline), ..RunInputs::default() },
+        ).await
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1255,6 +1284,7 @@ impl Engine {
             images,
             skill,
             deadline,
+            waiting_goal,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1335,6 +1365,26 @@ impl Engine {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
         let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
+        if let Some(expected) = waiting_goal.as_deref() {
+            if !goal_progress.as_ref().is_some_and(|goal| {
+                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal identity or waiting disposition changed; no turn admitted"
+                        .into(),
+                ));
+            }
+            if !self.policy.granted_tools.iter().any(|name| {
+                self.registry.get(name).is_some_and(|tool| {
+                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                })
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal has no available allowed tool; no turn admitted".into(),
+                ));
+            }
+        }
+
         let mut goal_state = records
             .iter()
             .rev()
@@ -1562,6 +1612,7 @@ impl Engine {
         }
 
         if resumed {
+            let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
             if let Some(waiting) = durable_goal::preflight(
                 self,
                 &mut ctx,
@@ -1581,6 +1632,16 @@ impl Engine {
                     });
                 }
                 return Ok(waiting);
+            }
+            if let Some(len) = foreground_task_len {
+                // Frame the validated scope before the operator's pre-armed
+                // instruction. This is still one admitted, budgeted request.
+                let verified_scope = req.task.split_off(len);
+                req.task = format!(
+                    "{}\n\n[Operator continuation within the verified scope]\n{}",
+                    verified_scope.trim(),
+                    req.task
+                );
             }
         }
         // ---- admit the run ----

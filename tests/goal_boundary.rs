@@ -582,3 +582,266 @@ async fn canceling_an_admitted_goal_survives_a_fresh_cli_and_keeps_its_reservati
         soulsteads_harness::journal::goals::Disposition::Cancelled
     );
 }
+
+async fn await_board_reads(workboard: &Board, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while workboard.seen.lock().unwrap().requests.len() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("foreground goal reached the expected verification boundary");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_workboard_goal_corrects_and_finishes_without_a_new_prompt() {
+    use std::process::Stdio;
+    let workboard = board(vec![
+        current(epic("in_review", 2)),
+        current(epic("in_review", 2)),
+        current(epic("in_review", 2)),
+    ])
+    .await;
+    let model = start(vec![
+        ok(text_body("Waiting for review")),
+        Step {
+            status: 200,
+            delay_ms: 400,
+            body: calls_body(&[(
+                "one-correction",
+                "write_file",
+                r#"{"path":"correction.txt","content":"corrected once"}"#,
+            )]),
+        },
+        ok(text_body("Corrected; waiting for independent approval")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home());
+        cmd
+    };
+
+    let initial = invoke()
+        .args(["run", "Work on the selected task"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!initial.status.success(), "{initial:?}");
+    let initial = String::from_utf8(initial.stdout).unwrap();
+    assert!(initial.contains("goal_awaiting_review"), "{initial}");
+    let session = initial
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap();
+
+    let follower = invoke()
+        .args(["goal-follow", &session, "--wait-seconds", "8"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    await_board_reads(&workboard, 2).await;
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+
+    // Simulated reviewer releases a ready correction on a strictly newer
+    // version of the exact epic, then holds final approval after the write.
+    workboard.seen.lock().unwrap().expected = [
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+        current(epic("in_review", 4)),
+        current(epic("in_review", 4)),
+    ]
+    .into();
+    await_board_reads(&workboard, 4).await;
+    let contender = invoke()
+        .args(["goal-follow", &session, "--wait-seconds", "2"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!contender.status.success(), "{contender:?}");
+
+    await_board_reads(&workboard, 5).await;
+    let artifact = setup.workspace().join("correction.txt");
+    assert_eq!(std::fs::read_to_string(artifact).unwrap(), "corrected once");
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    workboard.seen.lock().unwrap().expected = [current(epic("done", 5))].into();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        follower.wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("goal_verified"), "{stdout}");
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    let raw = std::fs::read_to_string(setup.session_path(&session)).unwrap();
+    let records: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "tool_attempt" && r["name"] == "write_file")
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "goal_disposition" && r["disposition"] == "verified")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_goal_refuses_revoked_viewer_without_a_new_model_request() {
+    foreground_goal_refuses_changed_authority(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_goal_refuses_changed_grants_without_a_new_model_request() {
+    foreground_goal_refuses_changed_authority(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_goal_stops_on_signal_before_another_request() {
+    foreground_goal_negative(false, true).await;
+}
+
+async fn foreground_goal_refuses_changed_authority(change_config: bool) {
+    foreground_goal_negative(change_config, false).await;
+}
+
+async fn foreground_goal_negative(change_config: bool, interrupt: bool) {
+    use std::process::Stdio;
+    let workboard = board(vec![
+        current(epic("in_review", 2)),
+        current(epic("in_review", 2)),
+        current(epic("in_review", 2)),
+    ])
+    .await;
+    let model = start(vec![ok(text_body("Waiting for review"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home());
+        cmd
+    };
+    let initial = invoke()
+        .args(["run", "Wait for review"])
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8(initial.stdout).unwrap();
+    assert!(
+        !initial.status.success() && stdout.contains("goal_awaiting_review"),
+        "{stdout}"
+    );
+    let session = stdout
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let follower = invoke()
+        .args(["goal-follow", &session, "--wait-seconds", "5"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    await_board_reads(&workboard, 2).await;
+    let expected = if interrupt {
+        let pid = follower.id().unwrap();
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+        None
+    } else if change_config {
+        setup.grants_extra = "approval = { write_file = \"deny\" }";
+        std::fs::write(&config, setup.toml()).unwrap();
+        Some("foreground goal configuration changed")
+    } else {
+        workboard.seen.lock().unwrap().expected = [(
+            "DEMO-1",
+            StatusCode::FORBIDDEN,
+            json!({"error":"revoked"}),
+            None,
+        )]
+        .into();
+        Some("goal_permission_required")
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        follower.wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    let details = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    if let Some(expected) = expected {
+        assert!(details.contains(expected), "{details}");
+    } else {
+        assert_eq!(result.status.code(), Some(4), "{details}");
+    }
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    if change_config || interrupt {
+        assert_eq!(
+            workboard.seen.lock().unwrap().requests,
+            ["DEMO-1", "DEMO-1"]
+        );
+    }
+}
