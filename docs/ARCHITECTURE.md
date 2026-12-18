@@ -1,5 +1,7 @@
 # Architecture
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 Soulsteads Harness is a standalone, local agent runner. It accepts work from a
 CLI, an editor-facing ACP connection, or the bounded A2A surface, but those
 are entry points rather than separate agents. Each admitted turn reaches the

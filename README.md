@@ -1,5 +1,9 @@
 # Soulsteads Harness
 
+![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
+
+**[Install from source](#install-from-source) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
+
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
 

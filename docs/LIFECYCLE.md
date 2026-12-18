@@ -1,5 +1,7 @@
 # Read-only lifecycle consumers
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 Use this interface to show recorded tool and run status in an external
 program, without giving that program access to the Harness journal,
 engine, or credentials. Harness does not install, discover, start, or

@@ -1,5 +1,7 @@
 # Recorded qualification and preview limits
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 ## Installed Linux with real local models
 
 Two distinct local Chat Completions models each ran one synthetic CLI restart

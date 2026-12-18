@@ -1,5 +1,7 @@
 # Neovim through ACP
 
+**[Agent Harness](../README.md)**  /  [All guides](guide.md)
+
 Install [CodeCompanion.nvim](https://github.com/olimorris/codecompanion.nvim)
 and its required dependencies. This example uses the ACP adapter interface
 from CodeCompanion 20.2.0, exercised with Neovim 0.12.6. The configured
