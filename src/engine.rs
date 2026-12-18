@@ -22,7 +22,7 @@ use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
 use crate::journal::{ContextLimit, Journal, Record, SessionIdentity, SessionState, SessionStore};
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
-use crate::provider::{Message, ModelRequest, Provider, ToolCall};
+use crate::provider::{Message, ModelRequest, ModelResponse, Provider, ToolCall};
 use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
 use serde::Serialize;
 use serde_json::Value;
@@ -33,6 +33,46 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+fn response_withheld_reason(response: &ModelResponse) -> String {
+    if response.finish_reason.as_deref() == Some("content_filter") {
+        "finish_reason=content_filter: the provider withheld output".into()
+    } else {
+        "response_refusal: the provider withheld output".into()
+    }
+}
+
+fn failed_usage_record(
+    error: &HarnessError,
+    run_id: &str,
+    ordinal: u32,
+    check_id: Option<&str>,
+) -> Option<Record> {
+    let usage = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts.usage.as_ref()?,
+        _ => return None,
+    };
+    let served_model = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts
+            .served_model
+            .as_deref()
+            .and_then(|m| crate::provider::safe_served_model(m, None)),
+        _ => None,
+    };
+    Some(Record::ModelUsage {
+        run_id: run_id.to_string(),
+        ordinal,
+        check_id: check_id.map(str::to_string),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        details: usage.details,
+        served_model,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1664,12 +1704,16 @@ impl Engine {
         let tool_defs = ctx.registry.callback_defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
+        let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
         // A failed stream can consume unreported tokens. Do not retry it in
         // sessions with a token ceiling or in a shared delegation budget.
         let stream_recovery = limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
-            && self.provider.capabilities().streaming;
+            && self.provider.capabilities().streaming
+            // Do not replay a possibly billed reasoning request or spend
+            // the same adaptive escalation twice on interrupted transport.
+            && self.provider.reasoning_policy().is_none();
         let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
@@ -1818,7 +1862,9 @@ impl Engine {
                             .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
                             .cloned().collect();
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
+                        let requested_reasoning = reasoning.take_request();
                         let mreq = ModelRequest {
+                            reasoning_effort: requested_reasoning.map(|(effort, _)| effort),
                             max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                             messages,
                             tools: offered_defs,
@@ -1858,6 +1904,8 @@ impl Engine {
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
+                                requested_reasoning_effort: mreq.reasoning_effort,
+                                reasoning_effort_reason: requested_reasoning.map(|(_, reason)| reason),
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
@@ -1940,12 +1988,66 @@ impl Engine {
                                             }
                                         }
                                     }
+                                if let Some(usage_record) = failed_usage_record(&e, &run_id, ordinal, None) {
+                                    if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                                        if owned_child {
+                                            let response = Event::ModelResponse {
+                                                turn: turns,
+                                                content_bytes: 0,
+                                                tool_calls: 0,
+                                                finish_reason: None,
+                                                served_model: match &usage_record {
+                                                    Record::ModelUsage { served_model, .. } => served_model.clone(),
+                                                    _ => None,
+                                                },
+                                                prompt_tokens: match &usage_record {
+                                                    Record::ModelUsage { prompt_tokens, .. } => *prompt_tokens,
+                                                    _ => None,
+                                                },
+                                                completion_tokens: match &usage_record {
+                                                    Record::ModelUsage { completion_tokens, .. } => *completion_tokens,
+                                                    _ => None,
+                                                },
+                                            };
+                                            budget.append_response(slot, &Record::ChildModelResponse {
+                                                session_id: ctx.session_id.clone(),
+                                                response: serde_json::to_value(&response)
+                                                    .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                            })?;
+                                            ctx.journal.append(&usage_record)?;
+                                        } else {
+                                            budget.append_response(slot, &usage_record)?;
+                                        }
+                                    } else {
+                                        ctx.journal.append(&usage_record)?;
+                                    }
+                                    if let Record::ModelUsage { prompt_tokens, completion_tokens, served_model, .. } = &usage_record {
+                                        ctx.emit(Event::ModelResponse {
+                                            turn: turns, content_bytes: 0, tool_calls: 0,
+                                            finish_reason: Some(if e.to_string().contains("finish_reason=content_filter") { "content_filter" } else { "refusal" }.into()),
+                                            served_model: served_model.clone(),
+                                            prompt_tokens: *prompt_tokens,
+                                            completion_tokens: *completion_tokens,
+                                        });
+                                    }
+                                    ctx.usage.record_response(&usage_record);
+                                }
                                     drop(slot);
                                     ctx.emit(Event::Error {
                                         code: e.code().into(),
                                         message: e.to_string(),
                                     });
                                     self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                                    if self.goal.is_some() && matches!(
+                                        &e,
+                                        HarnessError::Provider {
+                                            kind: "response_refusal", facts: Some(facts), ..
+                                        } if facts.stage == "response_validation"
+                                    ) {
+                                        break 'run self.finish_withheld_goal(
+                                            &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                        ).await?;
+                                    }
                                     break 'run self.finish(
                                         &mut ctx,
                                         &run_id,
@@ -1959,7 +2061,7 @@ impl Engine {
                                 }
                                 Ok(Ok(r)) => {
                                     let text = buffered_text.into_inner().unwrap();
-                                    if !text.is_empty() {
+                                    if !text.is_empty() && !matches!(r.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
                                         ctx.emit(Event::AssistantDelta { text });
                                     }
                                     break (r, ordinal);
@@ -2004,6 +2106,16 @@ impl Engine {
                         }
                         drop(slot);
                         ctx.usage.record_response(&usage_record);
+                        if matches!(resp.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
+                            if self.goal.is_some() {
+                                break 'run self.finish_withheld_goal(
+                                    &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                ).await?;
+                            }
+                            let reason = response_withheld_reason(&resp);
+                            break 'run self.finish(&mut ctx, &run_id, RunStatus::Failed,
+                                Some(reason), None, turns, used, None).await?;
+                        }
                         let mut seen = BTreeSet::new();
                         if let Some(pos) = resp
                             .tool_calls
@@ -2093,9 +2205,6 @@ impl Engine {
                                 Some("length") => {
                                     Some("finish_reason=length: output may be truncated".to_string())
                                 }
-                                Some("content_filter") => {
-                                    Some("finish_reason=content_filter: the provider withheld output".into())
-                                }
                                 _ => None,
                             };
                             if let Some(goal) = &self.goal {
@@ -2149,6 +2258,13 @@ impl Engine {
                                     break 'run o;
                                 }
                                 StopFlow::Continue => {
+                                    // A checker can misread a denial as unfinished work.
+                                    // Never increase effort to push past an authorization boundary.
+                                    if !ctx.transcript.iter().chain(&ctx.check_transcript).any(|entry| {
+                                        matches!(entry, Entry::Result { status, .. } if status == "denied")
+                                    }) {
+                                        reasoning.continue_after_check();
+                                    }
                                     driver.continue_after_stop(resp)?;
                                     continue 'run;
                                 }
@@ -3077,6 +3193,7 @@ impl Engine {
                 }
             }
             let mreq = ModelRequest {
+                reasoning_effort: None,
                 max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                 messages,
                 tools: if answer_only { vec![] } else { defs.clone() },
@@ -3145,8 +3262,18 @@ impl Engine {
             {
                 Err(s) => return Ok(Investigated::Stopped(s)),
                 Ok(Err(e)) => {
-                    let check = ctx.check_id.clone();
-                    self.record_provider_failure_req(ctx, &e, ordinal, check.as_deref(), false);
+                    let check = Some(check_id);
+                    if let Some(usage_record) =
+                        failed_usage_record(&e, run_id, ordinal, Some(check_id))
+                    {
+                        if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                            budget.append_response(slot, &usage_record)?;
+                        } else {
+                            ctx.journal.append(&usage_record)?;
+                        }
+                        ctx.usage.record_response(&usage_record);
+                    }
+                    self.record_provider_failure_req(ctx, &e, ordinal, check, false);
                     return Ok(Investigated::ModelError(e));
                 }
                 Ok(Ok(r)) => r,
@@ -3169,6 +3296,12 @@ impl Engine {
             }
             drop(slot);
             ctx.usage.record_response(&usage_record);
+            if matches!(
+                resp.finish_reason.as_deref(),
+                Some("content_filter" | "refusal")
+            ) {
+                return Ok(Investigated::Refused(response_withheld_reason(&resp)));
+            }
             if require_tool_call && resp.tool_calls.is_empty() {
                 return Ok(Investigated::Refused(
                     "require_checker_evidence: provider/model returned no tool call despite tool_choice=required; no current checker evidence; failing closed".into(),

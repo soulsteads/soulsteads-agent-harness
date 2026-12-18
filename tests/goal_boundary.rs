@@ -263,11 +263,34 @@ async fn permission_and_inconclusive_model_output_cannot_consult_done() {
         .starts_with("goal_permission_required"));
     for reason in ["length", "content_filter", "stop"] {
         let model = start(vec![ok(json!({"choices":[{"index":0,"finish_reason":reason,"message":{"role":"assistant","content":"inconclusive","refusal":(reason == "stop").then_some("structured refusal")}}]}).to_string())]).await;
-        let (_, events, _) = run(&workboard, &model, true, false, "").await;
-        assert!(terminal(&events)["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("goal_inconclusive_reply"));
+        let (code, events, records) = run(&workboard, &model, true, false, "").await;
+        assert_ne!(code, 0, "{reason}: {events:#?}");
+        assert_eq!(
+            terminal(&events)["status"],
+            "blocked",
+            "{reason}: {events:#?}"
+        );
+        assert!(
+            terminal(&events)["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("goal_inconclusive_reply"),
+            "{reason}: {events:#?}"
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert!(records
+            .iter()
+            .any(|r| r["kind"] == "goal_decision" && r["decision"] == "pause"));
+        assert!(!records.iter().any(|r| r["kind"] == "goal_evidence"));
+        if reason != "length" {
+            assert!(!events.iter().any(|e| matches!(
+                e["type"].as_str(),
+                Some("assistant_delta" | "assistant_message")
+            )));
+            assert!(!records.iter().any(|r| r["kind"] == "assistant_message"));
+            assert!(!json!(events).to_string().contains("structured refusal"));
+            assert!(!json!(records).to_string().contains("structured refusal"));
+        }
     }
     assert!(workboard.seen.lock().unwrap().requests.is_empty());
 }

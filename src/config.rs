@@ -1111,6 +1111,8 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u32>,
     /// Extra JSON merged into every request body (e.g. server-specific knobs).
     pub extra_body: Option<toml::Table>,
+    /// Operator-declared reasoning levels; omitted preserves the wire body.
+    pub reasoning: Option<crate::reasoning::ReasoningPolicy>,
     /// Seconds allowed to establish a connection.
     pub connect_timeout_secs: Option<u64>,
     /// Request SSE for the working model. Chat Completions emits text deltas.
@@ -1352,6 +1354,20 @@ impl Config {
             {
                 return Err(HarnessError::Config(
                     "[goal] and enabled [hooks.before_stop] cannot be used together".into(),
+                ));
+            }
+        }
+        if let Some(reasoning) = &self.provider.reasoning {
+            reasoning.validate(&self.provider)?;
+            if reasoning.mode == crate::reasoning::ReasoningMode::Adaptive
+                && !self
+                    .hooks
+                    .before_stop
+                    .as_ref()
+                    .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "provider.reasoning: adaptive mode requires enabled hooks.before_stop".into(),
                 ));
             }
         }
