@@ -1179,7 +1179,8 @@ impl Shared {
                 provider.model = Some(model);
                 engine.session_identity_model = Some(engine.provider.model().to_owned());
                 engine.provider =
-                    crate::provider::from_config(&provider).map_err(|e| map_harness(&e))?;
+                    crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
+                        .map_err(|e| map_harness(&e))?;
             }
             let out = engine
                 .run_with_images(

@@ -19,6 +19,13 @@ pub struct OpenAiCompat {
 impl OpenAiCompat {
     /// Fails with a structured error when model/endpoint/credential are missing.
     pub fn from_config(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        Self::from_config_for_memory(cfg, false)
+    }
+
+    pub(super) fn from_config_for_memory(
+        cfg: &ProviderConfig,
+        memory_enabled: bool,
+    ) -> Result<Self, HarnessError> {
         if cfg.kind()? != ProviderKind::ChatCompletions {
             return Err(HarnessError::Unsupported(
                 "Chat Completions requires openai-compat".into(),
@@ -26,13 +33,20 @@ impl OpenAiCompat {
         }
         let model = cfg.resolve_model()?;
         let base = cfg.resolve_base_url()?;
+        if memory_enabled {
+            crate::tools::local_memory::validate_recipient(&base)?;
+        }
         let api_key = cfg.resolve_api_key()?;
         crate::tls::ensure_provider();
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(client_build_error)?;
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if memory_enabled {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let client = builder.build().map_err(client_build_error)?;
         let extra = match &cfg.extra_body {
             Some(t) => {
                 match serde_json::to_value(t).map_err(|e| HarnessError::Config(e.to_string()))? {
