@@ -17,6 +17,12 @@ The before-stop checker allowlist is unchanged.
   service. `query` is 1–256 UTF-8 bytes; results 1–8; `max_bytes` is 1–8192 total
   excerpt content bytes. `matches_in_coverage` and `omitted_matches` describe the
   frozen admitted scope, not the entire journal or matching occurrences.
+  The `outcome` is `matches_found`, `no_match_in_frozen_scope`, or
+  `inconclusive`. A zero-match result is inconclusive if the scan omitted a
+  tail, skipped oversized records, or a selected source was originally
+  truncated. `incomplete_coverage` also flags partial coverage when matches
+  were found. Never use either zero-match status to rule out evidence added
+  during the current run.
   Optionally pass `"run_id":"RUN_ID"` to limit both counts and results to that
   exact lowercase, hyphenated UUIDv4 within the same frozen session. A run ID
   outside the selected session or covered prefix returns zero matches. Omit

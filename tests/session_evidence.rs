@@ -71,10 +71,15 @@ async fn frozen_scope_exact_references_restart_and_bounds() {
     let tool_hits = call(&reg, "session_search", by_kind.clone()).await;
     assert_eq!(tool_hits["matches_in_coverage"], 0);
     assert_eq!(tool_hits["results"], json!([]));
+    assert_eq!(tool_hits["outcome"], "no_match_in_frozen_scope");
     by_kind.as_object_mut().unwrap().remove("run_id");
     let tool_hits = call(&reg, "session_search", by_kind.clone()).await;
     assert_eq!(tool_hits["matches_in_coverage"], 1);
     assert_eq!(tool_hits["results"][0]["source"]["kind"], "tool_result");
+    by_kind["query"] = json!("bytes not retained");
+    let incomplete = call(&reg, "session_search", by_kind.clone()).await;
+    assert_eq!(incomplete["outcome"], "inconclusive");
+    assert_eq!(incomplete["truncated_sources_in_scope"], 1);
     for invalid in [Value::Null, json!("run_finished"), json!(["user_message"])] {
         by_kind["kind"] = invalid;
         assert!(reg
@@ -267,4 +272,78 @@ fn bounded_scan_and_oversized_rows_are_explicit() {
     assert!(snap.coverage.omitted_tail_bytes > 0);
     assert!(snap.coverage.oversized_records > 0);
     assert!(snap.records.is_empty());
+}
+
+#[tokio::test]
+async fn missing_tool_evidence_past_record_cap_is_inconclusive_after_restart() {
+    use soulsteads_harness::journal::evidence::MAX_RECORDS;
+    let d = tempfile::tempdir().unwrap();
+    let s = Setup::new(d.path(), "http://127.0.0.1:1/v1");
+    let sid = "bounded-evidence";
+    let run = "a1b2c3d4-1111-4111-8111-111111111111";
+    let covered = "earlier exact output: café \n second line";
+    let hidden = "later exact output: out of coverage";
+    let record = |content| {
+        rec(
+            "tool_result",
+            json!({
+                "run_id":run,"attempt_id":"fixture","call_id":"fixture","status":"ok",
+                "content":content,"truncated":false
+            }),
+        )
+    };
+    let mut rows = vec![record(covered)];
+    rows.extend(std::iter::repeat_n(
+        rec("user_message", json!({"run_id":run,"content":"unrelated"})),
+        MAX_RECORDS - 2,
+    ));
+    let later_record = record(hidden).to_string();
+    rows.push(serde_json::from_str(&later_record).unwrap());
+    let path = s.seed(sid, &rows);
+    let before = std::fs::read(&path).unwrap();
+    let make_registry = || {
+        let store = SessionStore::new(&s.home(), "tester");
+        let mut reg = ToolRegistry::empty();
+        evidence::register(&mut reg, Arc::new(store.freeze_evidence(sid).unwrap()));
+        reg
+    };
+    let first = make_registry();
+    let search = |query| json!({"query":query,"max_results":1,"max_bytes":40,"kind":"tool_result"});
+    let admitted = call(&first, "session_search", search("earlier exact")).await;
+    assert_eq!(admitted["outcome"], "matches_found");
+    assert_eq!(admitted["incomplete_coverage"], true);
+    let args = json!({"source":admitted["results"][0]["source"],"offset":0,"max_bytes":512});
+    drop(first);
+
+    let fresh = make_registry();
+    let retrieved = call(&fresh, "session_read", args.clone()).await;
+    assert_eq!(
+        retrieved["result"]["content"].as_str().unwrap().as_bytes(),
+        covered.as_bytes()
+    );
+    let missing = call(&fresh, "session_search", search("later exact")).await;
+    assert_eq!(missing["outcome"], "inconclusive");
+    assert_eq!(missing["matches_in_coverage"], 0);
+    assert_eq!(missing["coverage"]["covered_records"], MAX_RECORDS);
+    assert_eq!(
+        missing["coverage"]["omitted_tail_bytes"],
+        later_record.len() + 1
+    );
+
+    let mut late_ref = args;
+    late_ref["source"]["record_offset"] = json!(before.len() - later_record.len() - 1);
+    late_ref["source"]["record_sha256"] = json!(soulsteads_harness::instructions::sha256_hex(
+        later_record.as_bytes()
+    ));
+    let result = fresh
+        .get("session_read")
+        .unwrap()
+        .call(&late_ref, &CancellationToken::new())
+        .await;
+    assert!(matches!(
+        result,
+        Err(soulsteads_harness::tools::ToolError::Failed(message))
+            if message.contains("outside frozen coverage")
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
