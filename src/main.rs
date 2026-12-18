@@ -126,6 +126,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: A2aCmd,
     },
+    /// Read an exact session's durable goal state without inference or a Workboard request.
+    GoalStatus { session: String },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -767,6 +769,32 @@ async fn main() -> ExitCode {
                         json!({"kind":"session_forked","session_id":id,
                         "forked_from":lineage,"tools_replayed":false,"workspace_restored":false})
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::GoalStatus { session } => {
+            use soulsteads_harness::journal::{goals, Record};
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            let result = store.records_with_ts(&session).and_then(|records| {
+                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let ts = records.iter().rev().find_map(|(ts, record)| {
+                    matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
+                });
+                Ok(json!({
+                    "type": "durable_goal_status", "version": 1, "session_id": session,
+                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                    "last_readback_at_ms": ts,
+                }))
+            });
+            match result {
+                Ok(snapshot) => {
+                    println!("{snapshot}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),

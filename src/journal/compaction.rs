@@ -113,6 +113,13 @@ fn project_message(r: &Record) -> Option<Message> {
                 images: images.clone(),
             }
         }),
+        Record::GoalDecision {
+            decision,
+            feedback: Some(content),
+            ..
+        } if decision == "continue" => Some(Message::User {
+            content: content.clone(),
+        }),
         Record::JobNotification {
             state,
             content: Some(content),
