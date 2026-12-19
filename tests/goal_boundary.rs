@@ -1026,6 +1026,95 @@ async fn worker_drained_during_readiness_does_not_admit_the_stale_wakeup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn worker_killed_during_readiness_can_reacquire_without_admitting_the_stale_wake() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let journal = setup.session_path(&cli.session);
+    let before = std::fs::read(&journal).unwrap();
+    let store = soulsteads_harness::journal::SessionStore::new(&cli.home, "tester");
+    let original = store.records(&cli.session).unwrap();
+    let binding = soulsteads_harness::journal::goals::progress(&original)
+        .unwrap()
+        .unwrap()
+        .binding;
+    let gate = ReadGate {
+        key: "DEMO-2",
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    {
+        let mut seen = board.seen.lock().unwrap();
+        seen.expected = ready_goal_reads(3).into();
+        seen.hold = Some(gate.clone());
+    }
+    let mut child = cli.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("worker reached the held readiness check without admitting a turn");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    child.kill().await.unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert!(std::fs::read_dir(setup.workspace())
+        .unwrap()
+        .next()
+        .is_none());
+
+    {
+        let mut seen = board.seen.lock().unwrap();
+        seen.hold = None;
+        seen.expected = [current(epic("done", 4))].into();
+    }
+    gate.release.notify_one();
+    let restarted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        cli.worker("run").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(restarted.status.success(), "{restarted:?}");
+    assert!(String::from_utf8_lossy(&restarted.stdout).contains("goal_verified"));
+    assert!(std::fs::read(&journal).unwrap().starts_with(&before));
+    assert!(std::fs::read_dir(setup.workspace())
+        .unwrap()
+        .next()
+        .is_none());
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        board.seen.lock().unwrap().requests.as_slice(),
+        ["DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1"]
+    );
+    let records = store.records(&cli.session).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, soulsteads_harness::journal::Record::RunAdmitted { .. }))
+            .count(),
+        1
+    );
+    let goal = soulsteads_harness::journal::goals::progress(&records)
+        .unwrap()
+        .unwrap();
+    assert!(
+        goal.binding == binding,
+        "the original deadline and goal binding remain unchanged"
+    );
+    assert_eq!((goal.requests_reserved, goal.tools_reserved), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn worker_killed_before_a_provider_reply_does_not_refund_its_final_request() {
     let board = board(vec![current(epic("in_review", 2))]).await;
     let (model, held, _release) = start_with_response_gate(
