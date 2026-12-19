@@ -14,7 +14,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-use tokio::process::Command;
+use tokio::{process::Command, sync::Notify};
 
 struct Board {
     url: String,
@@ -23,12 +23,21 @@ struct Board {
 struct Seen {
     expected: VecDeque<(&'static str, StatusCode, Value, Option<&'static str>)>,
     requests: Vec<String>,
+    hold: Option<ReadGate>,
+}
+
+#[derive(Clone)]
+struct ReadGate {
+    key: &'static str,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 async fn board(steps: Vec<(&'static str, StatusCode, Value, Option<&'static str>)>) -> Board {
     let seen = Arc::new(Mutex::new(Seen {
         expected: steps.into(),
         requests: vec![],
+        hold: None,
     }));
     let router = Router::new()
         .route("/api/issues/{key}", get(issue))
@@ -45,12 +54,19 @@ async fn issue(
 ) -> impl IntoResponse {
     assert_eq!(headers["authorization"], "Bearer wbv_fixture_viewer");
     assert_eq!(headers["cache-control"], "no-cache, no-store");
-    let mut seen = seen.lock().unwrap();
-    seen.requests.push(key.clone());
-    let (expected, status, body, age) = seen
-        .expected
-        .pop_front()
-        .expect("unexpected Workboard read");
+    let ((expected, status, body, age), hold) = {
+        let mut seen = seen.lock().unwrap();
+        seen.requests.push(key.clone());
+        let next = seen
+            .expected
+            .pop_front()
+            .expect("unexpected Workboard read");
+        (next, seen.hold.clone().filter(|g| g.key == key))
+    };
+    if let Some(hold) = hold {
+        hold.entered.notify_one();
+        hold.release.notified().await;
+    }
     assert_eq!(key, expected);
     let mut response = (
         status,
@@ -921,6 +937,165 @@ impl WorkerCli {
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         child
     }
+}
+
+fn ready_goal_reads(revision: i64) -> [Read; 2] {
+    let mut child = ready_child();
+    child["revision"] = (revision - 1).into();
+    [
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", revision), vec![child.clone()]),
+            None,
+        ),
+        ("DEMO-2", StatusCode::OK, detail(child, vec![]), None),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_drained_during_readiness_does_not_admit_the_stale_wakeup() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let gate = ReadGate {
+        key: "DEMO-2",
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    {
+        let mut seen = board.seen.lock().unwrap();
+        seen.expected = ready_goal_reads(3).into();
+        seen.hold = Some(gate.clone());
+    }
+    let mut child = cli.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the new Workboard verification is waiting on the exact ready child");
+    let drain = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        cli.worker("drain").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(drain.status.success(), "{drain:?}");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the verifier is still held"
+    );
+    gate.release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let store = soulsteads_harness::journal::SessionStore::new(&cli.home, "tester");
+    let records = store.records(&cli.session).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, soulsteads_harness::journal::Record::RunStarted { .. }))
+            .count(),
+        1
+    );
+    let goal = soulsteads_harness::journal::goals::progress(&records)
+        .unwrap()
+        .unwrap();
+    assert_eq!((goal.requests_reserved, goal.tools_reserved), (1, 0));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        board.seen.lock().unwrap().requests.as_slice(),
+        ["DEMO-1", "DEMO-1", "DEMO-2"]
+    );
+    assert!(std::fs::read_dir(setup.workspace())
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_killed_before_a_provider_reply_does_not_refund_its_final_request() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let (model, held, _release) = start_with_response_gate(
+        vec![
+            ok(text_body("Await review.")),
+            ok(calls_body(&[(
+                "must-not-run",
+                "write_file",
+                r#"{"path":"not-written.txt","content":"Never deliver the tool call."}"#,
+            )])),
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.limits = "max_turns = 2";
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let store = soulsteads_harness::journal::SessionStore::new(&cli.home, "tester");
+    let current = || {
+        soulsteads_harness::journal::goals::progress(&store.records(&cli.session).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let binding = current().binding;
+    board.seen.lock().unwrap().expected = ready_goal_reads(3).into();
+    let mut first = cli.start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), held)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = current();
+    assert!(before.binding == binding);
+    assert_eq!((before.requests_reserved, before.tools_reserved), (2, 0));
+    first.kill().await.unwrap();
+    first.wait().await.unwrap();
+    let journal = setup.session_path(&cli.session);
+    let prefix = std::fs::read(&journal).unwrap();
+    board.seen.lock().unwrap().expected = ready_goal_reads(4).into();
+    let restarted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        cli.worker("run").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!restarted.status.success(), "{restarted:?}");
+    assert!(
+        String::from_utf8_lossy(&restarted.stdout).contains("goal_request_budget"),
+        "{restarted:?}"
+    );
+    let recovered = current();
+    assert!(
+        recovered.binding == binding,
+        "including the original deadline"
+    );
+    assert_eq!(
+        (recovered.requests_reserved, recovered.tools_reserved),
+        (2, 0)
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert!(std::fs::read(&journal).unwrap().starts_with(&prefix));
+    assert!(!setup.workspace().join("not-written.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
