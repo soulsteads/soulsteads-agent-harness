@@ -895,14 +895,21 @@ async fn main() -> ExitCode {
                 let ts = records.iter().rev().find_map(|(ts, record)| {
                     matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
                 });
-                Ok(json!({
+                let mut snapshot = json!({
                     "type": "durable_goal_status", "version": 1, "session_id": session,
                     "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
                     "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
                     "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
                     "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
                     "last_readback_at_ms": ts,
-                }))
+                });
+                if let Some(reviewer) = &goal.reviewer {
+                    snapshot["reviewer"] = json!({
+                        "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
+                        "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                    });
+                }
+                Ok(snapshot)
             });
             match result {
                 Ok(snapshot) => {

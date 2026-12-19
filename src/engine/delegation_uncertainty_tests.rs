@@ -74,6 +74,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         skills: None,
         before_stop: None,
         goal: None,
+        goal_reviewer: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {

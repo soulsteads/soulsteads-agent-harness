@@ -46,15 +46,7 @@ pub async fn reconcile_peer_task(
     config.validate()?;
     let mut policy = Policy::new(&config.grants, &config.limits);
     policy.before_tool = config.hooks.before_tool;
-    if policy.authorize_tool(GET_TOOL).is_err()
-        || policy.authorize_tool(SEND_TOOL).is_err()
-        || policy.effective_approval(SEND_TOOL, Effect::Unknown) == ApprovalMode::Deny
-    {
-        return Err(error("grant_revoked: a2a_send and a2a_get_task must remain granted and send policy must not deny"));
-    }
-    if policy.effective_approval(GET_TOOL, Effect::ReadOnly) != ApprovalMode::Allow {
-        return Err(error("read_permission_required: read policy must allow reconciliation; this command does not bypass approval"));
-    }
+    authorize(&policy)?;
     if config
         .grants
         .workspace
@@ -85,4 +77,18 @@ pub async fn reconcile_peer_task(
         receipt_sha256: binding.receipt_sha256,
         observation,
     })
+}
+
+pub(crate) fn authorize(policy: &Policy) -> Result<(), HarnessError> {
+    let error = HarnessError::A2aReadback;
+    if policy.authorize_tool(GET_TOOL).is_err()
+        || policy.authorize_tool(SEND_TOOL).is_err()
+        || policy.effective_approval(SEND_TOOL, Effect::Unknown) == ApprovalMode::Deny
+    {
+        return Err(error("grant_revoked: a2a_send and a2a_get_task must remain granted and send policy must not deny"));
+    }
+    if policy.effective_approval(GET_TOOL, Effect::ReadOnly) != ApprovalMode::Allow {
+        return Err(error("read_permission_required: read policy must allow reconciliation; this command does not bypass approval"));
+    }
+    Ok(())
 }

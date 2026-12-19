@@ -83,6 +83,19 @@ pub enum Record {
     GoalBound {
         binding: goals::Binding,
     },
+    GoalReviewerDispatchReserved {
+        dispatch: goals::ReviewerDispatch,
+    },
+    GoalReviewerReceipt {
+        receipt: goals::ReviewerReceipt,
+    },
+    GoalReviewerReadReserved {
+        ordinal: u32,
+    },
+    GoalReviewerObserved {
+        attempt_id: String,
+        state: String,
+    },
     GoalEvidence {
         observation: crate::goal::GoalState,
     },
@@ -1574,6 +1587,10 @@ fn apply(
     }
     match r {
         Record::GoalBound { .. }
+        | Record::GoalReviewerDispatchReserved { .. }
+        | Record::GoalReviewerReceipt { .. }
+        | Record::GoalReviewerReadReserved { .. }
+        | Record::GoalReviewerObserved { .. }
         | Record::GoalEvidence { .. }
         | Record::GoalReserved { .. }
         | Record::GoalDisposition { .. }

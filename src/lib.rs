@@ -467,6 +467,7 @@ fn build_engine_from(
         }
     }
     Ok(Engine {
+        goal_reviewer: engine::goal_reviewer::Reviewer::from_config(cfg),
         session_identity_model: None,
         jobs: job_runner,
         delegation,

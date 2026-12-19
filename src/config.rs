@@ -1344,6 +1344,14 @@ impl Config {
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
+            if let Some(alias) = &goal.independent_reviewer {
+                if !self.a2a_peers.contains_key(alias)
+                    || !self.grants_a2a_send()
+                    || !self.grants_a2a_get()
+                {
+                    return Err(HarnessError::Config("goal.independent_reviewer must name a configured A2A peer with a2a_send and a2a_get_task granted".into()));
+                }
+            }
             if self
                 .hooks
                 .before_stop
