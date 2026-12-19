@@ -226,6 +226,13 @@ to belong to that peer, and no unapproved dispatch. It reports independent
 read and answer checks separately: successful routing does not make a
 peer's answer true.
 
+If the model requests a peer that is not configured or has no usable
+credential, the send is refused before approval or contact. An explicit
+selection of a different configured peer still needs approval for that
+request; the preference does not replace either choice. Changing a hint does
+not make a send with an unknown result recoverable or authorize an automatic
+retry to another peer.
+
 For a separate end-to-end patch trial, use the same pinned local model in
 both the team and single-agent runs:
 
