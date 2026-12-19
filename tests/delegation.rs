@@ -1005,3 +1005,185 @@ async fn distinct_reviewer_denied_writes_and_nesting_and_second_group_denied() {
         .join("forbidden")
         .exists());
 }
+
+#[tokio::test]
+async fn model_opt_in_child_checkpoint_consumes_the_held_shared_budget_before_next_request() {
+    for ceiling in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let usage = |source: String, prompt: u64, completion: u64| {
+            let mut response: Value = serde_json::from_str(&source).unwrap();
+            response["usage"] = json!({"prompt_tokens":prompt,"completion_tokens":completion});
+            ok(response.to_string())
+        };
+        let mut replies = vec![usage(steps()[0].body.clone(), 1, 1)];
+        for i in 0..4 {
+            let id = format!("write{i}");
+            let args = json!({"path":"result.txt","content":format!("write{i} {}", "fixture ".repeat(250))});
+            replies.push(usage(
+                calls_body(&[(&id, "write_file", &args.to_string())]),
+                1,
+                1,
+            ));
+        }
+        replies.push(usage(
+            text_body("Verified child checkpoint: wrote the fixture."),
+            85,
+            5,
+        ));
+        replies.push(usage(text_body("Child done"), 1, 1));
+        replies.push(usage(text_body("Parent done"), 1, 1));
+        let srv = start(replies).await;
+        let pol =
+            policy(d.path(), 8, 12).replace("max_output_tokens = 1024", "max_output_tokens = 256");
+        let mut s = Setup::new(d.path(), &srv.url);
+        s.tools = &["delegate", "write_file"];
+        s.limits = if ceiling {
+            "max_turns = 10\nmax_session_tokens = 50\n[limits.model_context]\nmodel = 'fake-model'\nwindow_tokens = 6500\nreserve_output_tokens = 1024"
+        } else {
+            "max_turns = 10\n[limits.model_context]\nmodel = 'fake-model'\nwindow_tokens = 6500\nreserve_output_tokens = 1024"
+        };
+        s.extra_toml = &pol;
+
+        let (e, _) = s.engine();
+        let out = e
+            .run(request(None), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status,
+            if ceiling {
+                RunStatus::LimitExceeded
+            } else {
+                RunStatus::Completed
+            }
+        );
+        let rows = e.store.records(&out.session_id).unwrap();
+        let (child_home, child_agent, child_id) = rows
+            .iter()
+            .find_map(|r| match r {
+                Record::ChildStarted {
+                    home,
+                    child_agent,
+                    child_session,
+                    ..
+                } => Some((home, child_agent, child_session)),
+                _ => None,
+            })
+            .unwrap();
+        let children =
+            soulsteads_harness::journal::SessionStore::new(child_home.as_ref(), child_agent)
+                .records(child_id)
+                .unwrap();
+        let key = children
+            .iter()
+            .find_map(|r| match r {
+                Record::CompactionStarted { request } => Some(request.id.as_str()),
+                _ => None,
+            })
+            .expect("child checkpoint");
+        let (run_id, model_ordinal) = rows
+            .iter()
+            .find_map(|r| match r {
+                Record::DelegationCheckpointUsage {
+                    checkpoint_id,
+                    session_id,
+                    run_id,
+                    ordinal,
+                    finished: false,
+                    ..
+                } if checkpoint_id == key && session_id == child_id => Some((run_id, ordinal)),
+                _ => None,
+            })
+            .expect("root shared intent");
+        assert!(rows.iter().any(|r| matches!(r,
+            Record::DelegationCheckpointUsage { checkpoint_id, session_id, run_id: run, ordinal, finished: true, prompt_tokens: Some(85), completion_tokens: Some(5) }
+                if checkpoint_id == key && session_id == child_id && run == run_id && ordinal == model_ordinal
+        )));
+        for status in ["started", "returned"] {
+            assert!(rows.iter().any(|r| matches!(r,
+                Record::ProviderDispatch { session_id, run_id: run, ordinal, status: stage }
+                    if session_id == child_id && run == run_id && ordinal == model_ordinal && stage == status
+            )));
+        }
+        assert!(children.iter().any(|r| matches!(r, Record::CompactionFinished { result } if result.id == key && result.status == "completed")));
+        assert_eq!(
+            children
+                .iter()
+                .filter(|r| matches!(r, Record::ToolAttempt { name, .. } if name == "write_file"))
+                .count(),
+            4
+        );
+        assert_eq!(rows.iter().filter(|r| matches!(r, Record::DelegationCharge { resource, .. } if resource == "request")).count(), if ceiling {6} else {8});
+        let usage = soulsteads_harness::usage::SessionUsage::from_records(&rows);
+        assert_eq!(usage.compaction.requests, 1);
+        assert_eq!(usage.compaction.prompt_tokens, 85);
+        assert_eq!(usage.compaction.completion_tokens, 5);
+        assert_eq!(usage.compaction.unknown_requests, 0);
+        let (fresh, _) = s.engine();
+        assert_eq!(
+            fresh
+                .run(request(Some(&out.session_id)), CancellationToken::new())
+                .await
+                .unwrap()
+                .status,
+            RunStatus::LimitExceeded
+        );
+        let wire = srv.requests.lock().unwrap();
+        assert_eq!(wire.len(), if ceiling { 6 } else { 8 });
+        let checkpoint: Value = serde_json::from_str(&wire[5]).unwrap();
+        assert!(checkpoint.get("tools").is_none());
+        assert_eq!(checkpoint["max_tokens"], 256);
+        assert!(wire[5].contains("Write a work handoff"));
+        if !ceiling {
+            assert!(wire[6].contains("Verified child checkpoint"));
+            assert!(
+                !wire[7].contains("Verified child checkpoint"),
+                "child summary stays in child history"
+            );
+        }
+    }
+}
+
+#[test]
+fn unfinished_shared_checkpoint_keeps_token_usage_unknown_after_restart() {
+    let receipt = |finished, prompt_tokens, completion_tokens| Record::DelegationCheckpointUsage {
+        checkpoint_id: "disposable-id".into(),
+        session_id: "fixture-session".into(),
+        run_id: "fixture-run".into(),
+        ordinal: 2,
+        finished,
+        prompt_tokens,
+        completion_tokens,
+    };
+    let started = receipt(false, None, None);
+    let unresolved =
+        soulsteads_harness::usage::SessionUsage::from_records(std::slice::from_ref(&started));
+    assert_eq!(unresolved.compaction.requests, 1);
+    assert_eq!(
+        unresolved.compaction_coverage.reservations_without_result,
+        1
+    );
+    assert!(matches!(
+        soulsteads_harness::usage::ceiling(100, &unresolved),
+        Some(soulsteads_harness::usage::Ceiling::Unverifiable {
+            unknown_requests: 1
+        })
+    ));
+    let finish = receipt(true, Some(80), Some(20));
+    let local = Record::CompactionFinished {
+        result: soulsteads_harness::journal::compaction::Completion {
+            id: "disposable-id".into(),
+            status: "completed".into(),
+            summary: Some("summary".into()),
+            summary_sha256: None,
+            prompt_tokens: Some(80),
+            completion_tokens: Some(20),
+            served_model: None,
+            diagnostic: None,
+        },
+    };
+    let resolved = soulsteads_harness::usage::SessionUsage::from_records(&[started, finish, local]);
+    assert_eq!(resolved.compaction.requests, 1);
+    assert_eq!(resolved.known_tokens(), 100);
+    assert_eq!(resolved.unknown_requests(), 0);
+}

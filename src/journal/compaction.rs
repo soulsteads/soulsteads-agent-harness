@@ -353,7 +353,8 @@ pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError
         || req.covered_records == 0
         || req.covered_records > started_at
         || req.max_requests != 1
-        || req.max_output_tokens != OUTPUT_TOKENS
+        || req.max_output_tokens == 0
+        || req.max_output_tokens > OUTPUT_TOKENS
         || req.max_output_bytes != OUTPUT_MAX
     {
         return Err(invalid("invalid coverage/version/resource provenance"));
