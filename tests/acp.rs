@@ -1941,7 +1941,8 @@ async fn stdin_eof_during_permission_rejects_queued_correction_and_allows_resume
         ok(text_body("fresh turn completed")),
     ])
     .await;
-    let s = setup_ask(d.path(), &srv.url);
+    let mut s = setup_ask(d.path(), &srv.url);
+    s.extra_toml = "[observation]\napproval_waits = true";
     let cfg = s.config_path();
     let home = s.home();
     let workspace = s.workspace();
@@ -2027,7 +2028,102 @@ async fn stdin_eof_during_permission_rejects_queued_correction_and_allows_resume
         "queued"
     );
 
+    // A separate installed CLI is a reader, not the ACP approver. Disconnect
+    // it after catching up, without answering the ACP owner's pending request.
+    let run = journal(&s, sid)
+        .into_iter()
+        .find(|r| r["kind"] == "run_started")
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let watch = |cursor: Option<&str>| {
+        let mut command = tokio::process::Command::new(BIN);
+        command
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--home")
+            .arg(&home)
+            .args(["watch", sid, "--run", run.as_str(), "--include-approvals"]);
+        if let Some(cursor) = cursor {
+            command.args(["--cursor", cursor]);
+        } else {
+            command.args(["--wait-secs", "10"]);
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let before_watch = std::fs::read(s.session_path(sid)).unwrap();
+    let mut watcher = watch(None);
+    let mut lines = tokio::io::BufReader::new(watcher.stdout.take().unwrap()).lines();
+    let (cursor, watched) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut watched = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(cursor) = line.strip_prefix("Reconnect cursor: ") {
+                return (cursor.to_owned(), watched);
+            }
+            watched.push_str(&line);
+        }
+        panic!("watcher exited without a cursor");
+    })
+    .await
+    .unwrap();
+    assert!(
+        watched.contains("Approval requested (recorded)"),
+        "{watched}"
+    );
+    assert!(
+        watched.contains(call["toolCallId"].as_str().unwrap()),
+        "{watched}"
+    );
+    assert!(!watched.contains("Run finished:"));
+    assert!(!watched.contains("a.txt"));
+    assert!(!watched.contains(CORRECTION));
+    kill_approval_fixture_child(&mut watcher).await.unwrap();
+    assert!(
+        p.child.try_wait().unwrap().is_none(),
+        "reader disconnect stopped owner"
+    );
+    assert_eq!(std::fs::read(s.session_path(sid)).unwrap(), before_watch);
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
     close_approval_peer(&mut p, "exit original ACP after permission-wait EOF").await;
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    let recorded_at_eof = std::fs::read(s.session_path(sid)).unwrap();
+    let observed_at_eof = approval_cli_output(
+        &mut watch(Some(&cursor)),
+        "reattach local watcher after ACP permission EOF",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(observed_at_eof.status.success(), "{observed_at_eof:?}");
+    let observed = String::from_utf8(observed_at_eof.stdout).unwrap();
+    assert_eq!(
+        observed
+            .matches("Approval decision (recorded): cancelled")
+            .count(),
+        1,
+        "{observed}"
+    );
+    assert_eq!(
+        observed.matches("Run finished: cancelled").count(),
+        1,
+        "{observed}"
+    );
+    assert!(
+        !observed.contains("Approval requested (recorded)"),
+        "{observed}"
+    );
+    assert!(!observed.contains("a.txt"), "{observed}");
+    assert!(!observed.contains(CORRECTION), "{observed}");
+    assert_eq!(std::fs::read(s.session_path(sid)).unwrap(), recorded_at_eof);
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
     let rejected = steer(
         &mut p,

@@ -22,6 +22,71 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+// Use only typed local goal state. A recorded open run is not an owner probe,
+// and an absent open run cannot guarantee that the writer lock will be free.
+fn human_goal_status(
+    session: &str,
+    goal: &soulsteads_harness::journal::goals::Progress,
+    last_readback: Option<u128>,
+    recorded_open_run: bool,
+) -> String {
+    use soulsteads_harness::journal::goals::{Disposition, Reason};
+    let disposition = match goal.disposition {
+        Disposition::Runnable => "Runnable",
+        Disposition::Waiting => "Waiting",
+        Disposition::Blocked => "Blocked",
+        Disposition::Cancelled => "Cancelled",
+        Disposition::Verified => "Verified",
+    };
+    let reason = match goal.reason {
+        Some(Reason::IndependentReview) => "independent review is pending",
+        Some(Reason::NoActionableWork) => "no eligible work is ready",
+        Some(Reason::PermissionRequired) => "an operation needs permission",
+        Some(Reason::ReadbackUnavailable) => "no fresh valid Workboard evidence",
+        Some(Reason::UnknownEffect) => "a previous operation has unknown effects",
+        Some(Reason::CumulativeLimit) => "the goal's cumulative limit was reached",
+        Some(Reason::InconclusiveReply) => "the last model reply was inconclusive",
+        Some(Reason::Cancelled) => "the operator cancelled this goal",
+        Some(Reason::Verified) => "independent completion evidence was recorded",
+        Some(Reason::ExecutionStopped) => "execution stopped",
+        None => "no stop reason recorded",
+    };
+    let readback = last_readback.map_or_else(
+        || "none recorded".into(),
+        |ms| {
+            let ago = soulsteads_harness::events::now_ms().saturating_sub(ms) / 1000;
+            format!("{ago}s ago (Unix ms {ms})")
+        },
+    );
+    let readback_label = if goal.disposition == Disposition::Verified {
+        "Verified readback"
+    } else {
+        "Last recorded readback (not proof of completion)"
+    };
+    let cancellation = if goal.disposition == Disposition::Verified {
+        "unavailable: already verified"
+    } else if goal.disposition == Disposition::Cancelled {
+        "already cancelled"
+    } else if recorded_open_run {
+        "unknown: an open run is recorded; owner liveness was not checked"
+    } else {
+        "eligible if inactive; cancel-goal checks the writer lock"
+    };
+    format!(
+        "Goal {} (session {}, revision {})\n{}: {}.\n{}: {}.\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        terminal_safe(&goal.binding.goal_id, false),
+        terminal_safe(session, false),
+        goal.revision,
+        disposition,
+        reason,
+        readback_label,
+        readback,
+        goal.binding.max_requests.saturating_sub(goal.requests_reserved),
+        goal.binding.max_tools.saturating_sub(goal.tools_reserved),
+        cancellation,
+    )
+}
+
 #[derive(Parser)]
 #[command(
     name = "soulsteads-harness",
@@ -134,6 +199,9 @@ enum Cmd {
         /// Poll local metadata for up to 15 seconds, stopping on a terminal goal.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=15))]
         watch_secs: u64,
+        /// Show local status and budgets as text instead of JSON.
+        #[arg(long)]
+        human: bool,
     },
     /// Cancel one inactive durable goal from this agent's local state.
     CancelGoal { session: String, goal: String },
@@ -914,6 +982,7 @@ async fn main() -> ExitCode {
         Cmd::GoalStatus {
             session,
             watch_secs,
+            human,
         } => {
             use soulsteads_harness::journal::{goals, Record};
             let store = SessionStore::new(&home, &loaded.config.agent.id);
@@ -946,12 +1015,19 @@ async fn main() -> ExitCode {
                         "owner_live": null, "recorded_open_run_id": recorded_active_run,
                         "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
                     });
-                    Ok((result, goal.disposition.terminal()))
+                    let human_view = human.then(|| {
+                        human_goal_status(&session, &goal, ts, recorded_active_run.is_some())
+                    });
+                    Ok((result, human_view, goal.disposition.terminal()))
                 });
                 match result {
-                    Ok((snapshot, terminal)) => {
+                    Ok((snapshot, human_view, terminal)) => {
                         if previous.as_ref() != Some(&snapshot) {
-                            println!("{snapshot}");
+                            if let Some(view) = human_view {
+                                println!("{view}");
+                            } else {
+                                println!("{snapshot}");
+                            }
                             if std::io::Write::flush(&mut std::io::stdout()).is_err() {
                                 return ExitCode::from(1);
                             }

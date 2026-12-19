@@ -678,6 +678,60 @@ async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
     let state: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(state["disposition"], "waiting");
     let id = state["goal_id"].as_str().unwrap();
+    let journal = setup.session_path(sid);
+    let original_journal = std::fs::read(&journal).unwrap();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let spawn_watch = || {
+        invoke()
+            .env_remove("GOAL_TEST_KEY")
+            .args(["goal-status", sid, "--human", "--watch-secs", "5"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut detached = spawn_watch();
+    let mut first_view = BufReader::new(detached.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(std::time::Duration::from_secs(2), first_view.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(line.contains(id), "{line}");
+    drop(first_view);
+    detached.kill().await.unwrap();
+    assert_eq!(std::fs::read(&journal).unwrap(), original_journal);
+    let mut attached = spawn_watch();
+    let mut next_view = BufReader::new(attached.stdout.take().unwrap()).lines();
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            lines.push(next_view.next_line().await.unwrap().unwrap());
+        }
+        lines.join("\n")
+    })
+    .await
+    .unwrap();
+    assert!(
+        waiting.contains("Waiting: independent review is pending"),
+        "{waiting}"
+    );
+    assert!(
+        waiting.contains("Last recorded readback (not proof of completion)"),
+        "{waiting}"
+    );
+    let requests =
+        state["max_requests"].as_u64().unwrap() - state["requests_reserved"].as_u64().unwrap();
+    let tools = state["max_tools"].as_u64().unwrap() - state["tools_reserved"].as_u64().unwrap();
+    assert!(
+        waiting.contains(&format!(
+            "Budget remaining: {requests} model requests, {tools} tool calls"
+        )),
+        "{waiting}"
+    );
+    assert!(waiting.contains("eligible if inactive"), "{waiting}");
+    assert!(!waiting.contains("next wake"), "{waiting}");
+    assert_eq!(std::fs::read(&journal).unwrap(), original_journal);
     let wrong = uuid::Uuid::new_v4().to_string();
     let refused = invoke()
         .args(["cancel-goal", sid, &wrong])
@@ -691,6 +745,25 @@ async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
         .await
         .unwrap();
     assert!(first.status.success(), "{first:?}");
+    let final_view = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut lines = Vec::new();
+        while let Some(line) = next_view.next_line().await.unwrap() {
+            lines.push(line);
+        }
+        lines.join("\n")
+    })
+    .await
+    .unwrap();
+    assert!(attached.wait().await.unwrap().success());
+    assert!(
+        final_view.contains("Cancelled: the operator cancelled this goal"),
+        "{final_view}"
+    );
+    assert!(
+        final_view.contains("Cancellation: already cancelled"),
+        "{final_view}"
+    );
+    assert!(!final_view.contains("wbv_fixture_viewer"));
     let again = invoke()
         .args(["cancel-goal", sid, id])
         .output()
