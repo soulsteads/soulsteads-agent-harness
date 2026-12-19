@@ -248,6 +248,18 @@ It does not run model-generated code, merge patches, or require network
 accounts. Treat the numbers as two small controlled trials, not as evidence
 that delegation is generally faster or cheaper.
 
+To check artifact qualification rather than just delegation, run the same
+command with `--review-controls` and a separate logs directory. Both cases
+give a read-only reviewer the exact Git diff and a smoke receipt that checks
+only the requested key. A separate, trusted verifier compares the exact
+expected bytes and Git state. It must reject an unrelated change even if
+both models report success, and it must reject a later edit after a valid
+review. A completed model task is not permission to accept or merge a patch.
+The trial records both verdicts, including whether the reviewer actually
+spotted the defect. A successful control run means the verifier behaved as
+expected, not that the reviewer caught every defect. This is a test-only
+fixture, not an automatic merge or completion gate in the Harness.
+
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
 successful `a2a_send` receipt in the active session journal for that task ID

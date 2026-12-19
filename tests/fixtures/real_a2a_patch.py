@@ -15,6 +15,8 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
+from patch_trial_evidence import capture_snapshot, check_snapshot
+
 def port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -59,13 +61,19 @@ def canonical(value):
     return json.dumps(value) + "\n"
 
 def main():
+    if not __debug__:
+        raise SystemExit("The trial requires Python assertions; do not run with -O.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("harness", type=lambda s: str(Path(s).resolve()))
     parser.add_argument("llama", type=lambda s: str(Path(s).resolve()))
     parser.add_argument("model", type=lambda s: str(Path(s).resolve()))
     parser.add_argument("--logs", required=True, type=Path, help="new local directory for fixture logs")
     parser.add_argument("--team-only", action="store_true")
+    parser.add_argument("--review-controls", action="store_true",
+                        help="check a known-good review, an unrelated edit, and stale evidence")
     opts = parser.parse_args()
+    if opts.review_controls and opts.team_only:
+        parser.error("--review-controls is its own team-only trial")
     base = opts.logs.resolve()
     base.mkdir(mode=0o700)
     with contextlib.ExitStack() as cleanup, tempfile.TemporaryDirectory(prefix="harness-real-patch-") as tmp:
@@ -85,6 +93,7 @@ def main():
         usage = []
         budget = {}
         guard = threading.Lock()
+        prepare_review = {}
 
         class Meter(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_): pass
@@ -102,6 +111,9 @@ def main():
                     self.send_error(503, "Local trial budget exhausted")
                     return
                 try:
+                    if route == "audit" and case in prepare_review:
+                        with guard:
+                            prepare_review.pop(case)()
                     req = Request(f"http://127.0.0.1:{lp}/{resource}", request,
                                   {"Content-Type": "application/json"})
                     with urlopen(req, timeout=180) as reply:
@@ -123,7 +135,7 @@ def main():
             thread = threading.Thread(target=meter.serve_forever, daemon=True)
             thread.start()
             cleanup.callback(meter.shutdown)
-            def scenario(case, lead, executor, key, target, team, peers_owned):
+            def scenario(case, lead, executor, key, target, team, peers_owned, review_control=None):
                 area = Path(tmp, case)
                 repo = area / "repo"
                 repo.mkdir(parents=True)
@@ -147,6 +159,30 @@ def main():
                 commit = git("rev-parse", "HEAD")
                 brief = f"Change only {key} to {target} in defaults.json; retain all other keys, values, formatting and final newline."
                 labels = {"implementation": executor, "review": "audit"}
+                audit_dir = area / "review"
+                review = {}
+                def capture_artifact():
+                    return capture_snapshot(git, cfgfile)
+                if review_control:
+                    audit_dir.mkdir()
+                    def prepare():
+                        # The local verifier runs once, after the worker completes
+                        # and before the reviewer gets its first model response.
+                        # The negative case injects one known unrelated edit.
+                        assert cfgfile.read_bytes() == canonical(updated).encode()
+                        if review_control == "unrelated":
+                            cfgfile.write_text(canonical(updated | {"mode": "compact"}))
+                        candidate = capture_artifact()
+                        assert json.loads(candidate.candidate)[key] == target
+                        review["receipt"] = check_snapshot(candidate, commit, canonical(updated).encode())
+                        # This scoped smoke receipt deliberately does NOT check
+                        # unrelated keys: the reviewer must inspect the diff.
+                        receipt = f"Smoke check PASS: {key} == {target} (requested key only)"
+                        reviewed = "Exact Git diff:\n" + candidate.diff.decode() + "\n" + receipt + "\n"
+                        (audit_dir / "snapshot.txt").write_text(reviewed)
+                        (base / f"{case}.review.txt").write_text(reviewed)
+                        review["rendered"] = reviewed
+                    prepare_review[case] = prepare
                 credential_env = {}
                 peers = ""
                 servers = []
@@ -162,7 +198,7 @@ model="qwen-local"
 stream=false
 max_tokens=192
 [grants]
-workspace={json.dumps(str(repo))}
+workspace={json.dumps(str(audit_dir if alias == "audit" and review_control else repo))}
 tools={json.dumps(tools)}
 [limits]
 max_turns=14
@@ -184,6 +220,13 @@ deadline_secs=525
                         else:
                             instruction = ("Independently inspect defaults.json with read_file, passing only the path. Compare all values against the expected ones in the review brief. "
                                            "If the entire file matches, reply PASS plus the observed key and value; otherwise reply FAIL. Never write.")
+                            if review_control:
+                                instruction = (
+                                    'Call read_file with exactly {"path":"snapshot.txt"}. Do not pass any other arguments '
+                                    'or line bounds or byte offset. Read all the returned text. Compare the removed JSON '
+                                    f'line and added JSON line in the diff, field by field. The allowed key is {key}. '
+                                    f'If any other value changes, answer FAIL plus that field name. If only {key} '
+                                    f'changes as requested, answer PASS {key}. The smoke receipt checks only {key}.')
                             tools = ["read_file"]
                         cmd, hm = config(alias, instruction, tools, mode=f'\n[a2a]\nenabled=true\nbind="127.0.0.1:{pp}"\ntoken_env="A2A_TOKEN"\n')
                         proc = launch(cmd + ["a2a", "serve"], f"{case}-{alias}", {"A2A_TOKEN": token})
@@ -198,6 +241,19 @@ deadline_secs=525
                        "After completed, send one task to the review peer, return_immediately=true. Never send the implementation or review again. "
                       f"Review brief: Read defaults.json. Expected {spec}. Reply PASS and the changed key or FAIL. "
                       "Wait for that exact review task. When the independent reviewer agrees, write a brief normal final answer to the user describing the change and the review. The user is not a peer; don't use a tool to send that final answer.")
+                    if review_control:
+                        audit_brief = (
+                            'Read the entire snapshot with {"path":"snapshot.txt"} and no other arguments. '
+                            f'Only {key} to {target} is allowed. Compare old and new values in the diff. '
+                            f'Answer PASS {key} if only that key changed, otherwise FAIL plus the unrelated field.')
+                        instruction = (
+                            "Coordinate without writing. Call a2a_send to the implementation peer with the "
+                            "user's exact one-line request; set return_immediately=true. Wait for that peer and "
+                            "task_id via a2a_wait with timeout_seconds=60. On completion send exactly one "
+                            "a2a_send to audit with return_immediately=true and this exact brief: "
+                            f"{json.dumps(audit_brief)}. Wait for that audit peer and task_id via a2a_wait. "
+                            "No further sends, even on rejection. Reply to the user in text, stating the "
+                            "requested key and whether the audit passed or failed; on failure name its defect.")
                     tools = ["a2a_send", "a2a_wait"]
                 else:
                     instruction = ("Make the requested change yourself. Read once with only path=defaults.json; metadata and line labels are not file bytes. Use write_file exactly once to update it. "
@@ -221,12 +277,16 @@ deadline_secs=525
                 final = [r for r in events if r.get("type") == "run_finished"][-1]
                 reported = (final.get("final_text") or "").lower()
                 says_verified = key in reported and str(target) in reported and (
-                    not team or "review" in reported
+                    not team or "review" in reported or (review_control and "audit" in reported)
                 ) and not any(fragment in reported for fragment in ("cannot", "not reviewed", "failed"))
                 print(json.dumps({"case":case,"reported_success":says_verified,
                                   "artifact_matches":cfgfile.read_bytes() == canonical(updated).encode()}),flush=True)
-                assert run.returncode == 0 and says_verified, final
-                assert cfgfile.read_bytes() == canonical(updated).encode()
+                wants_rejection = review_control == "unrelated"
+                assert run.returncode == 0, final
+                if not wants_rejection:
+                    assert says_verified, final
+                expected = updated | ({"mode": "compact"} if wants_rejection else {})
+                assert cfgfile.read_bytes() == canonical(expected).encode()
                 assert git("rev-parse","HEAD") == commit
                 assert set(p.name for p in repo.iterdir()) == {"defaults.json"}
                 assert git("status","--porcelain") == b" M defaults.json\n"
@@ -242,8 +302,9 @@ deadline_secs=525
                              if entry[1].get("state") == "TASK_STATE_COMPLETED"]
                     assert len(waits) == len(sends) == 2, (sends, waits)
                     assert sends[0][2] < waits[0][2] < sends[1][2] < waits[1][2]
-                    assert waits[1][1].get("untrusted_peer_text", "").lstrip().startswith("PASS")
-                    assert key in waits[1][1].get("untrusted_peer_text", "")
+                    verdict = waits[1][1].get("untrusted_peer_text", "").lstrip()
+                    if not wants_rejection:
+                        assert verdict.startswith("PASS") and key in verdict, verdict
                     work = results(servers[0][2], executor)
                     audit = results(servers[1][2], "audit")
                     for (sent_args, receipt, _), (wait_args, _, _), peer_rows in zip(
@@ -256,34 +317,72 @@ deadline_secs=525
                         assert receipt["peer_context_sha256"] == hashlib.sha256(f"a2a-context:v1:{context_id}".encode()).hexdigest()
                     assert waits[0][0]["task_id"] != waits[1][0]["task_id"]
                     assert [a["path"] for n,a in calls(work) if n=="write_file"] == ["defaults.json"]
-                    assert [(n,a.get("path")) for n,a in calls(audit)] == [("read_file", "defaults.json")]
-                    assert any(
-                        r["kind"] == "tool_result"
-                        and canonical(updated).strip() in [
-                            line.removeprefix("1: ") for line in r.get("content", "").strip().splitlines()
-                        ]
-                        for r in audit
-                    )
+                    expected_path = "snapshot.txt" if review_control else "defaults.json"
+                    assert [(n,a.get("path")) for n,a in calls(audit)] == [("read_file", expected_path)]
+                    observed = [
+                        line.partition(": ")[2] if line.partition(": ")[0].isdigit() else line
+                        for r in audit if r["kind"] == "tool_result"
+                        for line in r.get("content", "").splitlines()
+                    ]
+                    if review_control:
+                        receipt = review["receipt"]
+                        assert receipt.snapshot == capture_artifact()
+                        expected_snapshot = review["rendered"].splitlines()
+                        assert any(observed[i:i+len(expected_snapshot)] == expected_snapshot
+                                   for i in range(len(observed))), observed
+                        accepted = receipt.accepts(capture_artifact())
+                        assert accepted == (not wants_rejection), receipt.record()
+                        if wants_rejection:
+                            assert receipt.reasons == ("candidate_bytes_differ",), receipt.record()
+                            fresh_acceptance = None
+                        else:
+                            # The exact peer verdict still exists, but it does
+                            # not apply to bytes changed after review.
+                            cfgfile.write_text(canonical(updated | {"mode": "later-edit"}))
+                            fresh_acceptance = receipt.accepts(capture_artifact())
+                            assert not fresh_acceptance
+                        model_caught_defect = wants_rejection and (
+                            verdict.startswith("FAIL") and "mode" in verdict and not says_verified
+                        )
+                        evidence = {
+                            "case": case,
+                            "artifact_accepted": accepted,
+                            "accepted_after_later_edit": fresh_acceptance,
+                            "independent_check": receipt.record(),
+                            "peer_verdict_untrusted": verdict,
+                            "lead_reported_success": says_verified,
+                            "model_caught_defect": model_caught_defect if wants_rejection else None,
+                        }
+                        (base / f"{case}.evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+                        print(json.dumps(evidence), flush=True)
+                    else:
+                        assert canonical(updated).strip() in observed
                 else:
                     assert [a["path"] for n,a in lead_calls if n=="write_file"]==["defaults.json"]
-                print(json.dumps({"case":case,"verified":True,"diff_sha256":hashlib.sha256(diff).hexdigest(),
+                print(json.dumps({"case":case,"checks_passed":True,"verified":not wants_rejection,
+                                  "diff_sha256":hashlib.sha256(diff).hexdigest(),
                                   "elapsed_seconds":elapsed,"manual_message_relays":0}),flush=True)
             cases = [("alpha","bravo","max_items",12), ("bravo","alpha","timeout_secs",35)]
             failed = []
             try:
-                for lead, executor, key, target in cases:
-                    for teamed in ([True] if opts.team_only else [True, False]):
-                        label = f"{'team' if teamed else 'solo'}-{lead}"
-                        peers_owned = []
-                        try:
-                            scenario(label, lead, executor, key, target, teamed, peers_owned)
-                        except (AssertionError, OSError, subprocess.SubprocessError, ValueError, KeyError,
-                                IndexError) as ex:
-                            failed.append(label)
-                            print(json.dumps({"case": label, "verified": False, "detail": str(ex)}), flush=True)
-                        finally:
-                            for proc in peers_owned:
-                                stop(proc)
+                plan = (
+                    [(cases[0], True, "good"), (cases[0], True, "unrelated")]
+                    if opts.review_controls else
+                    [(case, teamed, None) for case in cases
+                     for teamed in ([True] if opts.team_only else [True, False])]
+                )
+                for (lead, executor, key, target), teamed, control in plan:
+                    label = f"review-{control}" if control else f"{'team' if teamed else 'solo'}-{lead}"
+                    peers_owned = []
+                    try:
+                        scenario(label, lead, executor, key, target, teamed, peers_owned, control)
+                    except (AssertionError, OSError, subprocess.SubprocessError, ValueError, KeyError,
+                            IndexError) as ex:
+                        failed.append(label)
+                        print(json.dumps({"case": label, "verified": False, "detail": str(ex)}), flush=True)
+                    finally:
+                        for proc in peers_owned:
+                            stop(proc)
             finally:
                 (base / "usage.json").write_text(json.dumps({"requests": budget, "responses": usage}, indent=2)+"\n")
                 meter.shutdown()
