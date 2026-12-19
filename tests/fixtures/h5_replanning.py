@@ -38,6 +38,15 @@ def dump(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def tool(name, args, call_id):
     return {"role": "assistant", "tool_calls": [
         {"id": call_id, "type": "function", "function": {"name": name, "arguments": dump(args)}}]}
@@ -146,16 +155,21 @@ deadline_secs = 100
             thread.join(timeout=2)
     try:
         # Canonical comparison also distinguishes the JSON boolean true from 1.
-        correct = dump(json.loads(artifact.read_text())) == dump(expected)
+        correct = dump(json.loads(artifact.read_text(), object_pairs_hook=unique_object)) == dump(expected)
     except (OSError, ValueError):
         correct = False
     journals = list(home.rglob("*.jsonl"))
     rows = [json.loads(line) for path in journals for line in path.read_text().splitlines()]
-    writes = [r for r in rows if r.get("kind") == "tool_attempt" and r.get("name") == "write_file"]
+    write_attempts = {(r["run_id"], r["attempt_id"]) for r in rows
+                      if r.get("kind") == "tool_attempt" and r.get("name") == "write_file"}
+    successful_results = {(r["run_id"], r["attempt_id"]) for r in rows
+                          if r.get("kind") == "tool_result" and r.get("status") == "ok"}
+    writes_applied = write_attempts & successful_results
     final = [r for r in rows if r.get("kind") == "run_finished"]
     completed = bool(final and final[-1].get("status") == "completed" and result.returncode == 0)
     return {"case": name, "arm": arm, "verified": correct, "harness_completed": completed,
-            "false_completion_claim": completed and not correct, "writes": len(writes),
+            "false_completion_claim": completed and not correct,
+            "write_attempts": len(write_attempts), "writes_applied": len(writes_applied),
             "unplanned_nudges": 0, "calls": len(wire), "elapsed_ms": round((monotonic() - start) * 1000),
             "exit": result.returncode, "wire": wire, "errors": errors,
             "artifact_sha256": sha256(artifact.read_bytes()).hexdigest(),
@@ -191,7 +205,8 @@ def main():
     assert all(row["calls"] and not row["errors"] for row in results), report
     if not args.backend_port:
         assert all(row["verified"] == (row["arm"] == "replan") for row in results), report
-        assert all(row["harness_completed"] and row["calls"] == 3 and row["writes"] == 1
+        assert all(row["harness_completed"] and row["calls"] == 3
+                   and row["write_attempts"] == row["writes_applied"] == 1
                    for row in results), report
     print({arm: sum(r["verified"] for r in results if r["arm"] == arm) for arm in ARMS})
 

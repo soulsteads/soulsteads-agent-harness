@@ -201,7 +201,11 @@ The harness never resends automatically.
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
 successful `a2a_send` receipt in the active session journal for that task ID
-and the same configured peer. A resumed session can use its earlier receipts.
+and the same configured peer. A resumed session can use its earlier receipts
+only when they record the original task context. Each returned snapshot must
+match that context as well as the task ID. An old receipt without a context
+binding remains visible in offline inspection but cannot authorize a model
+read; an unexpected context reports a read error, with no new send.
 The harness denies reads if it cannot validate the complete journal within
 its evidence limits. Keep the harness home outside the agent workspace.
 If the coordinator grants `run_command` or command jobs, it must set

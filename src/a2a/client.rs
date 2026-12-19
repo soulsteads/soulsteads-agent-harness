@@ -242,17 +242,18 @@ impl Tool for TaskTool {
         }
         let peer_pin = checked.peer.identity(&alias);
         let task = checked.task_id.to_owned();
-        let allowed = crate::tools::blocking_value(move || {
-            super::receipts::authorizes(&store, &session, &alias, &peer_pin, &task)
+        let binding = crate::tools::blocking_value(move || {
+            super::receipts::read_context_binding(&store, &session, &alias, &peer_pin, &task)
                 .map_err(|_| ToolError::Denied("A2A send receipt evidence is unavailable".into()))
         })
         .await?;
-        if !allowed {
-            return Err(ToolError::Denied(
-                "A2A task read requires a successful send receipt for this session and peer".into(),
-            ));
-        }
-        self.read(checked, args, cancel).await
+        let binding = binding.ok_or_else(|| {
+            ToolError::Denied(
+                "A2A task read requires a successful context-bound send receipt for this session and peer"
+                    .into(),
+            )
+        })?;
+        self.read(checked, args, &binding, cancel).await
     }
 }
 
@@ -261,6 +262,7 @@ impl TaskTool {
         &self,
         checked: CheckedTaskRead<'_>,
         args: &Value,
+        context_sha256: &str,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let CheckedTaskRead {
@@ -274,7 +276,15 @@ impl TaskTool {
                 "A2A task read cancelled before dispatch".into(),
             ));
         }
-        let fetch = || fetch_task_snapshot(peer, &token, task_id, self.output_bytes);
+        let fetch = || {
+            fetch_task_with_context(
+                peer,
+                &token,
+                task_id,
+                self.output_bytes,
+                Some(context_sha256),
+            )
+        };
         if !self.waits {
             let snapshot = fetch().await.map_err(CallError::for_read)?;
             return Ok(ToolOutput {
@@ -1159,6 +1169,7 @@ mod tests {
             .read(
                 tool.checked(&args).unwrap(),
                 &args,
+                &context_pin("peer-context"),
                 &CancellationToken::new(),
             )
             .await
@@ -1219,6 +1230,7 @@ mod tests {
             .read(
                 tool.checked(&args).unwrap(),
                 &args,
+                &context_pin("peer-context"),
                 &CancellationToken::new(),
             )
             .await
