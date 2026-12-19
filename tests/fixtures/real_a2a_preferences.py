@@ -1,4 +1,6 @@
-import contextlib, hashlib, json, os, pathlib, secrets, socket, subprocess, sys, tempfile, time, urllib.request
+import contextlib, hashlib, json, os, pathlib, secrets, socket, subprocess, sys, tempfile, time
+
+from loopback_http import open_loopback
 
 binary, llama, large, small = sys.argv[1:]
 def port():
@@ -9,7 +11,7 @@ def ready(url):
     limit=time.monotonic()+85
     while time.monotonic()<limit:
         try:
-            with urllib.request.urlopen(url,timeout=3): return
+            with open_loopback(url, timeout=3): return
         except OSError: time.sleep(.35)
     raise RuntimeError(f'Wait failed: {url}')
 def kill(p):
@@ -111,9 +113,11 @@ research="{route}"
         url=f'http://127.0.0.1:{peers[route][0]}/a2a'
         end=time.monotonic()+75
         while True:
-            req=urllib.request.Request(url, data=json.dumps({'jsonrpc':'2.0','id':1,'method':'GetTask','params':{'id':tid}}).encode(),
-                headers={'Content-Type':'application/json','a2a-version':'1.0','Authorization':'Bearer '+tokens[route]})
-            with urllib.request.urlopen(req,timeout=10) as reply:
+            with open_loopback(
+                url, timeout=10,
+                data=json.dumps({'jsonrpc':'2.0','id':1,'method':'GetTask','params':{'id':tid}}).encode(),
+                headers={'Content-Type':'application/json','a2a-version':'1.0','Authorization':'Bearer '+tokens[route]},
+            ) as reply:
                 row=json.load(reply)['result']
             if row['status']['state'] not in ('TASK_STATE_WORKING','TASK_STATE_SUBMITTED') or time.monotonic()>=end: break
             time.sleep(.3)

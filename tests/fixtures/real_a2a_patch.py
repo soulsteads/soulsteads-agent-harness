@@ -7,14 +7,13 @@ import json
 import os
 from pathlib import Path
 import secrets
-from urllib.error import HTTPError
 import socket
 import subprocess
 import tempfile
 import threading
 import time
-from urllib.request import Request, urlopen
 
+from loopback_http import LoopbackRefused, open_loopback
 from patch_trial_evidence import capture_snapshot, check_snapshot
 
 def port():
@@ -26,7 +25,7 @@ def ready(url):
     until = time.monotonic() + 95
     while time.monotonic() < until:
         try:
-            with urlopen(url, timeout=2):
+            with open_loopback(url, timeout=2):
                 return
         except OSError:
             time.sleep(.35)
@@ -114,9 +113,8 @@ def main():
                     if route == "audit" and case in prepare_review:
                         with guard:
                             prepare_review.pop(case)()
-                    req = Request(f"http://127.0.0.1:{lp}/{resource}", request,
-                                  {"Content-Type": "application/json"})
-                    with urlopen(req, timeout=180) as reply:
+                    with open_loopback(f"http://127.0.0.1:{lp}/{resource}", timeout=180,
+                                       data=request, headers={"Content-Type": "application/json"}) as reply:
                         raw = reply.read()
                     row = json.loads(raw)
                     m = row["choices"][0]["message"]
@@ -127,7 +125,7 @@ def main():
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(raw)
-                except (OSError, HTTPError):
+                except (OSError, LoopbackRefused):
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                         self.send_error(502, "Local provider failed")
 
