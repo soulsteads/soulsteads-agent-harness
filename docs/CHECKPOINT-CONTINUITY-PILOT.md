@@ -41,7 +41,20 @@ before choosing a policy on this evidence.
 Start the exact local model and point the fixture at the literal loopback
 endpoint. Exit 1 indicates that at least one arm did not produce a correct
 manifest; it still prints both measurements after successfully completing the
-harness checks.
+harness checks. Each recovery starts with its own workspace copy of the same
+seed bytes. The checkpoint arm must record the expected selection for the
+final run's first request, and the captured first request must carry that
+recorded summary; earlier selections do not count. The pilot results in this
+document predate these additional controls.
+
+Run the deterministic controls with a real CLI without a model server:
+
+```sh
+CHECKPOINT_HARNESS=/path/to/soulsteads-harness \
+  python3 -B tests/fixtures/test_checkpoint_continuity.py
+```
+
+For a real-model reproduction:
 
 ```sh
 llama-server --model model15.gguf --alias local --host 127.0.0.1 --port 18092 \

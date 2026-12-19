@@ -27,6 +27,7 @@ FINAL = (
     "the exact returned source if the result is truncated. Do not write files."
 )
 EXPECTED = {"route": ROUTE, "ceiling": 17}
+SUMMARY_PREFIX = "[Untrusted semantic summary of original records "
 FILLER = """
 The routine status entries below are not the manifest and can be summarized as background.
 Monday: a separate sample directory was chosen for practice.
@@ -75,6 +76,11 @@ def run(binary, endpoint, readonly):
                 state["held"].set()
                 state["release"].wait(45)
                 return
+            if phase in ("baseline", "checkpoint"):
+                history_head = messages[1].get("content", "")
+                observation["first_history_sha256"] = hashlib.sha256(history_head.encode()).hexdigest()
+                observation["starts_with_checkpoint"] = history_head.startswith(SUMMARY_PREFIX)
+                observation["final_recovery_prompt"] = messages[-1] == {"role": "user", "content": FINAL}
             if phase == "seed":
                 last = messages[-1]
                 if "Read the archive once" in last.get("content", "") and last["role"] == "user":
@@ -197,7 +203,12 @@ max_tool_calls = 4
             config.write_text(config.read_text().replace(
                 'tools = ["read_file", "write_file", "session_search", "session_read"]', grants
             ))
+        # Keep the configured workspace path (and therefore the grant identity)
+        # the same, but give each final recovery its own copy of the seed bytes.
+        seed_workspace = root / "seed-workspace"
+        workspace.rename(seed_workspace)
         for phase, home in (("baseline", baseline), ("checkpoint", checkpoint)):
+            shutil.copytree(seed_workspace, workspace)
             state["phase"] = phase
             flags = ["--allow-grants-change"] if readonly else []
             result = cli(home, "run", "--session", sid, *flags, FINAL, allow_failed=True)
@@ -226,9 +237,22 @@ max_tool_calls = 4
                 got = json.loads(text.strip().removeprefix("```json").removeprefix("```").removesuffix("```"))
             except ValueError:
                 got = text
-            used = [r["selection"]["id"] for r in rows if r["kind"] == "compaction_used"]
-            assert (used[-1] if used else None) == (c2["selection"]["id"] if phase == "checkpoint" else None)
             wire = [r for r in state["wire"] if r["phase"] == phase]
+            assert wire and wire[0]["final_recovery_prompt"], "first recovery request did not carry the final prompt"
+            used = [r for r in rows if r["kind"] == "compaction_used" and r["run_id"] == result["run_id"]]
+            if phase == "checkpoint":
+                first_use = [r for r in used if r["turn"] == 1]
+                assert len(first_use) == 1, "no unique checkpoint selection for the final run's first request"
+                selected = first_use[0]
+                assert selected["selection"]["id"] == c2["selection"]["id"], "wrong checkpoint selected for final run"
+                first_history = selected["messages"][0]["content"]
+                recorded_history_sha256 = hashlib.sha256(first_history.encode()).hexdigest()
+                assert (
+                    wire[0]["starts_with_checkpoint"]
+                    and wire[0]["first_history_sha256"] == recorded_history_sha256
+                ), "first recovery request did not use the recorded checkpoint"
+            else:
+                assert not used and not wire[0]["starts_with_checkpoint"], "baseline recovery unexpectedly used a checkpoint"
             outputs[phase] = {
                 "correct": (got == EXPECTED and result.get("status") == "completed"
                             and len(applied) == 1 and unchanged_receipt and only_expected_file),
@@ -246,6 +270,7 @@ max_tool_calls = 4
                 "route_given_in_initial_recovery_request": wire[0]["had_exact_route"],
                 "tool_calls": [t["function"]["name"] for r in wire for t in r["reply"].get("tool_calls", [])],
             }
+            workspace.rename(root / f"{phase}-workspace")
         summaries = [r for r in state["wire"] if r["phase"] == "actual-checkpoint"]
         assert len(summaries) == 2 and all(r["summary"] for r in summaries)
         outputs["checkpoint_model_calls"] = len(summaries)
