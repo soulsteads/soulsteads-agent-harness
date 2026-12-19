@@ -127,6 +127,7 @@ struct RunInputs {
     deadline: Option<Instant>,
     /// Foreground follow-through may resume only this exact waiting goal.
     waiting_goal: Option<String>,
+    worker: Option<crate::goal_worker::Pin>,
 }
 
 #[derive(Clone)]
@@ -1161,6 +1162,36 @@ impl Engine {
         ).await
     }
 
+    /// Resume one explicitly enrolled goal. The enrollment is rechecked with
+    /// the normal writer lock, before any repair and at the admission boundary.
+    pub async fn resume_enrolled_goal(
+        &self,
+        session: String,
+        worker: crate::goal_worker::Pin,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: "A fresh Workboard check has identified the next authorized step for the original goal. Use the verified scope above and preserve all existing approval and effect limits. Do not repeat completed writes.".into(),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs {
+                waiting_goal: Some(worker.goal_id.clone()),
+                worker: Some(worker),
+                deadline: Some(deadline.min(Instant::now() + Duration::from_secs(self.policy.limits.deadline_secs))),
+                ..RunInputs::default()
+            },
+        ).await
+    }
+
     /// Offline diagnostic of the same native retrieval tools. No repair,
     /// acknowledgement, approval override, provider or journal mutation.
     pub async fn inspect_evidence(
@@ -1285,6 +1316,7 @@ impl Engine {
             skill,
             deadline,
             waiting_goal,
+            worker,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1302,6 +1334,21 @@ impl Engine {
             .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let lock = self.store.lock(&session_id)?;
+        if let Some(worker) = &worker {
+            worker.gate.validate_scope(&self.store, &session_id)?;
+            let _control = worker.gate.require_armed(worker)?;
+            let goal = worker.gate.verify_journal()?;
+            if goal.binding.goal_id != worker.goal_id
+                || !matches!(
+                    goal.disposition,
+                    GoalDisposition::Waiting | GoalDisposition::Runnable
+                )
+            {
+                return Err(HarnessError::SessionInvalid(
+                    "enrolled goal identity or disposition changed; no turn admitted".into(),
+                ));
+            }
+        }
         // Report (never fix) loose pre-existing state; computed before anything
         // is created so only what an earlier build or the operator made shows.
         let loose = self.store.loose_state(Some(&session_id));
@@ -1367,7 +1414,9 @@ impl Engine {
         let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
         if let Some(expected) = waiting_goal.as_deref() {
             if !goal_progress.as_ref().is_some_and(|goal| {
-                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+                goal.binding.goal_id == expected
+                    && (goal.disposition == GoalDisposition::Waiting
+                        || (worker.is_some() && goal.disposition == GoalDisposition::Runnable))
             }) {
                 return Err(HarnessError::SessionInvalid(
                     "foreground goal identity or waiting disposition changed; no turn admitted"
@@ -1644,6 +1693,19 @@ impl Engine {
                 );
             }
         }
+        // The control lock serializes pause/drain/cancel with the durable
+        // admission below. It is released before the admitted turn executes.
+        let worker_control = if let Some(worker) = &worker {
+            let gate = worker.gate.require_armed(worker)?;
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(HarnessError::SessionInvalid(
+                    "goal worker stopped before admission".into(),
+                ));
+            }
+            Some(gate)
+        } else {
+            None
+        };
         // ---- admit the run ----
         let run_id = uuid::Uuid::new_v4().to_string();
         ctx.run_id = Some(run_id.clone());
@@ -1665,6 +1727,7 @@ impl Engine {
             run_id: run_id.clone(),
             system_sha256: system_sha.clone(),
         })?;
+        drop(worker_control);
         // Reopen only after the durable run start. Terminal settle fences this
         // same admission boundary before taking its final inbox snapshot.
         crate::followup::activate(&self.store, &session_id)?;

@@ -125,6 +125,17 @@ pub fn rename_new(home: &Path, from: &Path, to: &Path) -> io::Result<()> {
         .map_err(|e| refusal(to, e))
 }
 
+/// Replace a sibling directory entry atomically without traversing it.
+pub(crate) fn rename_replace(home: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let (dir, f, t) = match (from.parent(), from.file_name(), to.parent(), to.file_name()) {
+        (Some(d), Some(f), Some(d2), Some(t)) if d == d2 => (d, f, t),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not siblings")),
+    };
+    Dir::open_base(home)?
+        .rename_replace(split(home, dir)?, f, t)
+        .map_err(|e| refusal(to, e))
+}
+
 /// Best-effort removal of one file beneath `home` (errors are ignored; used to
 /// clean up our own half-created temp file without masking the real error).
 pub fn remove_quiet(home: &Path, path: &Path) {

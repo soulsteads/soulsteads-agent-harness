@@ -331,6 +331,19 @@ impl Dir {
         }
     }
 
+    /// Atomically replace a directory entry without following either name.
+    pub(crate) fn rename_replace(&self, dir: &Path, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let d = self.walk(dir, None)?;
+        let (from, to) = (cname(from)?, cname(to)?);
+        // SAFETY: live directory fd and two live NUL-terminated names.
+        if unsafe { libc::renameat(d.as_raw_fd(), from.as_ptr(), d.as_raw_fd(), to.as_ptr()) } == 0
+        {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Remove the single non-directory name `name` directly in `dir` (never
     /// follows a symlink; a symlink itself is just unlinked).
     pub fn unlink(&self, dir: &Path, name: &OsStr) -> io::Result<()> {
