@@ -10,6 +10,7 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod approval_shadow;
 pub mod beneath;
 pub mod config;
 pub mod engine;

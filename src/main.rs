@@ -152,6 +152,13 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
+    /// Evaluate a finished run's recorded approvals; never execute a tool or approve anything.
+    ApprovalShadow {
+        session: String,
+        /// Exact run ID from `show`, as a lowercase hyphenated UUIDv4.
+        #[arg(long = "run", allow_hyphen_values = true)]
+        run_id: String,
+    },
     /// Page through recorded tool results and run endings (metadata-only JSON).
     Observe {
         session: String,
@@ -503,6 +510,25 @@ async fn main() -> ExitCode {
     }
     match cli.cmd {
         Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::ApprovalShadow { session, run_id } => {
+            match soulsteads_harness::approval_shadow::evaluate(
+                &loaded.config,
+                &home,
+                &session,
+                &run_id,
+            )
+            .await
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("serializing shadow report")
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, jsonl),
+            }
+        }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
             let signal_cancel = cancel.clone();

@@ -26,6 +26,18 @@ impl OpenAiCompat {
         cfg: &ProviderConfig,
         memory_enabled: bool,
     ) -> Result<Self, HarnessError> {
+        Self::build(cfg, memory_enabled, false)
+    }
+
+    pub(crate) fn direct(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        Self::build(cfg, false, true)
+    }
+
+    fn build(
+        cfg: &ProviderConfig,
+        memory_enabled: bool,
+        direct: bool,
+    ) -> Result<Self, HarnessError> {
         if cfg.kind()? != ProviderKind::ChatCompletions {
             return Err(HarnessError::Unsupported(
                 "Chat Completions requires openai-compat".into(),
@@ -41,7 +53,9 @@ impl OpenAiCompat {
         let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
             .redirect(reqwest::redirect::Policy::none());
-        let builder = if memory_enabled {
+        let builder = if direct {
+            builder.no_proxy().retry(reqwest::retry::never())
+        } else if memory_enabled {
             builder.no_proxy()
         } else {
             builder
@@ -338,6 +352,18 @@ impl Provider for OpenAiCompat {
 }
 
 impl OpenAiCompat {
+    pub(crate) async fn complete_with<T>(
+        &self,
+        req: &ModelRequest,
+        parse: impl FnOnce(&[u8]) -> Result<T, HarnessError>,
+    ) -> Result<T, HarnessError> {
+        let body = self.build_body(req)?;
+        let resp = self.send(&body).await?;
+        read_json_response(resp, req.max_response_bytes, self.api_key.as_deref(), parse)
+            .await
+            .map_err(|e| self.scrub(e))
+    }
+
     async fn send(&self, body: &Value) -> Result<reqwest::Response, HarnessError> {
         let mut rb = self.client.post(&self.url).json(body);
         if let Some(k) = &self.api_key {
@@ -434,12 +460,12 @@ fn router_error_category_from_body(body: &[u8]) -> Option<RouterErrorCategory> {
         .map(|envelope| envelope.error.code)
 }
 
-pub(super) async fn read_json_response(
+pub(super) async fn read_json_response<T>(
     mut resp: reqwest::Response,
     max_response_bytes: usize,
     credential: Option<&str>,
-    parse: impl FnOnce(&[u8]) -> Result<ModelResponse, HarnessError>,
-) -> Result<ModelResponse, HarnessError> {
+    parse: impl FnOnce(&[u8]) -> Result<T, HarnessError>,
+) -> Result<T, HarnessError> {
     let status = resp.status();
     let code = status.as_u16();
     let request_id = validated_router_request_id(resp.headers(), credential);

@@ -21,6 +21,50 @@ background job starts default to `ask`. Independent A2A send requires
 (`read_only`, `mutating`, `unknown`) across workers and checkers. The floor
 does not prevent MCP process startup or discovery.
 
+### Approval shadow evaluation (opt in)
+
+Shadow evaluation is off unless you add `[hooks.approval_shadow]`. Even with
+the table present, `run`, `chat`, ACP, and A2A do not call the decision model.
+Run the evaluator explicitly on a finished text-only run to compare a model's
+recommendations with recorded approval decisions, without executing tools,
+changing approvals, or writing to the session journal.
+
+```toml
+[hooks.approval_shadow]
+mode = "shadow"
+base_url = "http://127.0.0.1:8080/v1"
+model = "local-decision-model"
+tools = ["read_file", "list_dir"]
+policy = "Recommend approval only for workspace reads directly needed by the task. Flag credential and private-data paths as high risk."
+```
+
+```sh
+soulsteads-harness --config agent.toml --home /path/to/harness-state \
+  approval-shadow SESSION_ID --run RUN_ID
+```
+
+Use the session and exact run ID from `show`. Only recorded approval requests
+for selected built-in reads that still require `ask` under the current config
+are eligible. Unconditionally allowed tools, hard denies, and checker calls
+are excluded. The command reviews at most the first eight eligible requests;
+`eligible` reports the total before that cap. Only calls with one relative
+`path` argument are sent. The judge receives the policy text, the run's user
+task, and the proposed tool name and path. It does not receive file contents,
+tool results, attachments, or conversation history. Runs with images or
+injected follow-ups are not supported. Use only a trusted local model endpoint
+that does not relay private inputs. The evaluator requires a numeric loopback
+HTTP address and does not use proxies, redirects, or the working model as a
+fallback.
+
+The JSON report contains the original approval source and decision alongside
+`would_approve`, `uncertain`, `high_risk`, or a bounded skip/failure status.
+It omits task text, paths, model prose, and provider error bodies. Headless
+denials (`no_approver` or `no_tty`) and blanket CLI approvals are not human
+labels. `tty_always` includes both the first terminal “Always” choice and later
+uses of that session rule, so do not count those rows as individual prompts.
+Review disagreements manually before estimating prompts saved. There is no
+live auto-approve mode.
+
 ## Workspace and commands
 
 The built-in file tools use descriptor-relative path checks beneath the

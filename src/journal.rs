@@ -939,6 +939,42 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// A bounded snapshot from one descriptor, without repairs or lock creation.
+    pub(crate) fn closed_snapshot(
+        &self,
+        session_id: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<Record>, HarnessError> {
+        use std::io::Read;
+
+        let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
+        crate::config::require_single_link(&file.metadata()?, "session journal")
+            .map_err(HarnessError::SessionInvalid)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(HarnessError::SessionInvalid(
+                "journal exceeds snapshot byte limit".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        if state.open_run.is_some() || state.torn_tail.is_some() || state.unterminated_tail {
+            return Err(HarnessError::SessionInvalid(
+                "journal is open or incomplete".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for raw in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = decode_line(raw, offset)? {
+                out.push(line.record);
+            }
+            offset += raw.len();
+        }
+        Ok(out)
+    }
+
     /// Parse and validate a session WITHOUT changing anything on disk and
     /// without taking the lock. Safe to call while another process is running
     /// the session (it may then observe an in-flight partial last line, which

@@ -106,6 +106,9 @@ pub struct HooksConfig {
     pub before_stop: Option<BeforeStopConfig>,
     #[serde(default)]
     pub before_tool: BeforeToolConfig,
+    /// Enables the explicit offline approval evaluator, never the run loop.
+    #[serde(default)]
+    pub approval_shadow: Option<crate::approval_shadow::ShadowConfig>,
 }
 
 /// Approval floors keyed by the harness's tool effect classification. Omission
