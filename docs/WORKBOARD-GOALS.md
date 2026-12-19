@@ -148,3 +148,27 @@ worker after the fixture write is recorded and before the held transport
 response. A fresh process verifies the current independent review without
 replaying the file write or taking another model turn. The fixture uses
 loopback, a temporary workspace/database and no installed service.
+
+### Inspect a restored worker home without dispatching
+
+A backup is not a process restart. Stop the worker and any other process
+that writes the session before copying its private home. A restored copy at
+a new canonical home can be inspected, but the original worker enrollment
+is bound to its original home and cannot run there.
+
+A copy restored to the original path can contain an older, armed enrollment.
+Keep any supervisor stopped. Before launching anything that could dispatch,
+cancel that restored enrollment using the same configured agent and home:
+
+```sh
+soulsteads-harness --config agent.toml --home RESTORED_HOME goal-worker cancel SESSION
+soulsteads-harness --config agent.toml --home RESTORED_HOME goal-worker status SESSION
+soulsteads-harness --config agent.toml --home RESTORED_HOME show SESSION
+```
+
+Cancellation changes the restored worker's private control state without
+running the model, reading Workboard or replaying a tool. An old journal is
+not proof that later workspace, peer or remote effects never happened.
+Compare the actual workspace and external evidence with the recorded
+attempts before deciding on any manual recovery. Do not run or rearm an
+archived worker as a shortcut.

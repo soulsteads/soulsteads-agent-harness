@@ -1205,6 +1205,176 @@ async fn worker_cancel_is_sticky_and_policy_changes_do_not_dispatch() {
     assert_eq!(model.requests.lock().unwrap().len(), 1);
 }
 
+// The fixture copies a stopped, private Harness home, never a live writer.
+fn copy_stopped_fixture_home(source: &std::path::Path, dest: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dest).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = dest.join(entry.file_name());
+        if kind.is_dir() {
+            copy_stopped_fixture_home(&entry.path(), &target);
+        } else {
+            assert!(kind.is_file(), "unexpected entry in the fixture home");
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_backup_restore_keeps_worker_dispatch_disabled_without_replaying_work() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let (model, held, release) = start_with_response_gate(
+        vec![
+            ok(text_body("Await review.")),
+            ok(calls_body(&[(
+                "one-write",
+                "write_file",
+                r#"{"path":"restore-record.txt","content":"one recorded change"}"#,
+            )])),
+            ok(text_body("Correction complete, await independent review.")),
+        ],
+        2,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    board.seen.lock().unwrap().expected = ready_goal_reads(3)
+        .into_iter()
+        .chain([current(epic("in_review", 4))])
+        .collect();
+    let mut first = cli.start().await;
+    let limit = std::time::Duration::from_secs(5);
+    tokio::time::timeout(limit, held).await.unwrap().unwrap();
+    let file = setup.workspace().join("restore-record.txt");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one recorded change"
+    );
+    let old_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert!(cli.worker("drain").output().await.unwrap().status.success());
+    release.send(()).unwrap();
+    assert!(tokio::time::timeout(limit, first.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert!(
+        cli.worker("resume")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success(),
+        "rearm without launching"
+    );
+
+    let journal = setup.session_path(&cli.session);
+    let captured = dir.path().join("archive-copy");
+    let recorded = std::fs::read(&journal).unwrap();
+    let verify_record = |home: &std::path::Path| {
+        let store = soulsteads_harness::journal::SessionStore::new(home, "tester");
+        let events = store.records(&cli.session).unwrap();
+        let state = soulsteads_harness::journal::goals::progress(&events)
+            .unwrap()
+            .unwrap();
+        assert_eq!((state.requests_reserved, state.tools_reserved), (3, 1));
+        assert_eq!(events.iter().filter(|e| matches!(
+            e, soulsteads_harness::journal::Record::ToolAttempt { name, .. } if name == "write_file"
+        )).count(), 1);
+    };
+    verify_record(&cli.home);
+    copy_stopped_fixture_home(&cli.home, &captured);
+
+    // An armed archive opened under a different canonical home can be read,
+    // but cannot authorize dispatch.
+    let recovered = WorkerCli {
+        home: captured.clone(),
+        config: cli.config.clone(),
+        session: cli.session.clone(),
+    };
+    let inspect = WorkerCli::command(&recovered.home, &recovered.config)
+        .args(["show", &recovered.session])
+        .output()
+        .await
+        .unwrap();
+    assert!(inspect.status.success(), "{inspect:?}");
+    let refused = recovered
+        .worker("run")
+        .args(["--wait-seconds", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("configured worker policy changed"),
+        "{refused:?}"
+    );
+    verify_record(&recovered.home);
+
+    // Restoring into the original path can resurrect old armed control
+    // state. Stop the owner first, then cancel the restored enrollment
+    // offline before opening any dispatcher.
+    assert!(cli
+        .worker("cancel")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let parked = dir.path().join("parked-original");
+    std::fs::rename(&cli.home, &parked).unwrap();
+    copy_stopped_fixture_home(&captured, &cli.home);
+    let before = cli.worker("status").output().await.unwrap();
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before["enrollment"]["mode"], "armed");
+    assert!(cli
+        .worker("cancel")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let after = cli.worker("status").output().await.unwrap();
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after["enrollment"]["mode"], "cancelled");
+    let stopped = cli
+        .worker("run")
+        .args(["--wait-seconds", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status.code(), Some(4), "{stopped:?}");
+    assert!(!cli
+        .worker("resume")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(std::fs::read(&journal).unwrap(), recorded);
+    verify_record(&cli.home);
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    assert_eq!(board.seen.lock().unwrap().requests.len(), 4);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one recorded change"
+    );
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        old_mtime
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_restart_keeps_a_known_write_and_never_dispatches_it_again() {
     worker_restart(false).await;
