@@ -1051,7 +1051,10 @@ impl SessionStore {
             Err(e) => return Err(HarnessError::LockUnreadable(e.to_string())),
         };
         match f.try_lock_shared() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                f.unlock()?;
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -1104,9 +1107,10 @@ impl SessionStore {
         let mut f = crate::private::open_lock(&self.home, &lp)?;
         match f.try_lock() {
             Ok(()) => {
-                f.set_len(0)?;
-                let _ = write!(f, "{}", std::process::id());
-                Ok(SessionLock { _file: f })
+                let mut guard = SessionLock { _file: f };
+                guard._file.set_len(0)?;
+                let _ = write!(guard._file, "{}", std::process::id());
+                Ok(guard)
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(HarnessError::SessionLocked(holder_pid(&mut f)))
@@ -1146,6 +1150,16 @@ fn sync_dir(home: &Path, dir: &Path) -> Result<(), HarnessError> {
 /// place on purpose (unlinking it would reintroduce a race).
 pub struct SessionLock {
     _file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // flock follows the open file description. A concurrent child spawn
+        // can briefly share it before close-on-exec, so closing just our File
+        // is not enough to release the lock promptly on normal completion.
+        // Never remove the lock file or unlock before the owning guard drops.
+        let _ = self._file.unlock();
+    }
 }
 
 pub struct Journal {
@@ -1922,6 +1936,34 @@ mod lock_pid_tests {
             other => panic!("expected SessionLocked, got {:?}", other.err()),
         }
         drop(held);
+    }
+
+    #[test]
+    fn dropping_the_guard_releases_the_lock_with_a_descriptor_alias_open() {
+        let d = tempfile::tempdir().unwrap();
+        let st = SessionStore::new(d.path(), "tester");
+        let session = "session-0001";
+        for shared in [false, true] {
+            let writer = st.lock(session).unwrap();
+            let held = if shared {
+                drop(writer);
+                st.lock_existing_for_read(session).unwrap()
+            } else {
+                writer
+            };
+            // dup shares the flock's open file description, just like the
+            // short interval before a concurrent spawn execs its child.
+            let alias = held._file.try_clone().unwrap();
+            assert!(matches!(
+                st.lock(session),
+                Err(HarnessError::SessionLocked(_))
+            ));
+            drop(held);
+            let next = st.lock(session).expect("the old guard has finished");
+            drop(alias);
+            assert!(st.writer_live(session).unwrap());
+            drop(next);
+        }
     }
 
     #[test]
