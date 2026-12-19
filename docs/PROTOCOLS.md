@@ -226,6 +226,28 @@ to belong to that peer, and no unapproved dispatch. It reports independent
 read and answer checks separately: successful routing does not make a
 peer's answer true.
 
+For a separate end-to-end patch trial, use the same pinned local model in
+both the team and single-agent runs:
+
+```sh
+python3 -B tests/fixtures/real_a2a_patch.py \
+  /path/to/soulsteads-harness /path/to/llama-server /path/to/qwen3-4b.gguf \
+  --logs ./local-patch-trial
+```
+
+The fixture creates two disposable Git repositories per arm. The two team
+leads take turns coordinating: a peer makes the one-file change and a
+different, read-only peer checks the resulting bytes. It grades the exact
+diff, one write, two original sends and matching receipts, independent review
+and the absence of any commit by an agent. A claimed completion does not pass
+the grader on its own. Logs include the synthetic journals, diffs, and
+provider usage in the requested new directory. The fixture uses loopback,
+a shared per-case request limit, and synthetic approval in its disposable
+workspaces only. Do not use its blanket fixture approval for a real repo.
+It does not run model-generated code, merge patches, or require network
+accounts. Treat the numbers as two small controlled trials, not as evidence
+that delegation is generally faster or cheaper.
+
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
 successful `a2a_send` receipt in the active session journal for that task ID
