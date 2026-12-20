@@ -87,6 +87,10 @@ request_timeout_secs = 120
 
 # MCP CLIENT servers (the harness is not an MCP server). A stdio server is an arbitrary
 # subprocess with your OS privileges: NOT sandboxed. Its environment is EMPTY except env_pass/env.
+# MCP tool schemas load on demand by default. Set defer_tools = false on a server to send its
+# granted schemas immediately. Increase mcp_max_tools_per_server in [limits] to admit more than
+# the default 64 from a trusted server. The separate mcp_max_list_pages setting bounds how many
+# pages the Harness can scan to verify an admitted definition.
 # Uncomment one or more blocks; they are validated by a test when uncommented.
 # @mcp-example-begin
 # [[mcp_servers]]

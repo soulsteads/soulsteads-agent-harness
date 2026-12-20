@@ -1,4 +1,9 @@
+mod goal_follow;
+mod operator_goal;
 mod operator_watch;
+#[cfg(target_os = "linux")]
+mod supervised_goal;
+mod worker_cli;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -21,6 +26,96 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+#[derive(PartialEq, Eq)]
+enum GoalStatusView {
+    Json(serde_json::Value),
+    Human {
+        goal: soulsteads_harness::journal::goals::Progress,
+        last_check: Option<u128>,
+        reviewer_observed_at: Option<u128>,
+        recorded_open_run: bool,
+    },
+}
+
+// Use only typed local goal state. A recorded open run is not an owner probe,
+// and an absent open run cannot guarantee that the writer lock will be free.
+fn human_goal_status(
+    session: &str,
+    goal: &soulsteads_harness::journal::goals::Progress,
+    last_check: Option<u128>,
+    reviewer_observed_at: Option<u128>,
+    recorded_open_run: bool,
+) -> String {
+    use soulsteads_harness::journal::goals::{Disposition, Reason};
+    let disposition = match goal.disposition {
+        Disposition::Runnable => "Runnable",
+        Disposition::Waiting => "Waiting",
+        Disposition::Blocked => "Blocked",
+        Disposition::Cancelled => "Cancelled",
+        Disposition::Verified => "Verified",
+    };
+    let reason = match goal.reason {
+        Some(Reason::IndependentReview) => "independent review is pending",
+        Some(Reason::ReviewerPending) => "waiting on the A2A reviewer",
+        Some(Reason::ReviewerChanged) => "the original A2A reviewer binding could not be confirmed",
+        Some(Reason::ReviewerStopped) => "the A2A reviewer stopped without completing the review",
+        Some(Reason::ReviewerReadbackUnavailable) => {
+            "no valid A2A reviewer observation is available"
+        }
+        Some(Reason::NoActionableWork) => "no eligible work is ready",
+        Some(Reason::PermissionRequired) => "an operation needs permission",
+        Some(Reason::ReadbackUnavailable) => "no fresh valid Workboard evidence",
+        Some(Reason::UnknownEffect) => "a previous operation has unknown effects",
+        Some(Reason::CumulativeLimit) => "the goal's cumulative limit was reached",
+        Some(Reason::InconclusiveReply) => "the last model reply was inconclusive",
+        Some(Reason::Cancelled) => "the operator cancelled this goal",
+        Some(Reason::Verified) => "independent completion evidence was recorded",
+        Some(Reason::ExecutionStopped) => "execution stopped",
+        None => "no stop reason recorded",
+    };
+    let check = last_check.map_or_else(
+        || "none recorded".into(),
+        |ms| {
+            let ago = soulsteads_harness::events::now_ms().saturating_sub(ms) / 1000;
+            format!("{ago}s ago (Unix ms {ms})")
+        },
+    );
+    let cancellation = if goal.disposition == Disposition::Verified {
+        "unavailable: already verified"
+    } else if goal.disposition == Disposition::Cancelled {
+        "already cancelled"
+    } else if recorded_open_run {
+        "unknown: an open run is recorded; owner liveness was not checked"
+    } else {
+        "eligible if inactive; cancel-goal checks the writer lock"
+    };
+    let (summary, reviewer_readback) = match &goal.reviewer {
+        Some(reviewer) => {
+            let observed = match (reviewer.last_state.as_deref(), reviewer_observed_at) {
+                (Some(state), Some(ms)) => format!("{state} at Unix ms {ms}"),
+                _ => "none recorded".into(),
+            };
+            (
+                format!("{disposition}. Stored goal reason: {reason}"),
+                format!(
+                    "\nLast exact A2A reviewer observation (not Workboard approval): {observed}."
+                ),
+            )
+        }
+        None => (format!("{disposition}: {reason}"), String::new()),
+    };
+    format!(
+        "Goal {} (session {}, revision {})\n{summary}.\nLast recorded check (may not have reached Workboard): {}.{reviewer_readback}\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        terminal_safe(&goal.binding.goal_id, false),
+        terminal_safe(session, false),
+        goal.revision,
+        check,
+        goal.binding.max_requests.saturating_sub(goal.requests_reserved),
+        goal.binding.max_tools.saturating_sub(goal.tools_reserved),
+        cancellation,
+    )
+}
 
 #[derive(Parser)]
 #[command(
@@ -47,9 +142,24 @@ enum Format {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum GoalStatusFormat {
+    Json,
+    Text,
+    Html,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ObservedEvent {
     ToolResult,
     RunFinished,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OAuthCredentialCommand {
+    Enroll,
+    Refresh,
+    Revoke,
+    Probe,
 }
 
 #[derive(Subcommand)]
@@ -78,6 +188,38 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorkspaceCheckpointCmd,
     },
+    /// Check pinned MCP OAuth metadata and optionally an existing token binding.
+    McpOauthQualify {
+        /// TOML file with the exact operator-approved URLs and scopes.
+        #[arg(long)]
+        pins: PathBuf,
+        /// Optional dedicated certificate authority for both HTTPS metadata origins.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        /// Owner-only file containing an access token already obtained from this issuer.
+        #[arg(long, requires = "introspection_bearer_file")]
+        access_token_file: Option<PathBuf>,
+        /// Owner-only file with a separate credential for the issuer introspection endpoint.
+        #[arg(long)]
+        introspection_bearer_file: Option<PathBuf>,
+        /// Open an authorization transaction; manually visit the displayed issuer link.
+        #[arg(
+            long,
+            requires = "introspection_bearer_file",
+            conflicts_with = "access_token_file"
+        )]
+        authorize: bool,
+        /// Explicitly manage one private encrypted slot (never used by automatic routes).
+        #[arg(long, value_enum, conflicts_with_all = ["authorize", "access_token_file"], requires_all = ["credential_slot", "vault_key_file", "introspection_bearer_file", "ca_file"])]
+        credential_action: Option<OAuthCredentialCommand>,
+        #[arg(long, requires = "credential_action")]
+        credential_slot: Option<String>,
+        #[arg(long, requires = "credential_action")]
+        vault_key_file: Option<PathBuf>,
+        /// Exact separately pinned closed-world read-only tool. No input arguments.
+        #[arg(long, requires = "credential_action")]
+        probe_tool: Option<String>,
+    },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
         #[command(subcommand)]
@@ -92,9 +234,19 @@ enum Cmd {
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
-        task: String,
+        #[arg(required_unless_present = "resume_goal")]
+        task: Option<String>,
+        /// Resume an exact local artifact goal without a new task prompt.
+        #[arg(long, requires = "session", conflicts_with_all = ["task", "wait_for_review", "image", "approve_ask", "ask_tty", "ack", "allow_instruction_change", "allow_grants_change", "model", "workspace", "remote_skill_origin", "remote_skill_uri"])]
+        resume_goal: bool,
         #[arg(long)]
         session: Option<String>,
+        /// Reattach to this goal's foreground review wait with an empty task.
+        #[arg(long, requires = "session", conflicts_with_all = ["ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "image"])]
+        wait_for_review: bool,
+        /// Linux only: recover one clean Workboard review wait if its owner crashes. Stop the supervisor with Ctrl-C or SIGTERM.
+        #[arg(long, conflicts_with_all = ["session", "wait_for_review", "ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "ask_tty", "image", "remote_skill_origin", "remote_skill_uri"])]
+        recover_once: bool,
         /// Acknowledge an interrupted tool attempt by attempt id (see `show`);
         /// recorded as uncertain, never replayed.
         #[arg(long = "ack-interrupted")]
@@ -121,16 +273,41 @@ enum Cmd {
         /// (nothing written, nothing sent) if unsupported; never dropped.
         #[arg(long = "image")]
         image: Vec<PathBuf>,
+        /// Configured MCP server label for the one remote SKILL.md entry point to
+        /// frame into this fresh run. Requires --remote-skill-uri.
+        #[arg(
+            long,
+            requires = "remote_skill_uri",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_origin: Option<String>,
+        /// Exact SKILL.md URI served by --remote-skill-origin. Remote skill
+        /// content is framed only for this run and is not journaled or resumable.
+        #[arg(
+            long,
+            requires = "remote_skill_origin",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_uri: Option<String>,
         #[command(flatten)]
         sel: Selection,
         #[arg(long, value_enum, default_value = "jsonl")]
+        format: Format,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(name = "__goal-owner", hide = true)]
+    GoalOwner {
+        session: String,
+        #[command(flatten)]
+        sel: Selection,
+        #[arg(long, value_enum)]
         format: Format,
     },
     /// Interactive multi-turn session on the terminal: each input line is one
     /// turn of the same session (new, or `--session` to continue). Tool
     /// progress on stderr, answers on stdout; `ask` tools are approved at the
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
-    /// exits. Commands: /help /session /compact /skill <name> <task> /ack <attempt_id> /exit.
+    /// exits. Commands: /help /session /retry /compact /skill <name> <task> /ack <attempt_id> /stop /exit.
     Chat {
         #[arg(long)]
         session: Option<String>,
@@ -144,9 +321,24 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
-    /// Serve the Agent Client Protocol (ACP) over stdio. stdout carries protocol
-    /// frames only; logs go to stderr.
-    Acp,
+    /// Serve ACP over stdio, or opt in to the WebSocket listener.
+    Acp {
+        /// Bind an ACP WebSocket listener. Requires an explicit --home and --token-file.
+        #[arg(long, requires = "token_file")]
+        listen: Option<std::net::SocketAddr>,
+        /// Owner-only file containing the WebSocket bearer token.
+        #[arg(long, requires = "listen")]
+        token_file: Option<PathBuf>,
+        /// PEM certificate chain. Required on non-loopback listeners.
+        #[arg(long, requires_all = ["listen", "tls_key"])]
+        tls_cert: Option<PathBuf>,
+        /// Owner-only PEM private key for the certificate.
+        #[arg(long, requires_all = ["listen", "tls_cert"])]
+        tls_key: Option<PathBuf>,
+    },
+    /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
+    /// Requires the opt-in adapter described in docs/EDITORS.md.
+    Neovim,
     /// Serve an A2A agent or read a known task from a configured loopback peer.
     A2a {
         #[command(subcommand)]
@@ -155,12 +347,46 @@ enum Cmd {
     /// Read an exact session's durable goal state without inference or a Workboard request.
     GoalStatus {
         session: String,
+        /// Stable JSON, a human-readable summary, or a self-contained HTML snapshot.
+        #[arg(long, value_enum, default_value = "json")]
+        format: GoalStatusFormat,
         /// Poll local metadata for up to 15 seconds, stopping on a terminal goal.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=15))]
         watch_secs: u64,
+        /// Show local status and budgets in plain language.
+        #[arg(long, conflicts_with = "format")]
+        human: bool,
+    },
+    /// Compare current workspace files with a pinned independent evaluator manifest.
+    VerifyArtifacts {
+        /// Path to the evaluator-written v1 manifest outside the granted workspace.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Exact lowercase SHA-256 obtained from the evaluator independently.
+        #[arg(long)]
+        manifest_sha256: String,
+        /// Exact workspace-relative path to verify. Repeat for every expected artifact.
+        #[arg(long = "artifact-path", required = true)]
+        artifact_paths: Vec<String>,
     },
     /// Cancel one inactive durable goal from this agent's local state.
     CancelGoal { session: String, goal: String },
+    /// Keep one existing waiting Workboard goal in the foreground.
+    GoalFollow {
+        /// Exact existing durable session for this agent.
+        session: String,
+        /// Stop waiting after this many seconds or the original goal deadline.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+        /// Optional continuation instruction supplied before waiting starts.
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Operate one explicitly enrolled local goal worker.
+    GoalWorker {
+        #[command(subcommand)]
+        cmd: worker_cli::Command,
+    },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -182,6 +408,13 @@ enum Cmd {
         at_record: Option<usize>,
         #[command(flatten)]
         sel: Selection,
+    },
+    /// Evaluate a finished run's recorded approvals; never execute a tool or approve anything.
+    ApprovalShadow {
+        session: String,
+        /// Exact run ID from `show`, as a lowercase hyphenated UUIDv4.
+        #[arg(long = "run", allow_hyphen_values = true)]
+        run_id: String,
     },
     /// Page through recorded tool results and run endings (metadata-only JSON).
     Observe {
@@ -440,6 +673,49 @@ fn default_home() -> PathBuf {
         .join(".local/share/soulsteads-harness")
 }
 
+fn launch_neovim(
+    loaded: &soulsteads_harness::config::Loaded,
+    config: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<(), HarnessError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let caller_dir = std::env::current_dir()?;
+    let requested = match &loaded.config.grants.workspace {
+        Some(workspace) => workspace.clone(),
+        None => caller_dir.clone(),
+    };
+    let workspace = permitted_workspace(loaded, &requested)?;
+    // Same PATH order as a normal editor launch, but never search relative to
+    // the workspace we are about to enter instead of the invoking directory.
+    let path = std::env::var_os("PATH");
+    let editor = path
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| caller_dir.join(dir).join("nvim"))
+        .find(|path| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access reads a live, NUL-terminated C string.
+            path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        })
+        .ok_or_else(|| HarnessError::Io("could not start Neovim: nvim not found on PATH".into()))?;
+    // Resolve relative inputs before the editor changes to the project directory.
+    let error = std::process::Command::new(editor)
+        .args(["-c", "CodeCompanionChat adapter=nativeHarness"])
+        .current_dir(workspace)
+        .env("SOULSTEADS_HARNESS_BIN", std::env::current_exe()?)
+        .env("SOULSTEADS_HARNESS_CONFIG", std::path::absolute(config)?)
+        .env("SOULSTEADS_HARNESS_HOME", std::path::absolute(home)?)
+        .exec();
+    Err(HarnessError::Io(format!(
+        "could not start Neovim (nvim on PATH): {error}"
+    )))
+}
+
 fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     let line = e.to_json().to_string();
     if jsonl {
@@ -511,16 +787,118 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if let Cmd::McpOauthQualify {
+        pins,
+        ca_file,
+        access_token_file,
+        introspection_bearer_file,
+        authorize,
+        credential_action,
+        credential_slot,
+        vault_key_file,
+        probe_tool,
+    } = &cli.cmd
+    {
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        let watch = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal.cancel();
+            }
+        });
+        let publish_link = |url: &str| {
+            use std::io::Write;
+            let mut stderr = std::io::stderr().lock();
+            writeln!(
+                stderr,
+                "Open this pinned issuer authorization link locally:\n{url}"
+            )?;
+            stderr.flush()
+        };
+        let result = if let Some(action) = credential_action {
+            use soulsteads_harness::mcp_oauth::{CredentialAction, CredentialOptions};
+            let action = match (action, probe_tool.as_deref()) {
+                (OAuthCredentialCommand::Enroll, None) => Ok(CredentialAction::Enroll),
+                (OAuthCredentialCommand::Refresh, None) => Ok(CredentialAction::Refresh),
+                (OAuthCredentialCommand::Revoke, None) => Ok(CredentialAction::Revoke),
+                (OAuthCredentialCommand::Probe, Some(tool)) => Ok(CredentialAction::Probe { tool }),
+                _ => Err(std::io::Error::other("only a probe requires --probe-tool")),
+            };
+            match action {
+                Ok(action) => {
+                    soulsteads_harness::mcp_oauth::qualify_credential_lifecycle(
+                        pins,
+                        ca_file.as_deref().expect("Clap requires pinned CA"),
+                        &CredentialOptions {
+                            home: &home,
+                            slot: credential_slot.as_deref().expect("Clap requires slot"),
+                            key_file: vault_key_file.as_deref().expect("Clap requires key file"),
+                            issuer_credential: introspection_bearer_file
+                                .as_deref()
+                                .expect("Clap requires issuer credential"),
+                            action,
+                        },
+                        &cancel,
+                        publish_link,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else if *authorize {
+            soulsteads_harness::mcp_oauth::qualify_authorization_code(
+                pins,
+                ca_file.as_deref(),
+                introspection_bearer_file
+                    .as_deref()
+                    .expect("Clap requires issuer credential"),
+                &cancel,
+                publish_link,
+            )
+            .await
+        } else if introspection_bearer_file.is_some() && access_token_file.is_none() {
+            Err(std::io::Error::other(
+                "--introspection-bearer-file requires --access-token-file or --authorize",
+            ))
+        } else {
+            soulsteads_harness::mcp_oauth::qualify_with_binding(
+                pins,
+                ca_file.as_deref(),
+                access_token_file
+                    .as_deref()
+                    .zip(introspection_bearer_file.as_deref()),
+                &cancel,
+            )
+            .await
+        };
+        watch.abort();
+        return match result {
+            Ok(summary) => {
+                println!("{}", json!(summary));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("MCP OAuth qualification refused: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let jsonl = !matches!(
         &cli.cmd,
         Cmd::Run {
             format: Format::Text,
             ..
-        } | Cmd::Acp
+        } | Cmd::Acp { .. }
+            | Cmd::Neovim
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
             | Cmd::Watch { .. }
+            | Cmd::GoalStatus { human: true, .. }
+            | Cmd::GoalStatus {
+                format: GoalStatusFormat::Text | GoalStatusFormat::Html,
+                ..
+            }
             | Cmd::Children { human: true, .. }
             | Cmd::Context {
                 cmd: ContextCmd::Preview {
@@ -539,6 +917,28 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => return fail(&e, jsonl),
     };
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && !matches!(
+            &cli.cmd,
+            Cmd::Run { .. }
+                | Cmd::Chat { .. }
+                | Cmd::Sessions
+                | Cmd::Show { .. }
+                | Cmd::Observe { .. }
+        )
+    {
+        return fail(
+            &HarnessError::Config(
+                "OAuth MCP slots are available only to local run/chat and session inspection"
+                    .into(),
+            ),
+            jsonl,
+        );
+    }
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
@@ -558,8 +958,27 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } | Cmd::WorkspaceCheckpoint { .. } => {
+        Cmd::Plugin { .. } | Cmd::WorkspaceCheckpoint { .. } | Cmd::McpOauthQualify { .. } => {
             unreachable!("handled without an agent config")
+        }
+        Cmd::ApprovalShadow { session, run_id } => {
+            match soulsteads_harness::approval_shadow::evaluate(
+                &loaded.config,
+                &home,
+                &session,
+                &run_id,
+            )
+            .await
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("serializing shadow report")
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e, jsonl),
+            }
         }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
@@ -580,7 +999,7 @@ async fn main() -> ExitCode {
             let result = match cmd {
                 McpSkillsCmd::List => Ok(json!({
                     "skills": host.remote_skills(),
-                    "model_exposure": "none: this read-only milestone does not activate or offer remote skills to model runs",
+                    "model_exposure": "none: this inspection command does not activate or offer remote skills to a model run",
                 })),
                 McpSkillsCmd::Inspect { origin, skill_uri } => host
                     .lookup_remote_skill(&origin, &skill_uri, &cancel)
@@ -618,16 +1037,52 @@ async fn main() -> ExitCode {
         }
         Cmd::Run {
             task,
+            resume_goal,
             session,
+            wait_for_review,
+            recover_once,
             ack,
             allow_instruction_change,
             allow_grants_change,
             approve_ask,
             ask_tty,
             image,
+            remote_skill_origin,
+            remote_skill_uri,
             sel,
             format,
         } => {
+            let task = task.unwrap_or_default();
+            if resume_goal
+                && !matches!(
+                    loaded.config.goal,
+                    Some(soulsteads_harness::goal::GoalConfig::LocalArtifact(_))
+                )
+            {
+                return fail(
+                    &HarnessError::Config(
+                        "--resume-goal requires a configured local artifact goal".into(),
+                    ),
+                    jsonl,
+                );
+            }
+            if wait_for_review
+                && (!task.is_empty()
+                    || !loaded
+                        .config
+                        .goal
+                        .as_ref()
+                        .and_then(soulsteads_harness::goal::GoalConfig::workboard)
+                        .is_some_and(|goal| goal.wait_for_review))
+            {
+                return fail(
+                    &HarnessError::Config(
+                        "--wait-for-review requires an empty task and [goal] wait_for_review = true"
+                            .into(),
+                    ),
+                    jsonl,
+                );
+            }
             // Images are read and validated first: a refusal starts no MCP server,
             // writes no session state and sends nothing.
             let images = {
@@ -676,6 +1131,16 @@ async fn main() -> ExitCode {
             } else {
                 task
             };
+            if recover_once {
+                #[cfg(target_os = "linux")]
+                let outcome =
+                    supervised_goal::supervise(&mut loaded, &home, sel, format, task).await;
+                #[cfg(not(target_os = "linux"))]
+                let outcome = Err(HarnessError::Config(
+                    "--recover-once requires Linux process-tree containment".into(),
+                ));
+                return outcome.unwrap_or_else(|error| fail(&error, jsonl));
+            }
             let sink: Arc<dyn EventSink> = match format {
                 Format::Jsonl => Arc::new(JsonlSink),
                 Format::Text => Arc::new(TextSink::default()),
@@ -703,27 +1168,68 @@ async fn main() -> ExitCode {
                     Ok(x) => x,
                     Err(e) => return fail(&e, jsonl),
                 };
-            let result = engine
-                .run_with_images(
-                    RunRequest {
-                        task,
-                        session_id: session,
-                        ack_interrupted: ack,
-                        allow_instruction_change,
-                        allow_grants_change,
-                    },
-                    images,
-                    cancel,
-                )
-                .await;
+            let result = if wait_for_review {
+                engine
+                    .resume_goal_review(session.expect("clap requires --session"), cancel)
+                    .await
+            } else {
+                let request = RunRequest {
+                    task,
+                    session_id: session,
+                    ack_interrupted: ack,
+                    allow_instruction_change,
+                    allow_grants_change,
+                };
+                match (remote_skill_origin, remote_skill_uri) {
+                    (Some(origin), Some(uri)) => {
+                        // Clap rejects incompatible run modes. The engine verifies
+                        // fresh-session admission before journal or provider work.
+                        engine
+                            .run_with_remote_skill(request, &origin, &uri, cancel)
+                            .await
+                    }
+                    (None, None) => engine.run_with_images(request, images, cancel).await,
+                    _ => unreachable!("clap requires the remote skill selector pair"),
+                }
+            };
             // Every exit path (completed, failed, cancelled, deadline, error)
             // closes MCP connections and kills their process groups.
             if let Some(h) = &host {
                 h.shutdown().await;
             }
             match result {
-                Ok(o) => ExitCode::from(exit_code(o.status)),
+                Ok(o) => {
+                    if o.session_id.is_empty() && o.run_id.is_empty() {
+                        // A remote skill preflight can stop before admitting a
+                        // session. Report the outcome without inventing IDs.
+                        if jsonl {
+                            println!(
+                                "{}",
+                                json!({
+                                    "type": "run_preflight_stopped",
+                                    "status": o.status,
+                                    "reason": o.reason,
+                                })
+                            );
+                        } else if let Some(reason) = &o.reason {
+                            eprintln!("Run stopped before starting a session: {reason}");
+                        }
+                    }
+                    ExitCode::from(exit_code(o.status))
+                }
                 Err(e) => fail(&e, jsonl),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::GoalOwner {
+            session,
+            sel,
+            format,
+        } => {
+            let jsonl = matches!(format, Format::Jsonl);
+            match supervised_goal::owner(&mut loaded, &home, session, sel, format).await {
+                Ok(outcome) => ExitCode::from(exit_code(outcome.status)),
+                Err(error) => fail(&error, jsonl),
             }
         }
         Cmd::Chat {
@@ -744,7 +1250,34 @@ async fn main() -> ExitCode {
             )
             .await
         }
-        Cmd::Acp => match soulsteads_harness::acp::serve_stdio(loaded, home).await {
+        Cmd::Acp {
+            listen,
+            token_file,
+            tls_cert,
+            tls_key,
+        } => {
+            let result = match (listen, token_file) {
+                (None, None) => soulsteads_harness::acp::serve_stdio(loaded, home).await,
+                (Some(bind), Some(token_file)) if cli.home.is_some() => {
+                    soulsteads_harness::acp::serve_websocket(
+                        loaded,
+                        home,
+                        bind,
+                        token_file,
+                        tls_cert.zip(tls_key),
+                    )
+                    .await
+                }
+                _ => Err(HarnessError::Config(
+                    "acp --listen requires an explicit --home and --token-file".into(),
+                )),
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e, false),
+            }
+        }
+        Cmd::Neovim => match launch_neovim(&loaded, &cfg_path, &home) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
         },
@@ -944,6 +1477,51 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::GoalWorker { cmd } => match worker_cli::exec(&cfg_path, &home, cmd).await {
+            Ok(status) => ExitCode::from(exit_code(status)),
+            Err(error) => fail(&error, true),
+        },
+        Cmd::VerifyArtifacts {
+            manifest,
+            manifest_sha256,
+            artifact_paths,
+        } => {
+            use soulsteads_harness::goal::{verify_local_artifacts, LocalArtifactVerification};
+            let Some(workspace) = loaded.config.grants.workspace.as_deref() else {
+                return fail(
+                    &HarnessError::Config("verify-artifacts requires grants.workspace".into()),
+                    true,
+                );
+            };
+            match verify_local_artifacts(workspace, &artifact_paths, &manifest, &manifest_sha256)
+                .await
+            {
+                Ok(LocalArtifactVerification::Matches) => {
+                    println!(
+                        "{}",
+                        json!({"type":"artifact_verification","matches":true,
+                        "manifest_sha256":manifest_sha256,"paths":artifact_paths})
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(LocalArtifactVerification::Blocked(reason)) => {
+                    println!(
+                        "{}",
+                        json!({"type":"artifact_verification","matches":false,"reason":reason})
+                    );
+                    ExitCode::from(8)
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
+        Cmd::GoalFollow {
+            session,
+            wait_seconds,
+            task,
+        } => match goal_follow::run(&cfg_path, &home, session, wait_seconds, task).await {
+            Ok(status) => ExitCode::from(exit_code(status)),
+            Err(error) => fail(&error, true),
+        },
         Cmd::CancelGoal { session, goal } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             match soulsteads_harness::journal::goals::cancel_inactive(&store, &session, &goal) {
@@ -953,6 +1531,7 @@ async fn main() -> ExitCode {
                         json!({
                             "type": "durable_goal_status", "version": 1, "session_id": session,
                             "goal_id": goal, "revision": progress.revision, "disposition": progress.disposition,
+                            "reason": "cancelled",
                         })
                     );
                     ExitCode::SUCCESS
@@ -962,45 +1541,185 @@ async fn main() -> ExitCode {
         }
         Cmd::GoalStatus {
             session,
+            format,
             watch_secs,
+            human,
         } => {
             use soulsteads_harness::journal::{goals, Record};
             let store = SessionStore::new(&home, &loaded.config.agent.id);
+            if !matches!(format, GoalStatusFormat::Json) {
+                if watch_secs != 0 {
+                    return fail(
+                        &HarnessError::Config("goal status watch requires JSON output".into()),
+                        false,
+                    );
+                }
+                let result = store
+                    .with_single_link(true)
+                    .inspect_goal(
+                        &session,
+                        loaded
+                            .config
+                            .goal
+                            .as_ref()
+                            .and_then(soulsteads_harness::goal::GoalConfig::workboard),
+                    )
+                    .and_then(|snapshot| {
+                        operator_goal::write(&loaded.config.agent.id, &session, &snapshot, format)
+                    });
+                return match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => fail(&error, false),
+                };
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(watch_secs);
             let mut previous = None;
             loop {
                 let result = store.records_with_ts(&session).and_then(|records| {
-                    let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
-                        .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
-                    let ts = records.iter().rev().find_map(|(ts, record)| {
-                        matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
-                    });
-                    let mut recorded_active_run = None;
-                    for (_, record) in &records {
-                        match record {
-                            Record::RunStarted { run_id, .. } => recorded_active_run = Some(run_id.as_str()),
-                            Record::RunFinished { run_id, .. } if recorded_active_run == Some(run_id.as_str()) => recorded_active_run = None,
-                            _ => {}
+                let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
+                    .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let mut recorded_open_run_id = None;
+                for (_, record) in &records {
+                    match record {
+                        Record::RunStarted { run_id, .. } => recorded_open_run_id = Some(run_id.as_str()),
+                        Record::RunFinished { run_id, .. } if recorded_open_run_id == Some(run_id.as_str()) => {
+                            recorded_open_run_id = None;
                         }
+                        _ => {}
                     }
-                    let usage = soulsteads_harness::usage::SessionUsage::from_record_iter(records.iter().map(|(_, record)| record));
-                    let result = json!({
-                        "type": "durable_goal_status", "version": 1, "session_id": session,
-                        "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
-                        "reason": goal.reason, "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
-                        "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
-                        "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
-                        "last_readback_at_ms": ts,
-                        // Polling must not contend with exclusive owner admission.
-                        "owner_live": null, "recorded_open_run_id": recorded_active_run,
-                        "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
-                    });
-                    Ok((result, goal.disposition.terminal()))
+                }
+                let terminal = goal.disposition.terminal();
+                let reviewer_observed_at = goal.reviewer.as_ref().and_then(|reviewer| {
+                    records.iter().rev().find_map(|(ts, record)| match record {
+                        Record::GoalReviewerObserved { attempt_id, .. }
+                            if attempt_id == &reviewer.dispatch.attempt_id => Some(*ts),
+                        _ => None,
+                    })
                 });
+                if human {
+                    let last_check = records.iter().rev().find_map(|(ts, record)| match record {
+                        Record::GoalEvidence { .. } => Some(*ts),
+                        Record::GoalDecision { decision, .. } if decision == "readback" => Some(*ts),
+                        _ => None,
+                    });
+                    return Ok((GoalStatusView::Human {
+                        goal,
+                        last_check,
+                        reviewer_observed_at,
+                        recorded_open_run: recorded_open_run_id.is_some(),
+                    }, terminal));
+                }
+                let verification = records.iter().position(|(_, record)| {
+                    matches!(record, Record::GoalDisposition {
+                        disposition: goals::Disposition::Verified, ..
+                    })
+                });
+                let evidence = records[..verification.unwrap_or(records.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|(ts, record)| match record {
+                        Record::GoalEvidence { observation } => Some((*ts, observation)),
+                        _ => None,
+                    });
+                let config = loaded.config.goal.as_ref().and_then(soulsteads_harness::goal::GoalConfig::workboard).filter(|config| {
+                    soulsteads_harness::instructions::sha256_hex(config.identity().as_bytes())
+                        == goal.binding.verifier_sha256
+                });
+                let reason = if goal.disposition == goals::Disposition::Verified {
+                    Some("goal_verified")
+                } else if goal.disposition == goals::Disposition::Cancelled {
+                    // An owner-only cancellation has no new run outcome. The
+                    // previous run's review wait belongs to its own history.
+                    let latest_end = records.iter().rev().find_map(|(_, record)| match record {
+                        Record::RunFinished { status, reason, .. } => {
+                            Some((status.as_str(), reason.as_deref()))
+                        }
+                        _ => None,
+                    });
+                    Some(if latest_end == Some(("cancelled", Some("cancelled"))) {
+                        "cancelled"
+                    } else {
+                        "goal_cancelled"
+                    })
+                } else {
+                    records.iter().rev().find_map(|(_, record)| match record {
+                    Record::GoalDecision { decision, feedback, .. }
+                        if goal.disposition == goals::Disposition::Waiting && decision == "wait" => feedback.as_deref(),
+                    Record::GoalDecision { decision, feedback, .. }
+                        if decision == "readback" && matches!(goal.disposition, goals::Disposition::Blocked | goals::Disposition::Waiting) => feedback.as_deref(),
+                    Record::RunFinished { reason, .. }
+                        if goal.disposition != goals::Disposition::Runnable => reason.as_deref(),
+                        _ => None,
+                    })
+                };
+                let reason = if goal.disposition == goals::Disposition::Blocked
+                    && reason.is_some_and(|reason| {
+                        matches!(
+                            reason.split(':').next(),
+                            Some("goal_awaiting_review" | "goal_no_actionable_work")
+                        )
+                    })
+                {
+                    // The previous run's wait no longer describes this stop.
+                    // Attribute it to Workboard cancellation only with matching evidence.
+                    config
+                        .zip(evidence)
+                        .and_then(|(config, (_, observation))| observation.recorded_epic(config))
+                        .filter(|(_, stage, _)| *stage == "cancelled")
+                        .map(|_| "goal_canceled")
+                } else {
+                    reason
+                };
+                let context = config.map(|config| config.operator_context(reason.unwrap_or("")));
+                let usage = soulsteads_harness::usage::SessionUsage::from_record_iter(
+                    records.iter().map(|(_, record)| record),
+                );
+                let mut snapshot = json!({
+                    "type": "durable_goal_status", "version": 1, "session_id": session,
+                    "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
+                    "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
+                    "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
+                    "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
+                    "last_readback_at_ms": evidence.map(|(ts, _)| ts), "reason": reason,
+                    "disposition_reason": goal.reason, "owner_live": null,
+                    "recorded_open_run_id": recorded_open_run_id,
+                    "reported_tokens": usage.known_tokens(),
+                    "responses_with_unknown_usage": usage.unknown_requests(),
+                    "configured_worker": context.map(|(worker, _)| worker),
+                    "next_action": context.map(|(_, action)| action),
+                });
+                if let Some(reviewer) = &goal.reviewer {
+                    snapshot["reviewer"] = json!({
+                        "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
+                        "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                        "last_observed_at_ms": reviewer_observed_at,
+                    });
+                }
+                Ok((GoalStatusView::Json(snapshot), terminal))
+            });
                 match result {
                     Ok((snapshot, terminal)) => {
                         if previous.as_ref() != Some(&snapshot) {
-                            println!("{snapshot}");
+                            match &snapshot {
+                                GoalStatusView::Json(value) => println!("{value}"),
+                                GoalStatusView::Human {
+                                    goal,
+                                    last_check,
+                                    reviewer_observed_at,
+                                    recorded_open_run,
+                                } => {
+                                    println!(
+                                        "{}",
+                                        human_goal_status(
+                                            &session,
+                                            goal,
+                                            *last_check,
+                                            *reviewer_observed_at,
+                                            *recorded_open_run,
+                                        )
+                                    );
+                                }
+                            }
                             if std::io::Write::flush(&mut std::io::stdout()).is_err() {
                                 return ExitCode::from(1);
                             }
@@ -1015,7 +1734,7 @@ async fn main() -> ExitCode {
                         )
                         .await;
                     }
-                    Err(e) => break fail(&e, true),
+                    Err(e) => break fail(&e, jsonl),
                 }
             }
         }
@@ -1089,8 +1808,10 @@ async fn main() -> ExitCode {
                             )
                         );
                         if let Some(fork) = &st.forked_from {
-                            println!("forked from {} at record {} (no tools replayed or workspace restored)",
-                                fork.parent_session_id, fork.parent_record);
+                            println!(
+                                "forked from {} at record {} (no tools replayed or workspace restored)",
+                                fork.parent_session_id, fork.parent_record
+                            );
                         }
                         for m in &st.messages {
                             if let soulsteads_harness::provider::Message::UserImages {
@@ -1130,7 +1851,9 @@ async fn main() -> ExitCode {
                             u.unknown_requests()
                         );
                         if !runs.is_empty() {
-                            println!("model usage coverage by run (recorded responses only, total request coverage unknown)");
+                            println!(
+                                "model usage coverage by run (recorded responses only, total request coverage unknown)"
+                            );
                             for (i, run) in runs.iter().enumerate() {
                                 let c = coverage_for(&run.run_id);
                                 println!(
@@ -1142,7 +1865,11 @@ async fn main() -> ExitCode {
                                     c.checker.observed,
                                     c.checker.partial,
                                     c.checker.missing,
-                                    if c.unknown_tail { " (unknown tail)" } else { "" },
+                                    if c.unknown_tail {
+                                        " (unknown tail)"
+                                    } else {
+                                        ""
+                                    },
                                 );
                             }
                         }
@@ -1300,7 +2027,7 @@ async fn main() -> ExitCode {
                     return fail(
                         &HarnessError::Config("invalid evidence JSON arguments".into()),
                         jsonl,
-                    )
+                    );
                 }
             };
             let engine = match soulsteads_harness::build_offline_engine(&loaded, &home, None) {
@@ -1480,7 +2207,7 @@ async fn main() -> ExitCode {
                         return steer_rejected(
                             "session_not_running",
                             "no run holds the session; a follow-up is delivered only to a live run",
-                        )
+                        );
                     }
                     Err(e) => return steer_rejected(fu::reject_code(&e), &e.to_string()),
                     _ => {}
@@ -1631,9 +2358,28 @@ fn preview_text(p: &soulsteads_harness::engine::ContextPreview) -> String {
     );
     out += &format!(
         "  protected   system {} | newest user {} | unanswered tool results {} ({} bytes) | other {}\n",
-        b.system_bytes, b.latest_user_bytes, b.trailing_tool_results, b.trailing_tool_bytes, b.other_bytes
+        b.system_bytes,
+        b.latest_user_bytes,
+        b.trailing_tool_results,
+        b.trailing_tool_bytes,
+        b.other_bytes
     );
     out += &format!("  input       {} bytes\n", p.input_bytes);
+    if let Some(window) = &p.model_window {
+        out += &format!(
+            "  model       ~{} of {} input tokens ({} tool schemas, {} framing; {})\n",
+            window.estimated_input_tokens,
+            window.input_budget_tokens,
+            window.estimated_schema_tokens,
+            window.estimated_framing_tokens,
+            if window.exceeds_estimated_budget {
+                "over estimate"
+            } else {
+                "within estimate"
+            }
+        );
+    }
+
     if let Some(s) = &p.session {
         let mut notes = vec![];
         if s.interrupted_run_to_close {
@@ -1745,7 +2491,7 @@ async fn prepare(
     }
 }
 
-const CHAT_HELP: &str = "commands: /help  /session (print the session id)  /compact (summarize older history)  /skill <name> <task> (use a configured skill for one turn)  /ack <attempt_id> (acknowledge an interrupted tool attempt for the next turn; it is recorded as uncertain, never replayed)  /stop (cancel active work)  /exit\n/stop or Ctrl-C cancels the running turn or compaction; Ctrl-C at the prompt exits (130). SIGTERM cancels active work and exits (143) without starting another turn. A line ending in \\ continues on the next line.";
+const CHAT_HELP: &str = "commands: /help  /session (print the session id)  /retry (reattach to this session's receipt-backed Workboard goal)  /compact (summarize older history)  /skill <name> <task> (use a configured skill for one turn)  /ack <attempt_id> (acknowledge an interrupted tool attempt for the next turn; it is recorded as uncertain, never replayed)  /stop (cancel active work)  /exit\n/stop or Ctrl-C cancels the running turn or compaction; Ctrl-C at the prompt exits (130). SIGTERM cancels active work and exits (143) without starting another turn. A line ending in \\ continues on the next line.";
 
 #[allow(clippy::too_many_arguments)]
 async fn chat(
@@ -1785,7 +2531,7 @@ async fn chat(
             return fail(
                 &HarnessError::Io(format!("cannot install signal handlers: {e}")),
                 false,
-            )
+            );
         }
     };
     let setup_cancel = CancellationToken::new();
@@ -1888,6 +2634,7 @@ async fn chat(
         }
         let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
         let mut skill = None;
+        let mut retry = None;
         let mut task = line.as_str();
         let compact = match command {
             "/exit" | "/quit" => break,
@@ -1906,6 +2653,29 @@ async fn chat(
                     eprintln!("usage: /stop");
                 }
                 continue;
+            }
+            "/retry" => {
+                if !arguments.is_empty() {
+                    eprintln!("usage: /retry (uses the current session)");
+                    last_status = RunStatus::Failed;
+                    continue;
+                }
+                let Some(id) = &session else {
+                    eprintln!(
+                        "[retry] no current session. Open the original session with chat --session SESSION."
+                    );
+                    last_status = RunStatus::Failed;
+                    continue;
+                };
+                if approve_ask {
+                    eprintln!(
+                        "[retry] reopen chat without --approve-ask to keep the original approval checks."
+                    );
+                    last_status = RunStatus::Failed;
+                    continue;
+                }
+                retry = Some(id.clone());
+                false
             }
             "/compact" => {
                 if t != "/compact" {
@@ -1986,6 +2756,42 @@ async fn chat(
                     e.code(),
                     terminal_safe(&e.to_string(), false)
                 ),
+            }
+            continue;
+        }
+        if let Some(id) = retry {
+            eprintln!("[retry] checking the current Workboard goal");
+            let work = engine.retry_goal_review(id, tok.clone());
+            let result = input.during(work, &tok).await;
+            ctl.lock().unwrap().current = None;
+            match result {
+                Ok(outcome) => {
+                    last_status = outcome.status;
+                    if outcome.run_id.is_empty() {
+                        let reason = outcome.reason.as_deref().unwrap_or_default();
+                        eprintln!(
+                            "[retry] {}: {}",
+                            last_status.as_str(),
+                            terminal_safe(reason, false)
+                        );
+                        if let Some(goal) = loaded
+                            .config
+                            .goal
+                            .as_ref()
+                            .and_then(soulsteads_harness::goal::GoalConfig::workboard)
+                        {
+                            eprintln!("{}", goal.operator_context(reason).1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_status = RunStatus::Failed;
+                    eprintln!(
+                        "[retry] {}: {}",
+                        e.code(),
+                        terminal_safe(&e.to_string(), false)
+                    );
+                }
             }
             continue;
         }

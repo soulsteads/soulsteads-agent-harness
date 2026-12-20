@@ -1,7 +1,7 @@
 //! Read a bounded Responses SSE body with one validated terminal snapshot.
 
 use super::{
-    decode_response, json_error_position, require_ordinary_function, transport_detail,
+    decode_with_replay, json_error_position, replay, require_ordinary_function, transport_detail,
     HarnessError, ModelResponse, Value,
 };
 
@@ -9,6 +9,8 @@ pub(super) async fn read(
     mut response: reqwest::Response,
     max_bytes: usize,
     key: &str,
+    expected_model: Option<&str>,
+    item: &mut Option<replay::Item>,
 ) -> Result<ModelResponse, HarnessError> {
     let status = response.status().as_u16();
     async {
@@ -24,7 +26,10 @@ pub(super) async fn read(
                 "expected Responses text/event-stream",
             ));
         }
-        let mut stream = Stream::default();
+        let mut stream = Stream {
+            expected_model,
+            ..Stream::default()
+        };
         let mut remaining = max_bytes;
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             HarnessError::provider_at(
@@ -35,14 +40,20 @@ pub(super) async fn read(
         })? {
             stream.push(&chunk, &mut remaining, key)?;
         }
-        stream.finish()
+        let reasoning = stream.reasoning.take();
+        let result = stream.finish()?;
+        *item = reasoning;
+        Ok(result)
     }
     .await
     .map_err(|error| error.with_http_status(status))
 }
 
 #[derive(Default)]
-struct Stream {
+struct Stream<'a> {
+    expected_model: Option<&'a str>,
+    reasoning: Option<replay::Item>,
+    reasoning_progress: replay::Progress,
     line: Vec<u8>,
     after_cr: bool,
     seen_line: bool,
@@ -53,7 +64,7 @@ struct Stream {
     done: bool,
 }
 
-impl Stream {
+impl Stream<'_> {
     fn push(&mut self, bytes: &[u8], remaining: &mut usize, key: &str) -> Result<(), HarnessError> {
         *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
             HarnessError::provider_at(
@@ -117,8 +128,15 @@ impl Stream {
                         return Err(malformed("unexpected event after response.completed"));
                     }
                 } else {
-                    self.completed =
-                        handle_event(data, event.as_deref(), &mut self.response_id, key)?;
+                    self.completed = handle_event(
+                        data,
+                        event.as_deref(),
+                        &mut self.response_id,
+                        key,
+                        self.expected_model,
+                        &mut self.reasoning,
+                        &mut self.reasoning_progress,
+                    )?;
                 }
             }
             self.data.clear();
@@ -147,8 +165,16 @@ fn handle_event(
     event_name: Option<&str>,
     response_id: &mut Option<String>,
     key: &str,
+    expected_model: Option<&str>,
+    reasoning: &mut Option<replay::Item>,
+    reasoning_progress: &mut replay::Progress,
 ) -> Result<Option<ModelResponse>, HarnessError> {
-    let event: Value = serde_json::from_str(data).map_err(|error| {
+    let event: Value = if expected_model.is_some() {
+        super::wire_json::parse(data.as_bytes())
+    } else {
+        serde_json::from_str(data)
+    }
+    .map_err(|error| {
         malformed(format!(
             "invalid Responses event JSON: {}",
             json_error_position(&error)
@@ -165,6 +191,7 @@ fn handle_event(
     if event_name.is_some_and(|name| name != kind) {
         return Err(malformed("Responses event name and JSON type disagree"));
     }
+    let encrypted = expected_model.is_some();
     match kind {
         "response.completed" | "response.created" | "response.in_progress" | "response.queued" => {
             let response = &event["response"];
@@ -176,9 +203,12 @@ fn handle_event(
                 return Err(malformed("Responses event changed response ID"));
             }
             if kind == "response.completed" {
-                return decode_response(response, key, true)
-                    .map(Some)
-                    .map_err(|error| error.with_stage("stream_completed"));
+                let result = decode_with_replay(response, key, true, expected_model, reasoning)
+                    .map_err(|error| error.with_stage("stream_completed"))?;
+                reasoning_progress
+                    .validate_terminal(reasoning.as_ref())
+                    .map_err(|error| error.with_stage("stream_completed"))?;
+                return Ok(Some(result));
             }
             let Some(output) = response["output"].as_array() else {
                 return Err(malformed("invalid Responses lifecycle snapshot"));
@@ -192,9 +222,20 @@ fn handle_event(
             if response["object"] != "response" || !lifecycle_status {
                 return Err(malformed("invalid Responses lifecycle snapshot"));
             }
-            for item in output {
-                if !valid_item(item)? {
-                    return Err(malformed("invalid Responses lifecycle output item"));
+            for (index, item) in output.iter().enumerate() {
+                if encrypted && item["type"] == "reasoning" {
+                    reasoning_progress
+                        .observe(index as u64, item, key, kind)
+                        .map_err(|error| error.with_stage("stream_parse"))?;
+                } else {
+                    if !valid_item(item)? {
+                        return Err(malformed("invalid Responses lifecycle output item"));
+                    }
+                    if encrypted {
+                        reasoning_progress
+                            .other(index as u64, &item["id"])
+                            .map_err(|error| error.with_stage("stream_parse"))?;
+                    }
                 }
             }
             response_id.get_or_insert_with(|| id.to_owned());
@@ -213,12 +254,39 @@ fn handle_event(
                 "Responses stream sent an error event",
             ));
         }
-        _ => validate_progress(kind, &event)?,
+        _ => {
+            if encrypted
+                && matches!(
+                    kind,
+                    "response.output_item.added" | "response.output_item.done"
+                )
+                && event["item"]["type"] == "reasoning"
+            {
+                let index = event["output_index"]
+                    .as_u64()
+                    .ok_or_else(|| malformed("invalid Responses progress payload"))?;
+                reasoning_progress
+                    .observe(index, &event["item"], key, kind)
+                    .map_err(|error| error.with_stage("stream_parse"))?;
+            } else {
+                let index = validate_progress(kind, &event)?;
+                if encrypted {
+                    let id = if kind.starts_with("response.output_item.") {
+                        &event["item"]["id"]
+                    } else {
+                        &event["item_id"]
+                    };
+                    reasoning_progress
+                        .other(index, id)
+                        .map_err(|error| error.with_stage("stream_parse"))?;
+                }
+            }
+        }
     }
     Ok(None)
 }
 
-fn validate_progress(kind: &str, event: &Value) -> Result<(), HarnessError> {
+fn validate_progress(kind: &str, event: &Value) -> Result<u64, HarnessError> {
     let located = nonempty_string(&event["item_id"]);
     let content_index = event["content_index"].as_u64().is_some();
     let valid = match kind {
@@ -242,10 +310,10 @@ fn validate_progress(kind: &str, event: &Value) -> Result<(), HarnessError> {
         }
         _ => return Err(unsupported_progress()),
     };
-    if !valid || event["output_index"].as_u64().is_none() {
-        return Err(malformed("invalid Responses progress payload"));
-    }
-    Ok(())
+    event["output_index"]
+        .as_u64()
+        .filter(|_| valid)
+        .ok_or_else(|| malformed("invalid Responses progress payload"))
 }
 
 fn valid_item(item: &Value) -> Result<bool, HarnessError> {

@@ -27,6 +27,18 @@ impl OpenAiCompat {
         cfg: &ProviderConfig,
         memory_enabled: bool,
     ) -> Result<Self, HarnessError> {
+        Self::build(cfg, memory_enabled, false)
+    }
+
+    pub(crate) fn direct(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        Self::build(cfg, false, true)
+    }
+
+    fn build(
+        cfg: &ProviderConfig,
+        memory_enabled: bool,
+        direct: bool,
+    ) -> Result<Self, HarnessError> {
         if cfg.kind()? != ProviderKind::ChatCompletions {
             return Err(HarnessError::Unsupported(
                 "Chat Completions requires openai-compat".into(),
@@ -45,7 +57,9 @@ impl OpenAiCompat {
         let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
             .redirect(reqwest::redirect::Policy::none());
-        let builder = if memory_enabled {
+        let builder = if direct {
+            builder.no_proxy().retry(reqwest::retry::never())
+        } else if memory_enabled {
             builder.no_proxy()
         } else {
             builder
@@ -118,17 +132,48 @@ impl OpenAiCompat {
         if req.require_tool_call {
             obj.insert("tool_choice".into(), json!("required"));
         }
-        // A bounded summary request cannot inherit extra-body tools or larger
-        // output limits. The configured cap may only narrow this request.
+        // A request-level reserve only narrows the configured operator caps.
+        // Prune legacy tool definitions. For an ordinary working request,
+        // preserve only choices that still refer to its actual offered tools.
+        // Tool-free summaries must not inherit any tool choice.
         if let Some(cap) = req.max_output_tokens {
-            let cap = self.max_tokens.map_or(cap, |m| m.min(cap));
-            obj.insert("max_tokens".into(), json!(cap));
+            let modern_cap = obj.get("max_completion_tokens").and_then(Value::as_u64);
+            let cap = [
+                Some(u64::from(cap)),
+                self.max_tokens.map(u64::from),
+                obj.get("max_tokens").and_then(Value::as_u64),
+                modern_cap,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("request cap is present");
             obj.insert("n".into(), json!(1));
+            obj.remove("max_tokens");
             obj.remove("max_completion_tokens");
+            if modern_cap.is_some() {
+                obj.insert("max_completion_tokens".into(), json!(cap));
+            } else {
+                obj.insert("max_tokens".into(), json!(cap));
+            }
             obj.remove("functions");
             obj.remove("function_call");
-            obj.remove("tool_choice");
-            obj.remove("parallel_tool_calls");
+            let offered_choice = !req.tools.is_empty()
+                && obj.get("tool_choice").is_some_and(|choice| {
+                    matches!(choice.as_str(), Some("auto" | "none" | "required"))
+                        || (choice["type"] == "function"
+                            && choice["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| req.tools.iter().any(|tool| tool.name == name)))
+                });
+            if !offered_choice {
+                obj.remove("tool_choice");
+            }
+            if req.tools.is_empty()
+                || obj.get("parallel_tool_calls").and_then(Value::as_bool) != Some(false)
+            {
+                obj.remove("parallel_tool_calls");
+            }
         }
         let reasoning_profile = self.reasoning.as_ref().filter(|p| p.model == self.model);
         // The cap field is a property of the model profile, not whether this
@@ -365,6 +410,18 @@ impl Provider for OpenAiCompat {
 }
 
 impl OpenAiCompat {
+    pub(crate) async fn complete_with<T>(
+        &self,
+        req: &ModelRequest,
+        parse: impl FnOnce(&[u8]) -> Result<T, HarnessError>,
+    ) -> Result<T, HarnessError> {
+        let body = self.build_body(req)?;
+        let resp = self.send(&body).await?;
+        read_json_response(resp, req.max_response_bytes, self.api_key.as_deref(), parse)
+            .await
+            .map_err(|e| self.scrub(e))
+    }
+
     async fn send(&self, body: &Value) -> Result<reqwest::Response, HarnessError> {
         let mut rb = self.client.post(&self.url).json(body);
         if let Some(k) = &self.api_key {
@@ -461,12 +518,12 @@ fn router_error_category_from_body(body: &[u8]) -> Option<RouterErrorCategory> {
         .map(|envelope| envelope.error.code)
 }
 
-pub(super) async fn read_json_response(
+pub(super) async fn read_json_response<T>(
     mut resp: reqwest::Response,
     max_response_bytes: usize,
     credential: Option<&str>,
-    parse: impl FnOnce(&[u8]) -> Result<ModelResponse, HarnessError>,
-) -> Result<ModelResponse, HarnessError> {
+    parse: impl FnOnce(&[u8]) -> Result<T, HarnessError>,
+) -> Result<T, HarnessError> {
     let status = resp.status();
     let code = status.as_u16();
     let request_id = validated_router_request_id(resp.headers(), credential);
@@ -541,10 +598,9 @@ struct PartialCall {
     arguments: String,
 }
 
-/// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
-/// arrive; the complete message is returned only after choice zero reports a
-/// `finish_reason` and the stream reaches `[DONE]` or clean EOF. Partially
-/// received tool calls are never executed.
+/// Read an SSE chat-completion stream. Text fragments go to `on_text` only
+/// after validating the selected choice's finish and reaching `[DONE]` or
+/// clean EOF. Partially received tool calls are never executed.
 async fn read_sse_response(
     resp: reqwest::Response,
     max_response_bytes: usize,
@@ -760,17 +816,11 @@ async fn read_sse_inner(
         }
         Ok(false)
     };
-    'read: loop {
+    let read_error = loop {
         let chunk = match resp.chunk().await {
             Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
-                return Err(HarnessError::provider_at(
-                    "stream_read",
-                    "transport",
-                    transport_detail("reading the response stream failed", &e),
-                ))
-            }
+            Ok(None) => break None,
+            Err(e) => break Some(e),
         };
         total += chunk.len();
         if total > max_response_bytes {
@@ -785,8 +835,22 @@ async fn read_sse_inner(
             continue;
         }
         if dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle)? {
-            break 'read;
+            break None;
         }
+    };
+    // A decoded refusal is terminal even if the stream disconnects before
+    // its normal finish. Do not let a transport error make it retryable.
+    if let Some(error) =
+        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
+    {
+        return Err(error);
+    }
+    if let Some(e) = read_error {
+        return Err(HarnessError::provider_at(
+            "stream_read",
+            "transport",
+            transport_detail("reading the response stream failed", &e),
+        ));
     }
     if finish.is_none() {
         return Err(HarnessError::provider_at(
@@ -794,11 +858,6 @@ async fn read_sse_inner(
             "transport",
             "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
-    }
-    if let Some(error) =
-        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
-    {
-        return Err(error);
     }
     let mut tool_calls = vec![];
     for (i, pc) in calls.into_values().enumerate() {
@@ -981,8 +1040,7 @@ mod tests {
 
     #[test]
     fn summary_cap_overrides_extras_and_cannot_add_tools() {
-        let cfg: ProviderConfig = toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nmax_completion_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'").unwrap();
-        let p = OpenAiCompat::from_config(&cfg).unwrap();
+        let config = "base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'";
         let req = ModelRequest {
             reasoning_effort: None,
             max_output_tokens: Some(1024),
@@ -991,11 +1049,22 @@ mod tests {
             require_tool_call: false,
             max_response_bytes: 32768,
         };
-        let body = p.build_body(&req).unwrap();
-        assert_eq!(body["max_tokens"], 512);
-        assert_eq!(body["n"], 1);
-        for key in ["tools", "tool_choice", "functions", "max_completion_tokens"] {
-            assert!(body.get(key).is_none(), "{key}");
+        for (suffix, expected_key, absent_key) in [
+            ("", "max_tokens", "max_completion_tokens"),
+            (
+                "\nmax_completion_tokens = 9999",
+                "max_completion_tokens",
+                "max_tokens",
+            ),
+        ] {
+            let cfg: ProviderConfig = toml::from_str(&format!("{config}{suffix}")).unwrap();
+            let p = OpenAiCompat::from_config(&cfg).unwrap();
+            let body = p.build_body(&req).unwrap();
+            assert_eq!(body[expected_key], 512);
+            assert_eq!(body["n"], 1);
+            for key in ["tools", "tool_choice", "functions", absent_key] {
+                assert!(body.get(key).is_none(), "{key}");
+            }
         }
     }
 

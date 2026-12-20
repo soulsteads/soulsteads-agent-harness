@@ -10,6 +10,7 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod approval_shadow;
 pub mod beneath;
 pub mod config;
 pub mod engine;
@@ -17,15 +18,19 @@ pub mod error;
 pub mod events;
 pub mod followup;
 pub mod goal;
+pub mod goal_worker;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
 pub mod interactive;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
+#[cfg(target_os = "linux")]
+pub mod process_lifetime;
 pub mod provider;
 pub mod reasoning;
 #[cfg(target_os = "linux")]
@@ -89,6 +94,18 @@ pub fn effective_mcp_configs(
                     c.ca_file = Some(loaded.config_dir.join(ca));
                 }
             }
+            if let Some(oauth) = &mut c.oauth_slot {
+                for path in [
+                    &mut oauth.home,
+                    &mut oauth.pins,
+                    &mut oauth.key_file,
+                    &mut oauth.issuer_credential,
+                ] {
+                    if !path.is_absolute() {
+                        *path = loaded.config_dir.join(&*path);
+                    }
+                }
+            }
             if c.transport == config::McpTransport::Stdio {
                 c.cwd = Some(match (&c.cwd, workspace) {
                     (Some(p), _) if p.is_absolute() => p.clone(),
@@ -115,8 +132,44 @@ pub async fn connect_mcp(
             "[trusted_launch] MCP connections are unavailable".into(),
         ));
     }
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && (!client.is_empty() || workspace.is_some())
+    {
+        return Err(HarnessError::Config(
+            "OAuth session does not admit client-supplied servers or workspaces".into(),
+        ));
+    }
     let cfgs = effective_mcp_configs(loaded, client, workspace);
     mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
+}
+
+/// Connect the one operator-pinned stdio Workboard server for a supervised CLI
+/// goal. The server dies with its native Harness owner, including on SIGKILL.
+#[cfg(target_os = "linux")]
+pub async fn connect_supervised_workboard(
+    loaded: &config::Loaded,
+    workspace: Option<&Path>,
+    executable: &std::fs::File,
+    database_identity: (u64, u64),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    use std::os::fd::AsRawFd;
+    let mut cfgs = effective_mcp_configs(loaded, &[], workspace);
+    if let [cfg] = cfgs.as_mut_slice() {
+        // Keep the configured identity in the Engine. Exec the exact verified
+        // native binary even if an installer replaces the path during startup.
+        cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+    }
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
 }
 
 /// Resolve a client-supplied directory to a workspace the operator's config
@@ -210,9 +263,17 @@ fn build_engine_from(
         }
         launch.admit(home)?;
     }
+    let local_goal = matches!(cfg.goal, Some(goal::GoalConfig::LocalArtifact(_)));
+    if local_goal && (opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some())
+    {
+        return Err(HarnessError::Config(
+            "local [goal] does not admit workspace overrides or client MCP".into(),
+        ));
+    }
     let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
         (Some(ws), false) => {
             let ws = tools::Workspace::new(
@@ -236,6 +297,16 @@ fn build_engine_from(
             }
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
+            if local_goal {
+                let config_path = loaded.config_file.canonicalize()?;
+                if config_path.starts_with(ws.root()) || workspace_overlaps_home(ws.root(), home) {
+                    return Err(HarnessError::Config(
+                        "local goal config and session home must be outside its workspace".into(),
+                    ));
+                }
+                goal_workspace = Some(ws.clone());
+            }
+
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
@@ -375,13 +446,28 @@ fn build_engine_from(
             tool_names.push(j.identity());
         }
     }
-    // The MCP server configuration identities are part of the pinned grants.
-    tool_names.extend(
-        cfg.mcp_servers
-            .iter()
-            .chain(opts.client_mcp.iter())
-            .map(|c| c.identity()),
-    );
+    // Preserve static and stdio identities. For OAuth, compare the same
+    // resolved configuration used to connect, then pin that connection's
+    // verified semantic authority (not a second read of mutable pin files).
+    let raw_mcp = cfg.mcp_servers.iter().chain(opts.client_mcp.iter());
+    if cfg
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+    {
+        let resolved = effective_mcp_configs(loaded, &opts.client_mcp, ws_path.as_deref());
+        tool_names.extend(raw_mcp.zip(resolved.iter()).map(|(raw, effective)| {
+            if raw.oauth_slot.is_some() {
+                opts.mcp
+                    .as_ref()
+                    .map_or_else(|| effective.identity(), |h| h.grant_identity(effective))
+            } else {
+                raw.identity()
+            }
+        }));
+    } else {
+        tool_names.extend(raw_mcp.map(|server| server.identity()));
+    }
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         tool_names.push(format!("delegation:{}", d.identity()));
     }
@@ -393,7 +479,7 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
-    tool_names.extend(cfg.goal.as_ref().map(goal::WorkboardGoalConfig::identity));
+    tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
@@ -467,7 +553,25 @@ fn build_engine_from(
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }
+    if local_goal
+        && policy
+            .granted_tools
+            .iter()
+            .any(|name| !goal::local_goal_file_tool(name))
+    {
+        return Err(HarnessError::Config(
+            "local [goal] requires only scoped file tools in the effective tool policy".into(),
+        ));
+    }
+    let goal = cfg
+        .goal
+        .clone()
+        .map(|config| {
+            goal::GoalVerifier::new(config, goal_workspace, &cfg.mcp_servers, ws_path.as_deref())
+        })
+        .transpose()?;
     Ok(Engine {
+        goal_reviewer: engine::goal_reviewer::Reviewer::from_config(cfg),
         session_identity_model: None,
         jobs: job_runner,
         delegation,
@@ -492,7 +596,7 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal,
         before_stop: cfg
             .hooks
             .before_stop

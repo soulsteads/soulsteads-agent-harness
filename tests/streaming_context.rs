@@ -189,6 +189,116 @@ async fn opted_in_stream_recovery_retries_the_model_not_its_partial_tools() {
         Event::ProviderStreamRetry { failed_request_ordinal: 1, stage } if stage == "stream_incomplete")));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_refusal_is_terminal_at_stream_eof_with_retry_enabled() {
+    assert_interrupted_refusal_is_terminal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_refusal_is_terminal_on_stream_read_error_with_retry_enabled() {
+    assert_interrupted_refusal_is_terminal(true).await;
+}
+
+async fn assert_interrupted_refusal_is_terminal(truncated_http: bool) {
+    const CONTENT: &str = "private interrupted answer";
+    const REFUSAL: &str = "private interrupted refusal";
+    const PAYLOAD: &str = "private interrupted payload";
+    let dir = tempfile::tempdir().unwrap();
+    let content = chunk(json!({"content":CONTENT}), None);
+    let args = json!({"path":"withheld.txt","content":PAYLOAD}).to_string();
+    let refusal = chunk(
+        json!({
+            "refusal": REFUSAL,
+            "tool_calls": [{"index":0,"id":"withheld","function":{"name":"write_file","arguments":args}}],
+        }),
+        None,
+    );
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":29,"completion_tokens":11}});
+    // The selected choice's refusal and usage are complete events, with no
+    // finish_reason or [DONE]. The second response makes a replay observable.
+    let steps = vec![
+        ok(format!(
+            "data: {content}\n\ndata: {refusal}\n\ndata: {usage}\n\n"
+        )),
+        ok(sse(&[chunk(
+            json!({"content":"unexpected retry answer"}),
+            Some("stop"),
+        )])),
+    ];
+    let srv = if truncated_http {
+        start_with_truncated_first_response(steps).await
+    } else {
+        start(steps).await
+    };
+    let mut s = Setup::new(dir.path(), &srv.url);
+    s.provider_extra = "stream = true";
+    s.limits = "retry_interrupted_stream = true\nmax_turns = 3";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .env_clear()
+        .env("HOME", s.home())
+        .arg("--config")
+        .arg(s.config_path())
+        .arg("--home")
+        .arg(s.home())
+        .args(["run", "Check the local fixture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "observed refusal was retried: {stdout}{stderr}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0]).unwrap()["stream"],
+        true
+    );
+    assert_eq!(out.status.code(), Some(3), "{stdout}{stderr}");
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    assert!(!events.iter().any(|e| matches!(
+        e["type"].as_str(),
+        Some("assistant_delta" | "assistant_message" | "provider_stream_retry" | "tool_attempt")
+    )));
+    let end = events.iter().find(|e| e["type"] == "run_finished").unwrap();
+    assert_eq!(end["status"], "failed");
+    assert!(end["final_text"].is_null());
+    let diagnostic = &end["provider_failure"];
+    assert_eq!(diagnostic["request_ordinal"], 1);
+    assert_eq!(diagnostic["kind"], "response_refusal");
+    assert_eq!(diagnostic["stage"], "response_validation");
+    assert_eq!(diagnostic["http_status"], 200);
+    assert_eq!(diagnostic["served_model"], "fake-served");
+    assert_eq!(diagnostic["stream_requested"], true);
+    assert!(!s.workspace().join("withheld.txt").exists());
+    let raw = std::fs::read_to_string(s.session_path(end["session_id"].as_str().unwrap())).unwrap();
+    for marker in [CONTENT, REFUSAL, PAYLOAD] {
+        assert!(!stdout.contains(marker) && !stderr.contains(marker) && !raw.contains(marker));
+    }
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    assert!(!records.iter().any(|r| matches!(
+        r["kind"].as_str(),
+        Some("tool_attempt" | "assistant_message")
+    )));
+    let usages: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    let [usage] = usages.as_slice() else {
+        panic!("expected exactly one usage record")
+    };
+    assert_eq!(usage["ordinal"], 1);
+    assert_eq!(usage["prompt_tokens"], 29);
+    assert_eq!(usage["completion_tokens"], 11);
+}
+
 #[tokio::test]
 async fn opted_in_recovery_is_bounded_and_does_not_retry_http_errors() {
     let interrupted = || {
@@ -909,6 +1019,168 @@ async fn context_preview_keeps_the_runs_resume_gates() {
     );
     assert_eq!(std::fs::read(&jp).unwrap(), before);
     assert!(srv.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_preview_explains_the_model_budget_without_a_provider_request() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![]).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = r#"
+max_context_bytes = 16000
+[limits.model_context]
+model = "fake-model"
+window_tokens = 5120
+reserve_output_tokens = 1024
+"#;
+    let small = preview(&s, "Check the repository.", None, &[]).unwrap();
+    let window = small.model_window.unwrap();
+    assert_eq!(window.input_budget_tokens, 4096);
+    assert!(window.estimated_schema_tokens > 0);
+    assert_eq!(
+        window.estimated_input_tokens,
+        small.after_bytes + window.estimated_schema_tokens + window.estimated_framing_tokens
+    );
+    assert!(!window.exceeds_estimated_budget);
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(s.config_path())
+            .arg("--home")
+            .arg(s.home())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&cli(&[
+        "context",
+        "preview",
+        "--format",
+        "json",
+        "Check the repository.",
+    ]))
+    .unwrap();
+    assert_eq!(
+        json["model_window"]["estimated_input_tokens"],
+        window.estimated_input_tokens
+    );
+    let text = cli(&["context", "preview", "Check the repository."]);
+    assert!(text.contains(&format!(
+        "~{} of 4096 input tokens",
+        window.estimated_input_tokens
+    )));
+    let large = preview(&s, &"x".repeat(5000), None, &[]).unwrap();
+    assert_eq!(
+        large.verdict, "fits",
+        "byte admission is not a token estimate"
+    );
+    assert!(large.model_window.unwrap().exceeds_estimated_budget);
+    s.model = "different-model";
+    let unmatched = preview(&s, "Check the repository.", None, &[]).unwrap();
+    assert!(unmatched.model_window.is_none());
+    assert!(srv.requests.lock().unwrap().is_empty());
+    assert!(!s.home().join("agents").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_reserve_keeps_a_stricter_operator_cap_and_working_tool_choice() {
+    let read = ok(calls_body(&[(
+        "read",
+        "read_file",
+        r#"{"path":"fixture.txt"}"#,
+    )]));
+    let server = start(vec![read, ok(text_body("done"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Setup::new(dir.path(), &server.url);
+    s.limits = r#"[limits.model_context]
+model = "fake-model"
+window_tokens = 8192
+reserve_output_tokens = 48
+"#;
+    s.provider_extra = "max_tokens = 80";
+    s.extra_toml = r#"[provider.extra_body]
+max_tokens = 24
+tool_choice = "required"
+parallel_tool_calls = false
+"#;
+    std::fs::write(s.workspace().join("fixture.txt"), "scoped fixture").unwrap();
+    let config = s.config_path();
+    let home = s.home();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(config)
+            .arg("--home")
+            .arg(home)
+            .args(["run", "Read the scoped fixture"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let wire = server.requests.lock().unwrap();
+    assert_eq!(wire.len(), 2);
+    for raw in wire.iter() {
+        let req: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(req["max_tokens"], 24);
+        assert_eq!(req["tool_choice"], "required");
+        assert_eq!(req["parallel_tool_calls"], false);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_reserve_preserves_the_selected_cap_without_working_tools() {
+    let server = start(vec![ok(text_body("done"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    setup.limits = r#"[limits.model_context]
+model = "fake-model"
+window_tokens = 8192
+reserve_output_tokens = 48
+"#;
+    setup.provider_extra = "max_tokens = 80";
+    setup.extra_toml = r#"[provider.extra_body]
+max_tokens = 24
+max_completion_tokens = 64
+tool_choice = "required"
+parallel_tool_calls = false
+functions = []
+function_call = "auto"
+n = 3
+"#;
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(setup.config_path())
+        .arg("--home")
+        .arg(setup.home())
+        .args(["run", "Respond with done."])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(body["max_completion_tokens"], 24, "{body}");
+    assert_eq!(body["n"], 1);
+    for absent in [
+        "max_tokens",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+    ] {
+        assert!(body.get(absent).is_none(), "{body}");
+    }
 }
 
 #[tokio::test]

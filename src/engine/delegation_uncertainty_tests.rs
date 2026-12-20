@@ -74,6 +74,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         skills: None,
         before_stop: None,
         goal: None,
+        goal_reviewer: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
@@ -94,6 +95,8 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         .unwrap();
     Ctx {
         goal_progress: None,
+        acp_cancellation: None,
+        goal_view: None,
         child: None,
         jobs: None,
         budget: None,
