@@ -1,3 +1,4 @@
+mod goal_follow;
 mod operator_watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -27,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 fn human_goal_status(
     session: &str,
     goal: &soulsteads_harness::journal::goals::Progress,
-    last_readback: Option<u128>,
+    last_check: Option<u128>,
     reviewer_observed_at: Option<u128>,
     recorded_open_run: bool,
 ) -> String {
@@ -41,7 +42,7 @@ fn human_goal_status(
     };
     let reason = match goal.reason {
         Some(Reason::IndependentReview) => "independent review is pending",
-        Some(Reason::ReviewerPending) => "the A2A reviewer is still working",
+        Some(Reason::ReviewerPending) => "waiting on the A2A reviewer",
         Some(Reason::ReviewerChanged) => "the original A2A reviewer binding could not be confirmed",
         Some(Reason::ReviewerStopped) => "the A2A reviewer stopped without completing the review",
         Some(Reason::ReviewerReadbackUnavailable) => {
@@ -58,18 +59,13 @@ fn human_goal_status(
         Some(Reason::ExecutionStopped) => "execution stopped",
         None => "no stop reason recorded",
     };
-    let readback = last_readback.map_or_else(
+    let check = last_check.map_or_else(
         || "none recorded".into(),
         |ms| {
             let ago = soulsteads_harness::events::now_ms().saturating_sub(ms) / 1000;
             format!("{ago}s ago (Unix ms {ms})")
         },
     );
-    let readback_label = if goal.disposition == Disposition::Verified {
-        "Verified readback"
-    } else {
-        "Last recorded readback (not proof of completion)"
-    };
     let cancellation = if goal.disposition == Disposition::Verified {
         "unavailable: already verified"
     } else if goal.disposition == Disposition::Cancelled {
@@ -79,22 +75,21 @@ fn human_goal_status(
     } else {
         "eligible if inactive; cancel-goal checks the writer lock"
     };
-    let reviewer_readback = if goal.reviewer.is_some() {
-        let observed = reviewer_observed_at
-            .map_or_else(|| "none recorded".into(), |ms| format!("Unix ms {ms}"));
+    let reviewer_readback = goal.reviewer.as_ref().map_or_else(String::new, |reviewer| {
+        let observed = match (reviewer.last_state.as_deref(), reviewer_observed_at) {
+            (Some(state), Some(ms)) => format!("{state} at Unix ms {ms}"),
+            _ => "none recorded".into(),
+        };
         format!("\nLast exact A2A reviewer observation (not Workboard approval): {observed}.")
-    } else {
-        String::new()
-    };
+    });
     format!(
-        "Goal {} (session {}, revision {})\n{}: {}.\n{}: {}.{reviewer_readback}\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        "Goal {} (session {}, revision {})\n{}. Stored goal reason: {}.\nLast recorded check (may not have reached Workboard): {}.{reviewer_readback}\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
         terminal_safe(&goal.binding.goal_id, false),
         terminal_safe(session, false),
         goal.revision,
         disposition,
         reason,
-        readback_label,
-        readback,
+        check,
         goal.binding.max_requests.saturating_sub(goal.requests_reserved),
         goal.binding.max_tools.saturating_sub(goal.tools_reserved),
         cancellation,
@@ -242,6 +237,9 @@ enum Cmd {
     /// Serve the Agent Client Protocol (ACP) over stdio. stdout carries protocol
     /// frames only; logs go to stderr.
     Acp,
+    /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
+    /// Requires the opt-in adapter described in docs/EDITORS.md.
+    Neovim,
     /// Serve an A2A agent or read a known task from a configured loopback peer.
     A2a {
         #[command(subcommand)]
@@ -259,6 +257,17 @@ enum Cmd {
     },
     /// Cancel one inactive durable goal from this agent's local state.
     CancelGoal { session: String, goal: String },
+    /// Keep one existing waiting Workboard goal in the foreground.
+    GoalFollow {
+        /// Exact existing durable session for this agent.
+        session: String,
+        /// Stop waiting after this many seconds or the original goal deadline.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+        /// Optional continuation instruction supplied before waiting starts.
+        #[arg(long)]
+        task: Option<String>,
+    },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -538,6 +547,49 @@ fn default_home() -> PathBuf {
         .join(".local/share/soulsteads-harness")
 }
 
+fn launch_neovim(
+    loaded: &soulsteads_harness::config::Loaded,
+    config: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<(), HarnessError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let caller_dir = std::env::current_dir()?;
+    let requested = match &loaded.config.grants.workspace {
+        Some(workspace) => workspace.clone(),
+        None => caller_dir.clone(),
+    };
+    let workspace = permitted_workspace(loaded, &requested)?;
+    // Same PATH order as a normal editor launch, but never search relative to
+    // the workspace we are about to enter instead of the invoking directory.
+    let path = std::env::var_os("PATH");
+    let editor = path
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| caller_dir.join(dir).join("nvim"))
+        .find(|path| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access reads a live, NUL-terminated C string.
+            path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        })
+        .ok_or_else(|| HarnessError::Io("could not start Neovim: nvim not found on PATH".into()))?;
+    // Resolve relative inputs before the editor changes to the project directory.
+    let error = std::process::Command::new(editor)
+        .args(["-c", "CodeCompanionChat adapter=nativeHarness"])
+        .current_dir(workspace)
+        .env("SOULSTEADS_HARNESS_BIN", std::env::current_exe()?)
+        .env("SOULSTEADS_HARNESS_CONFIG", std::path::absolute(config)?)
+        .env("SOULSTEADS_HARNESS_HOME", std::path::absolute(home)?)
+        .exec();
+    Err(HarnessError::Io(format!(
+        "could not start Neovim (nvim on PATH): {error}"
+    )))
+}
+
 fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     let line = e.to_json().to_string();
     if jsonl {
@@ -688,6 +740,7 @@ async fn main() -> ExitCode {
             format: Format::Text,
             ..
         } | Cmd::Acp
+            | Cmd::Neovim
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
@@ -941,6 +994,10 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
         },
+        Cmd::Neovim => match launch_neovim(&loaded, &cfg_path, &home) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e, false),
+        },
         Cmd::A2a {
             cmd: A2aCmd::Receipts { session },
         } => {
@@ -1137,6 +1194,14 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::GoalFollow {
+            session,
+            wait_seconds,
+            task,
+        } => match goal_follow::run(&cfg_path, &home, session, wait_seconds, task).await {
+            Ok(status) => ExitCode::from(exit_code(status)),
+            Err(error) => fail(&error, true),
+        },
         Cmd::CancelGoal { session, goal } => {
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             match soulsteads_harness::journal::goals::cancel_inactive(&store, &session, &goal) {

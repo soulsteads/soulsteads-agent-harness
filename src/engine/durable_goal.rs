@@ -1,7 +1,7 @@
 //! Goal admission and accounting under the existing Engine's session writer.
 //! No job scheduling or effect recovery is done here.
 
-use super::{pre_check, stop_reason, stop_status, Ctx, Engine, RunOutcome, RunStatus};
+use super::{pre_check, stop_reason, stop_status, Ctx, Engine, RunOutcome, RunStatus, Stop};
 use crate::error::HarnessError;
 use crate::goal::{GoalDecision, GoalState};
 use crate::instructions::sha256_hex;
@@ -108,24 +108,17 @@ pub(super) fn resuming_has_unknown_effect(state: &SessionState) -> bool {
         || state.pending_check.is_some()
 }
 
-/// An explicit resume is a bounded readback, not an inference wakeup. A
-/// terminal goal answers from its own metadata and is never restarted.
-pub(super) async fn preflight(
-    engine: &Engine,
-    ctx: &mut Ctx<'_>,
-    state: &SessionState,
-    verifier_state: &mut GoalState,
-    task: &mut String,
-    cancel: &CancellationToken,
-    deadline: Instant,
-) -> Result<Option<RunOutcome>, HarnessError> {
-    let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
-        return Ok(None);
-    };
-    let session_id = ctx.session_id.clone();
-    let paused = |status, reason: String| RunOutcome {
-        session_id: session_id.clone(),
-        // No new run was admitted and no run lifecycle event was published.
+pub(super) struct PreflightControl<'a> {
+    pub cancel: &'a CancellationToken,
+    pub deadline: Instant,
+    /// Before admission, a signal ends the foreground wait, not the goal.
+    pub foreground_follow: bool,
+}
+
+pub(super) fn not_admitted(session_id: &str, status: RunStatus, reason: String) -> RunOutcome {
+    RunOutcome {
+        session_id: session_id.to_owned(),
+        // No run was admitted; don't invent a run identity for the readback.
         run_id: String::new(),
         status,
         reason: Some(reason),
@@ -133,14 +126,40 @@ pub(super) async fn preflight(
         turns: 0,
         tool_calls: 0,
         error: None,
+    }
+}
+
+/// A resume must pass bounded Workboard readback before admitting any run.
+/// A terminal goal answers from its own metadata and is never restarted.
+pub(super) async fn preflight(
+    engine: &Engine,
+    ctx: &mut Ctx<'_>,
+    state: &SessionState,
+    verifier_state: &mut GoalState,
+    task: &mut String,
+    PreflightControl {
+        cancel,
+        deadline,
+        foreground_follow,
+    }: PreflightControl<'_>,
+) -> Result<Option<RunOutcome>, HarnessError> {
+    let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
+        return Ok(None);
     };
+    let session_id = ctx.session_id.clone();
+    let paused = |status, reason| not_admitted(&session_id, status, reason);
     let disposition = current.disposition;
+    let cancel_goal = !foreground_follow && !disposition.terminal();
     if disposition == Disposition::Cancelled || cancel.is_cancelled() {
-        let result = paused(RunStatus::Cancelled, "goal_cancelled".into());
-        if disposition != Disposition::Verified {
+        if cancel_goal {
             transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
         }
-        return Ok(Some(result));
+        let reason = if foreground_follow {
+            stop_reason(Stop::Cancelled)
+        } else {
+            "goal_cancelled".into()
+        };
+        return Ok(Some(paused(RunStatus::Cancelled, reason)));
     }
     if resuming_has_unknown_effect(state) {
         let result = paused(
@@ -171,7 +190,7 @@ pub(super) async fn preflight(
         super::goal_reviewer::Gate::Stopped(stop) => {
             let status = stop_status(stop);
             let result = paused(status, stop_reason(stop));
-            if status == RunStatus::Cancelled {
+            if status == RunStatus::Cancelled && cancel_goal {
                 transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
             }
             return Ok(Some(result));
@@ -187,34 +206,23 @@ pub(super) async fn preflight(
             observation: verifier_state.clone(),
         })?;
     }
-    // Use the exact session identity in the returned status, even when no new
-    // run is admitted. Do not invent a run ID for the read-only check.
-    let status = |status, reason: String| RunOutcome {
-        session_id: session_id.clone(),
-        run_id: String::new(),
-        status,
-        reason: Some(reason),
-        final_text: None,
-        turns: 0,
-        tool_calls: 0,
-        error: None,
-    };
     Ok(match decision {
         Ok(GoalDecision::Finish) => {
             if !disposition.terminal() {
                 transition(ctx, Disposition::Verified, Some(Reason::Verified))?;
             }
-            Some(status(RunStatus::Completed, "goal_verified".into()))
+            Some(paused(RunStatus::Completed, "goal_verified".into()))
         }
-        Ok(GoalDecision::Continue { .. }) if disposition == Disposition::Verified => Some(status(
+        Ok(GoalDecision::Continue { .. }) if disposition == Disposition::Verified => Some(paused(
             RunStatus::Blocked,
             "completed goal no longer verifies; start a new goal".into(),
         )),
         Ok(GoalDecision::Continue { next_step }) => {
-            // Check once here; the run has its own durable reservation before
-            // the first model call. A repeated wake while still waiting never
-            // reaches request admission.
-            transition(ctx, Disposition::Runnable, None)?;
+            // A foreground readback may confirm work without admitting it.
+            // Its goal becomes runnable only with the durable turn admission.
+            if !foreground_follow {
+                transition(ctx, Disposition::Runnable, None)?;
+            }
             task.push_str(
                 "
 
@@ -238,14 +246,14 @@ pub(super) async fn preflight(
                     Some(Reason::classify(&reason)),
                 )?;
             }
-            Some(status(RunStatus::Blocked, reason))
+            Some(paused(RunStatus::Blocked, reason))
         }
         Err(stop) => {
             let next_status = stop_status(stop);
-            if next_status == RunStatus::Cancelled && !disposition.terminal() {
+            if next_status == RunStatus::Cancelled && cancel_goal {
                 transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
             }
-            Some(status(next_status, stop_reason(stop)))
+            Some(paused(next_status, stop_reason(stop)))
         }
     })
 }
