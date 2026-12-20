@@ -541,10 +541,9 @@ struct PartialCall {
     arguments: String,
 }
 
-/// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
-/// arrive; the complete message is returned only after choice zero reports a
-/// `finish_reason` and the stream reaches `[DONE]` or clean EOF. Partially
-/// received tool calls are never executed.
+/// Read an SSE chat-completion stream. Text fragments go to `on_text` only
+/// after validating the selected choice's finish and reaching `[DONE]` or
+/// clean EOF. Partially received tool calls are never executed.
 async fn read_sse_response(
     resp: reqwest::Response,
     max_response_bytes: usize,
@@ -760,17 +759,11 @@ async fn read_sse_inner(
         }
         Ok(false)
     };
-    'read: loop {
+    let read_error = loop {
         let chunk = match resp.chunk().await {
             Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
-                return Err(HarnessError::provider_at(
-                    "stream_read",
-                    "transport",
-                    transport_detail("reading the response stream failed", &e),
-                ))
-            }
+            Ok(None) => break None,
+            Err(e) => break Some(e),
         };
         total += chunk.len();
         if total > max_response_bytes {
@@ -785,8 +778,22 @@ async fn read_sse_inner(
             continue;
         }
         if dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle)? {
-            break 'read;
+            break None;
         }
+    };
+    // A decoded refusal is terminal even if the stream disconnects before
+    // its normal finish. Do not let a transport error make it retryable.
+    if let Some(error) =
+        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
+    {
+        return Err(error);
+    }
+    if let Some(e) = read_error {
+        return Err(HarnessError::provider_at(
+            "stream_read",
+            "transport",
+            transport_detail("reading the response stream failed", &e),
+        ));
     }
     if finish.is_none() {
         return Err(HarnessError::provider_at(
@@ -794,11 +801,6 @@ async fn read_sse_inner(
             "transport",
             "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
-    }
-    if let Some(error) =
-        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
-    {
-        return Err(error);
     }
     let mut tool_calls = vec![];
     for (i, pc) in calls.into_values().enumerate() {

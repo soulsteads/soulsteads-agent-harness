@@ -2,7 +2,7 @@
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
-**[Install from source](#install-from-source) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
+**[Install from source](#install-from-source) · [Use in Neovim](docs/EDITORS.md) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
@@ -27,6 +27,14 @@ Soulsteads Harness runs model sessions in a local workspace using explicitly gra
 ## Try it
 
 Start with the [read-only task example](#run-a-read-only-task). It creates a disposable project and demonstrates a bounded task before you configure a real workspace. For a safe orientation without running a session, use `soulsteads-harness --help`.
+
+### Neovim
+
+Follow the [one-time CodeCompanion setup](docs/EDITORS.md), then open a Harness chat:
+
+```sh
+soulsteads-harness --config ./agent.toml --home ./state neovim
+```
 
 ## Guides
 
@@ -158,11 +166,20 @@ mutating task or responding to a journal error.
 To start a new conversation from an earlier turn without rerunning tools or
 rewinding files, see [Fork a conversation](docs/conversation-forks.md).
 
+For a session with a durable goal, inspect its recorded decisions, remaining
+budget and verification in the terminal or export a private local browser
+report. [Inspect a durable goal](docs/OPERATIONS.md#inspect-a-durable-goal)
+
+After unexpected process loss during a receipt-backed Workboard review, reopen
+the original session with `chat --session SESSION_ID` and enter `/retry`.
+Harness checks the current review before doing more work. [Retry a Workboard goal](docs/OPERATIONS.md#retry-a-workboard-goal)
+
 ## Operator guides
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Tools, recovery, approvals, context and usage](docs/OPERATIONS.md)
 - [ACP, MCP, A2A and Agent Skills](docs/PROTOCOLS.md) and [Neovim setup](docs/EDITORS.md)
+- [Run an authenticated ACP WebSocket listener](docs/OPERATIONS.md#serve-acp-over-websocket)
 - [Installable MCP plugins](docs/PROTOCOLS.md#installable-mcp-plugins)
 - [Owned child tasks](docs/DELEGATION.md), [session evidence](docs/SESSION_EVIDENCE.md), and
   [read-only pinned web retrieval](docs/PINNED_WEB.md)

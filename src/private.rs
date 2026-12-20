@@ -142,6 +142,11 @@ pub fn open_append(home: &Path, path: &Path) -> io::Result<File> {
     open(home, path, libc::O_WRONLY | libc::O_APPEND)
 }
 
+/// Open an existing file to verify and then append through the same descriptor.
+pub(crate) fn open_read_append(home: &Path, path: &Path) -> io::Result<File> {
+    open(home, path, libc::O_RDWR | libc::O_APPEND)
+}
+
 /// Open an existing file for writing (never follows a symlink).
 pub fn open_write(home: &Path, path: &Path) -> io::Result<File> {
     open(home, path, libc::O_WRONLY)

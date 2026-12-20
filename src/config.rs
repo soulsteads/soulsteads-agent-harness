@@ -66,6 +66,10 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -585,7 +589,7 @@ pub struct A2aConfig {
     /// Open SSE streams at once.
     pub max_streams: usize,
     /// Seconds a request may take to arrive, and a blocking `SendMessage` may
-    /// wait for a terminal result before signaling a blocking wait timeout.
+    /// wait before it answers with the still-working task.
     pub request_timeout_secs: u64,
 }
 
@@ -834,9 +838,8 @@ pub struct McpServerConfig {
     /// The startup catalog remains the maximum set offered to this model.
     #[serde(default)]
     pub refresh_before_call: bool,
-    /// Offer a compact selector instead of all admitted schemas on the model wire.
-    #[serde(default)]
-    pub defer_tools: bool,
+    /// Offer schemas on demand. An explicit false opts into eager exposure.
+    pub defer_tools: Option<bool>,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -846,6 +849,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(crate) fn defers_tools(&self) -> bool {
+        self.defer_tools.unwrap_or(true)
+    }
+
     pub fn validate(&self) -> Result<(), HarnessError> {
         let bad = |m: String| HarnessError::mcp(&self.name, "mcp_invalid_config", m);
         let n = &self.name;
@@ -971,7 +978,7 @@ impl McpServerConfig {
         if self.skills {
             canon["skills"] = serde_json::json!(true);
         }
-        if self.defer_tools {
+        if self.defer_tools == Some(true) {
             canon["defer_tools"] = serde_json::json!(true);
         }
         if self.refresh_before_call {
@@ -1154,8 +1161,6 @@ pub struct ProviderConfig {
     /// Responses releases its output after validating the completed event.
     /// Default false.
     pub stream: Option<bool>,
-    /// Opt in to same-run, in-memory Responses encrypted tool continuation.
-    pub responses_encrypted_replay: Option<bool>,
     /// Declare that the configured model accepts inline image content in user
     /// messages. Never probed: a wrong claim
     /// surfaces as the server's own error, with no retry and no fallback.
@@ -1187,8 +1192,6 @@ pub struct Limits {
     /// Allow one retry of an interrupted model stream per uncapped standalone run.
     pub retry_interrupted_stream: bool,
     pub max_tool_calls: u32,
-    /// Permit an explicit exact-run cancellation request from the private local state owner.
-    pub local_run_control: bool,
     pub max_model_response_bytes: usize,
     pub tool_output_max_bytes: usize,
     pub max_write_bytes: usize,
@@ -1201,7 +1204,10 @@ pub struct Limits {
     /// Seconds one MCP `tools/call` may take before it is abandoned as an
     /// unknown-effect attempt.
     pub mcp_call_timeout_secs: u64,
+    /// Maximum admitted tools per server. Admission considers the initial
+    /// pages through the first page that brings the advertised count over it.
     pub mcp_max_tools_per_server: usize,
+    /// Maximum pages in one MCP catalog scan, including guard verification.
     pub mcp_max_list_pages: usize,
     pub mcp_max_description_bytes: usize,
     pub mcp_max_schema_bytes: usize,
@@ -1240,8 +1246,6 @@ pub struct Limits {
     /// With `max_context_bytes` set it must be smaller, so compaction happens
     /// before the request is refused. See README, "Automatic compaction".
     pub auto_compact_bytes: usize,
-    /// Optional model-pinned context estimate for automatic checkpointing.
-    pub model_context: Option<ModelContext>,
     /// Opt-in ceiling on provider-reported tokens (prompt + completion) for a
     /// whole SESSION, summed from its journal across every run, restart, the
     /// `before_stop` checker, compaction and delegation children. Checked
@@ -1260,24 +1264,6 @@ pub struct Limits {
     pub max_images_per_message: usize,
 }
 
-/// Operator-declared window for one exact configured model. Not provider telemetry.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelContext {
-    pub model: String,
-    pub window_tokens: usize,
-    pub reserve_output_tokens: u32,
-}
-
-impl ModelContext {
-    pub(crate) fn input_budget(&self, model: &str) -> Option<usize> {
-        (self.model == model).then(|| {
-            self.window_tokens
-                .saturating_sub(self.reserve_output_tokens as usize)
-        })
-    }
-}
-
 impl Limits {
     pub(crate) fn turn_limit_reached(&self, turns: u32) -> bool {
         self.max_turns != 0 && turns >= self.max_turns
@@ -1290,7 +1276,6 @@ impl Default for Limits {
             max_turns: 16,
             retry_interrupted_stream: false,
             max_tool_calls: 64,
-            local_run_control: false,
             max_model_response_bytes: 1 << 20,
             tool_output_max_bytes: 32 * 1024,
             max_write_bytes: 1 << 20,
@@ -1314,7 +1299,6 @@ impl Default for Limits {
             // unless the operator opts in (recommended: 393216).
             max_context_bytes: 0,
             auto_compact_bytes: 0,
-            model_context: None,
             max_session_tokens: 0,
             max_image_bytes: crate::image::DEFAULT_MAX_IMAGE_BYTES,
             max_images_per_message: crate::image::DEFAULT_MAX_IMAGES_PER_MESSAGE,
@@ -1340,9 +1324,14 @@ pub struct Grants {
 pub struct Loaded {
     pub config: Config,
     pub config_dir: PathBuf,
+    /// Digest of the bytes parsed by this load, used to pin a supervised invocation.
+    pub config_sha256: String,
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
+    /// In-memory identity of the exact config bytes loaded from one descriptor.
+    /// Never written to a journal, where its inputs could include credentials.
+    pub source_sha256: String,
 }
 
 impl Config {
@@ -1405,7 +1394,9 @@ impl Config {
         Ok(Loaded {
             config,
             config_dir: dir,
+            config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
+            source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
         })
     }
 
@@ -1552,20 +1543,6 @@ impl Config {
                 "limits.auto_compact_bytes must be 0 (off) or at least 4096, and below max_context_bytes when that is set".into(),
             ));
         }
-        if let Some(context) = &l.model_context {
-            if context.model.trim().is_empty()
-                || context.reserve_output_tokens == 0
-                || context.window_tokens > 16_000_000
-                || context
-                    .window_tokens
-                    .saturating_sub(context.reserve_output_tokens as usize)
-                    < 4096
-            {
-                return Err(HarnessError::Config(
-                    "limits.model_context requires a model, a positive output reserve, and at least 4096 input tokens in a window of at most 16000000".into(),
-                ));
-            }
-        }
         if !(crate::image::MIN_MAX_IMAGE_BYTES..=crate::image::MAX_MAX_IMAGE_BYTES)
             .contains(&l.max_image_bytes)
             || !(1..=crate::image::MAX_MAX_IMAGES).contains(&l.max_images_per_message)
@@ -1585,6 +1562,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()
@@ -1669,14 +1657,7 @@ impl Config {
 impl ProviderConfig {
     pub(crate) fn kind(&self) -> Result<ProviderKind, HarnessError> {
         match self.kind.as_deref() {
-            None | Some("openai-compat") => {
-                if self.responses_encrypted_replay == Some(true) {
-                    return Err(HarnessError::Unsupported(
-                        "provider.responses_encrypted_replay requires openai-responses".into(),
-                    ));
-                }
-                Ok(ProviderKind::ChatCompletions)
-            }
+            None | Some("openai-compat") => Ok(ProviderKind::ChatCompletions),
             Some("openai-responses") => {
                 if self
                     .api_key_env

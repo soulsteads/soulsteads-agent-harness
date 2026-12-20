@@ -31,6 +31,6 @@ jobs:
           export SOURCE_DATE_EPOCH
           (umask 022; python3 scripts/package-macos-arm64.py "$binary" "$RUNNER_TEMP/harness-macos-dist")
           (umask 077; python3 scripts/package-macos-arm64.py "$binary" "$RUNNER_TEMP/harness-macos-dist-private-umask")
-          python3 tests/package_macos_arm64.py "$RUNNER_TEMP/harness-macos-dist" "$version"
+          python3 tests/package_macos_arm64.py "$RUNNER_TEMP/harness-macos-dist" "$version" --qualify-isolation
           python3 tests/package_macos_arm64.py "$RUNNER_TEMP/harness-macos-dist-private-umask" "$version"
           cmp "$RUNNER_TEMP/harness-macos-dist/SHA256SUMS" "$RUNNER_TEMP/harness-macos-dist-private-umask/SHA256SUMS"
