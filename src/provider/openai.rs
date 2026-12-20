@@ -1014,8 +1014,7 @@ mod tests {
 
     #[test]
     fn summary_cap_overrides_extras_and_cannot_add_tools() {
-        let cfg: ProviderConfig = toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nmax_completion_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'").unwrap();
-        let p = OpenAiCompat::from_config(&cfg).unwrap();
+        let config = "base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'";
         let req = ModelRequest {
             reasoning_effort: None,
             max_output_tokens: Some(1024),
@@ -1024,11 +1023,22 @@ mod tests {
             require_tool_call: false,
             max_response_bytes: 32768,
         };
-        let body = p.build_body(&req).unwrap();
-        assert_eq!(body["max_tokens"], 512);
-        assert_eq!(body["n"], 1);
-        for key in ["tools", "tool_choice", "functions", "max_completion_tokens"] {
-            assert!(body.get(key).is_none(), "{key}");
+        for (suffix, expected_key, absent_key) in [
+            ("", "max_tokens", "max_completion_tokens"),
+            (
+                "\nmax_completion_tokens = 9999",
+                "max_completion_tokens",
+                "max_tokens",
+            ),
+        ] {
+            let cfg: ProviderConfig = toml::from_str(&format!("{config}{suffix}")).unwrap();
+            let p = OpenAiCompat::from_config(&cfg).unwrap();
+            let body = p.build_body(&req).unwrap();
+            assert_eq!(body[expected_key], 512);
+            assert_eq!(body["n"], 1);
+            for key in ["tools", "tool_choice", "functions", absent_key] {
+                assert!(body.get(key).is_none(), "{key}");
+            }
         }
     }
 
