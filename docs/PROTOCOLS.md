@@ -10,6 +10,11 @@ JPEG, GIF or WebP attachments, declare `provider.vision = true` and use
 `run --image` or ACP inline image blocks. The harness validates the bytes and
 attachment limits before dispatch. It does not fetch image URLs.
 
+Chat Completions waits for a validated SSE terminal outcome before displaying
+text. When the provider reports a refusal or a content filter, the run fails
+without publishing its answer or dispatching its tool calls. This also
+applies to before-stop checks; reported usage is still counted.
+
 Opt in to the Responses adapter with `provider.kind = "openai-responses"` and
 an `api_key_env` reference. Configure an HTTPS base URL or literal HTTP
 loopback for a local test peer. The adapter sends local history and
@@ -197,6 +202,75 @@ response contains a task ID, a peer-reported state, a peer-context hash for
 reconciliation and optional bounded untrusted text. With `return_immediately = true` the coordinator can return
 while the peer is still working. A lost or unusable receipt means uncertainty.
 The harness never resends automatically.
+
+For optional task preferences, label peers you have already configured:
+
+```toml
+[a2a_preferences]
+research = "local-reader"
+second_opinion = "reviewer"
+```
+
+The names are your own hints, not fixed roles. Set the model in each peer's
+own configuration. Harness shows these preferences when offering
+`a2a_send`; the agent must still select an actual peer alias, and the
+operator still approves that exact destination and brief. Omit the table to
+keep the previous schema. It does not add peers, change anyone's grants,
+check which model the peer serves, or send the whole session. A lost
+receipt cannot trigger a fallback or resend.
+
+For a local check with two trusted GGUF models and a local llama.cpp binary:
+
+```sh
+python3 -B tests/fixtures/real_a2a_preferences.py   /path/to/soulsteads-harness /path/to/llama-server   /path/to/qwen3-4b.gguf /path/to/qwen2.5-0.5b.gguf
+```
+
+The fixture uses disposable workspaces and loopback only. It requires
+the selected alias to follow the changed preference, the receiver's task
+to belong to that peer, and no unapproved dispatch. It reports independent
+read and answer checks separately: successful routing does not make a
+peer's answer true.
+
+If the model requests a peer that is not configured or has no usable
+credential, the send is refused before approval or contact. An explicit
+selection of a different configured peer still needs approval for that
+request; the preference does not replace either choice. Changing a hint does
+not make a send with an unknown result recoverable or authorize an automatic
+retry to another peer.
+
+For a separate end-to-end patch trial, use the same pinned local model in
+both the team and single-agent runs:
+
+```sh
+python3 -B tests/fixtures/real_a2a_patch.py \
+  /path/to/soulsteads-harness /path/to/llama-server /path/to/qwen3-4b.gguf \
+  --logs ./local-patch-trial
+```
+
+The fixture creates two disposable Git repositories per arm. The two team
+leads take turns coordinating: a peer makes the one-file change and a
+different, read-only peer checks the resulting bytes. It grades the exact
+diff, one write, two original sends and matching receipts, independent review
+and the absence of any commit by an agent. A claimed completion does not pass
+the grader on its own. Logs include the synthetic journals, diffs, and
+provider usage in the requested new directory. The fixture uses loopback,
+a shared per-case request limit, and synthetic approval in its disposable
+workspaces only. Do not use its blanket fixture approval for a real repo.
+It does not run model-generated code, merge patches, or require network
+accounts. Treat the numbers as two small controlled trials, not as evidence
+that delegation is generally faster or cheaper.
+
+To check artifact qualification rather than just delegation, run the same
+command with `--review-controls` and a separate logs directory. Both cases
+give a read-only reviewer the exact Git diff and a smoke receipt that checks
+only the requested key. A separate, trusted verifier compares the exact
+expected bytes and Git state. It must reject an unrelated change even if
+both models report success, and it must reject a later edit after a valid
+review. A completed model task is not permission to accept or merge a patch.
+The trial records both verdicts, including whether the reviewer actually
+spotted the defect. A successful control run means the verifier behaved as
+expected, not that the reviewer caught every defect. This is a test-only
+fixture, not an automatic merge or completion gate in the Harness.
 
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
