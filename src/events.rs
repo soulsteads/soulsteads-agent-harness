@@ -93,6 +93,10 @@ pub enum Event {
     },
     ModelRequest {
         turn: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requested_reasoning_effort: Option<crate::reasoning::ReasoningEffort>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort_reason: Option<crate::reasoning::ReasoningReason>,
         messages: usize,
         tools: usize,
     },

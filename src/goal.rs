@@ -27,6 +27,13 @@ pub enum GoalConfig {
     LocalArtifact(LocalArtifactConfig),
 }
 
+pub(crate) fn local_goal_file_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_files"
+    )
+}
+
 impl GoalConfig {
     pub(crate) fn independent_reviewer(&self) -> Option<&str> {
         match self {

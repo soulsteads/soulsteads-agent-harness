@@ -2,23 +2,36 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
-Install [CodeCompanion.nvim](https://github.com/olimorris/codecompanion.nvim)
-and its required dependencies. This example uses the ACP adapter interface
-from CodeCompanion 20.2.0, exercised with Neovim 0.12.6. The configured
-provider and workspace remain owned by the harness.
+This is opt-in. Installing Harness does not change your Neovim configuration.
+CodeCompanion starts Harness over ACP when you open its chat; no background
+service or network bridge is needed.
 
-Prepare the [agent config](../README.md#run-a-read-only-task). Add only the
-tools the editor task needs. Use absolute paths for the binary, config,
-workspace and data home. Make the provider credential available in the
-editor's environment if the config requires it.
+1. [Install Harness](../README.md#install-from-source) and install
+   [CodeCompanion.nvim and its dependencies](https://github.com/olimorris/codecompanion.nvim/blob/v20.2.0/doc/installation.md#requirements).
+   Pin CodeCompanion to `v20.2.0` in your plugin manager, overriding any version
+   shown in its examples. The setup below was tested with Neovim 0.12.6.
+2. Prepare a [Harness agent config](../README.md#run-a-read-only-task) for your
+   project. Start with read-only grants. Set the provider's required environment
+   variables before launching Neovim; don't put credentials in the Lua snippet.
+3. Paste the snippet below into your Neovim configuration. If you already call
+   `require("codecompanion").setup(...)`, add only the `nativeHarness` entry to
+   its `adapters.acp` table. Don't run a second `setup()` call.
 
-Add this to your Neovim configuration, replacing the three absolute paths:
+### Copy-paste configuration
 
 ```lua
 require("codecompanion").setup({
   adapters = {
     acp = {
       nativeHarness = function()
+        local binary = vim.env.SOULSTEADS_HARNESS_BIN or vim.fn.exepath("soulsteads-harness")
+        local config = vim.env.SOULSTEADS_HARNESS_CONFIG
+          or vim.fn.expand("~/.config/soulsteads-harness/agent.toml")
+        local data = vim.env.XDG_DATA_HOME
+        if not data or data == "" then data = vim.fn.expand("~/.local/share") end
+        local home = vim.env.SOULSTEADS_HARNESS_HOME or data .. "/soulsteads-harness"
+        assert(vim.fn.executable(binary) == 1, "Soulsteads Harness executable not found; check Neovim's PATH")
+        assert(vim.fn.filereadable(config) == 1, "Cannot read Harness agent config: " .. config)
         return require("codecompanion.adapters.acp").extend({
           name = "nativeHarness",
           formatted_name = "Soulsteads Native Harness",
@@ -26,12 +39,7 @@ require("codecompanion").setup({
           roles = { llm = "assistant", user = "user" },
           opts = { vision = false },
           commands = {
-            default = {
-              "/absolute/path/to/soulsteads-harness",
-              "--config", "/absolute/path/to/agent.toml",
-              "--home", "/absolute/path/to/harness-state",
-              "acp",
-            },
+            default = { binary, "--config", config, "--home", home, "acp" },
           },
           defaults = {
             mcpServers = {},
@@ -55,19 +63,45 @@ require("codecompanion").setup({
     },
   },
   interactions = {
-    chat = { adapter = "nativeHarness" },
     background = { chat = { opts = { enabled = false } } },
   },
-  mcp = { opts = { acp_enabled = false } },
 })
 ```
 
-Start Neovim inside the granted workspace. Run
-`:CodeCompanionChat adapter=nativeHarness`, enter a prompt in the chat buffer,
-and press Enter in normal mode to submit it. Subsequent messages in that chat
-continue the same native session. Tool calls and results appear in the chat;
-CodeCompanion refreshes open file buffers when the agent changes them on disk.
-Quit the editor when finished to terminate its agent connection.
+### Open your first chat
+
+```sh
+soulsteads-harness --config ./agent.toml --home ./state neovim
+```
+
+This opens Neovim in `[grants].workspace` (or your current directory if the
+agent has no workspace grant) and selects the Harness chat. The launcher
+passes the same binary, config and state home to the ACP adapter. It doesn't
+install plugins, change editor settings, or start a service.
+
+If Neovim is already open, run `:CodeCompanionChat adapter=nativeHarness` from
+the granted workspace. In a directly started editor, the snippet uses the
+environment values shown above or the default paths; edit the fallback paths
+if your config and state live elsewhere. Neither route changes your default
+chat adapter.
+
+Enter a read-only prompt and press Enter in normal mode to submit it. Later
+messages in that chat continue the same session. Tool calls and results appear
+in the chat. Quit the editor when finished to close its agent connection.
+
+### If the chat doesn't start
+
+- `:echo exepath('soulsteads-harness')` should show the binary. If it is empty,
+  fix the PATH Neovim inherits when starting it directly. The Harness launcher
+  passes the binary path explicitly.
+- If `CodeCompanionChat` isn't an editor command, check that CodeCompanion is
+  installed and enabled (`:checkhealth codecompanion`).
+- `:pwd` should be the configured workspace or a directory inside it.
+  Harness rejects ACP sessions that request a directory outside that grant.
+- If the first prompt fails, try the same config and state home with
+  `soulsteads-harness --config /path/to/agent.toml --home /path/to/state chat`
+  from the same shell. This isolates provider and Harness configuration from
+  the editor adapter. Don't copy environment values into bug reports.
 
 The adapter sends no client-supplied MCP servers. Leave it that way unless
 you deliberately authorize [client MCP](PROTOCOLS.md#mcp-client). An editor

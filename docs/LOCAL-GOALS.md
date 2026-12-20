@@ -25,7 +25,10 @@ its own passing test or change the expected digest through a tool.
    soulsteads-harness --config agent.toml run --session SESSION_ID --resume-goal
    ```
 
-A matching file completes readback without a model request. A mismatch before
+A matching file completes readback without a model request. A previously
+verified artifact can be checked again after the original work deadline. This
+uses the current invocation's bounded read timeout, does not append to the
+session journal, and never reopens work or its budget. A mismatch before
 completion gives the model a correction against its existing session history,
 within the original limits and approvals. An unresolved tool effect still
 blocks recovery. If a completed file changes, fresh readback reports it no

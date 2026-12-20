@@ -146,6 +146,118 @@ async fn rejects_plausible_wrong_bytes_and_recovers_without_replaying_or_a_new_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn completed_artifact_readback_after_work_deadline_never_admits_another_run() {
+    let server = start(vec![ok(text_body("The artifact is ready."))]).await;
+    let root = tempfile::tempdir().unwrap();
+    let (setup, config) = fixture(root.path(), &server);
+    let artifact = setup.workspace().join(ARTIFACT);
+    std::fs::write(&artifact, CORRECT).unwrap();
+    let initial = invoke(&setup, &config)
+        .arg("Verify the exact greeting artifact.")
+        .output()
+        .await
+        .unwrap();
+    assert!(initial.status.success(), "{initial:?}");
+    let sid = std::str::from_utf8(&initial.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find_map(|row| row["session_id"].as_str().map(str::to_owned))
+        .unwrap();
+    let path = setup.session_path(&sid);
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(original.contains(r#""disposition":"verified""#));
+    // Model an already elapsed work deadline without timing-dependent sleeps;
+    // leave the completed disposition, scope and cumulative usage intact.
+    let elapsed = original
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["kind"] == "goal_bound" {
+                row["binding"]["deadline_ms"] = 1.into();
+                row.to_string()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_ne!(elapsed, original);
+    std::fs::write(&path, &elapsed).unwrap();
+
+    let matched = invoke(&setup, &config)
+        .args(["--session", &sid, "--resume-goal"])
+        .output()
+        .await
+        .unwrap();
+    assert!(matched.status.success(), "{matched:?}");
+    assert!(String::from_utf8_lossy(&matched.stdout).contains("goal_verified"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), elapsed);
+
+    std::fs::write(&artifact, WRONG).unwrap();
+    let changed = invoke(&setup, &config)
+        .args(["--session", &sid, "--resume-goal"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(changed.status.code(), Some(8), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("completed goal no longer verifies"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), elapsed);
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), WRONG);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_goals_reject_automatically_injected_skill_tools_without_arming_a_session() {
+    let server = start(vec![ok(text_body("The artifact is ready."))]).await;
+    let root = tempfile::tempdir().unwrap();
+    let (setup, config) = fixture(root.path(), &server);
+    let artifact = setup.workspace().join(ARTIFACT);
+    std::fs::write(&artifact, CORRECT).unwrap();
+    let original = std::fs::read_to_string(&config).unwrap();
+    let skill = root.path().join("skills/greeter");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: greeter\ndescription: Say hello\n---\nUse the greeting template.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        format!("{original}\n[skills]\nroots = [\"skills\"]\napproval = \"allow\"\n"),
+    )
+    .unwrap();
+    let refused = invoke(&setup, &config)
+        .arg("Verify the exact greeting artifact.")
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let reply = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        reply.contains("only scoped file tools in the effective tool policy"),
+        "{reply}"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    let sessions = setup.home().join("agents/tester/sessions");
+    assert!(!sessions.exists() || std::fs::read_dir(&sessions).unwrap().next().is_none());
+
+    std::fs::write(&config, original).unwrap();
+    let ordinary = invoke(&setup, &config)
+        .arg("Verify the exact greeting artifact.")
+        .output()
+        .await
+        .unwrap();
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refuses_aliases_and_unbounded_files_even_when_the_model_claims_success() {
     let server = start(vec![ok(text_body("Fixed.")); 3]).await;
     let dir = tempfile::tempdir().unwrap();

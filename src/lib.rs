@@ -28,6 +28,7 @@ pub mod plugins;
 pub mod policy;
 pub mod private;
 pub mod provider;
+pub mod reasoning;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(not(target_os = "linux"))]
@@ -522,6 +523,16 @@ fn build_engine_from(
         if delegation.as_ref().is_some_and(|d| d.group.is_some()) {
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
+    }
+    if local_goal
+        && policy
+            .granted_tools
+            .iter()
+            .any(|name| !goal::local_goal_file_tool(name))
+    {
+        return Err(HarnessError::Config(
+            "local [goal] requires only scoped file tools in the effective tool policy".into(),
+        ));
     }
     let goal = cfg
         .goal

@@ -263,6 +263,14 @@ impl HarnessError {
         }
         self
     }
+
+    /// Preserve provider-reported token counts on a typed non-success.
+    pub fn with_usage(mut self, usage: crate::provider::Usage) -> Self {
+        if let Self::Provider { facts, .. } = &mut self {
+            facts.get_or_insert_with(Default::default).usage = Some(usage);
+        }
+        self
+    }
 }
 
 /// Typed facts about where/how a provider request failed (see
@@ -277,6 +285,8 @@ pub struct ProviderFacts {
     pub served_model: Option<String>,
     pub router_request_id: Option<String>,
     pub router_error_category: Option<RouterErrorCategory>,
+    /// Usage returned with a provider response that could not be decoded as a completion.
+    pub usage: Option<crate::provider::Usage>,
 }
 
 impl From<std::io::Error> for HarnessError {

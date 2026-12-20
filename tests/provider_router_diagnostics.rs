@@ -80,6 +80,7 @@ async fn retains_only_a_validated_request_id_on_interrupted_streams() {
         })
         .unwrap();
         let req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: Some(16),
             messages: vec![],
             tools: vec![],
@@ -123,6 +124,7 @@ async fn diagnostic_for(
     })
     .unwrap();
     let request = ModelRequest {
+        reasoning_effort: None,
         max_output_tokens: Some(16),
         messages: Vec::new(),
         tools: Vec::new(),

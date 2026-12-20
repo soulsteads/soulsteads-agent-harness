@@ -10,6 +10,7 @@ pub struct OpenAiCompat {
     api_key: Option<String>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning: Option<crate::reasoning::ReasoningPolicy>,
     extra: Option<serde_json::Map<String, Value>>,
     stream: bool,
     /// Declared by the operator (`provider.vision`), never probed.
@@ -30,6 +31,9 @@ impl OpenAiCompat {
             return Err(HarnessError::Unsupported(
                 "Chat Completions requires openai-compat".into(),
             ));
+        }
+        if let Some(reasoning) = &cfg.reasoning {
+            reasoning.validate(cfg)?;
         }
         let model = cfg.resolve_model()?;
         let base = cfg.resolve_base_url()?;
@@ -64,6 +68,7 @@ impl OpenAiCompat {
             api_key,
             temperature: cfg.temperature,
             max_tokens: cfg.max_tokens,
+            reasoning: cfg.reasoning.clone(),
             extra,
             stream: cfg.stream.unwrap_or(false),
             vision: cfg.vision.unwrap_or(false),
@@ -124,6 +129,24 @@ impl OpenAiCompat {
             obj.remove("function_call");
             obj.remove("tool_choice");
             obj.remove("parallel_tool_calls");
+        }
+        let reasoning_profile = self.reasoning.as_ref().filter(|p| p.model == self.model);
+        // The cap field is a property of the model profile, not whether this
+        // particular request opts into effort. Checkers and summaries omit effort.
+        if reasoning_profile.is_some() {
+            if let Some(cap) = obj.remove("max_tokens") {
+                obj.insert("max_completion_tokens".into(), cap);
+            }
+        }
+        if let Some(effort) = req.reasoning_effort {
+            if !reasoning_profile.is_some_and(|p| p.supported_levels.contains(&effort)) {
+                return Err(HarnessError::Unsupported(
+                    "reasoning effort is not declared for the configured Chat Completions model"
+                        .into(),
+                ));
+            }
+            obj.insert("reasoning_effort".into(), json!(effort));
+            obj.insert("n".into(), json!(1));
         }
         Ok(body)
     }
@@ -271,6 +294,10 @@ fn message_json(m: &Message) -> Result<Value, HarnessError> {
 
 #[async_trait]
 impl Provider for OpenAiCompat {
+    fn reasoning_policy(&self) -> Option<&crate::reasoning::ReasoningPolicy> {
+        self.reasoning.as_ref()
+    }
+
     fn capabilities(&self) -> Capabilities {
         declared(
             ProviderKind::ChatCompletions,
@@ -514,10 +541,9 @@ struct PartialCall {
     arguments: String,
 }
 
-/// Read an SSE chat-completion stream. Text fragments go to `on_text` as they
-/// arrive; the complete message is returned only after choice zero reports a
-/// `finish_reason` and the stream reaches `[DONE]` or clean EOF. Partially
-/// received tool calls are never executed.
+/// Read an SSE chat-completion stream. Text fragments go to `on_text` only
+/// after validating the selected choice's finish and reaching `[DONE]` or
+/// clean EOF. Partially received tool calls are never executed.
 async fn read_sse_response(
     resp: reqwest::Response,
     max_response_bytes: usize,
@@ -545,6 +571,7 @@ async fn read_sse_inner(
     let mut skip_initial_lf = false;
     let mut total = 0usize;
     let mut content = String::new();
+    let mut content_fragments = Vec::new();
     let mut calls: std::collections::BTreeMap<u64, PartialCall> = Default::default();
     let mut finish: Option<String> = None;
     let mut refusal = false;
@@ -684,8 +711,9 @@ async fn read_sse_inner(
         refusal |= has_refusal(delta);
         match delta.get("content") {
             Some(Value::String(t)) if !t.is_empty() => {
+                let start = content.len();
                 content.push_str(t);
-                on_text(t);
+                content_fragments.push((start, content.len()));
             }
             None | Some(Value::Null) | Some(Value::String(_)) => {}
             Some(_) => {
@@ -731,17 +759,11 @@ async fn read_sse_inner(
         }
         Ok(false)
     };
-    'read: loop {
+    let read_error = loop {
         let chunk = match resp.chunk().await {
             Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
-                return Err(HarnessError::provider_at(
-                    "stream_read",
-                    "transport",
-                    transport_detail("reading the response stream failed", &e),
-                ))
-            }
+            Ok(None) => break None,
+            Err(e) => break Some(e),
         };
         total += chunk.len();
         if total > max_response_bytes {
@@ -756,8 +778,22 @@ async fn read_sse_inner(
             continue;
         }
         if dispatch_sse_events(&mut pending, &mut skip_initial_lf, &mut handle)? {
-            break 'read;
+            break None;
         }
+    };
+    // A decoded refusal is terminal even if the stream disconnects before
+    // its normal finish. Do not let a transport error make it retryable.
+    if let Some(error) =
+        withheld_response(finish.as_deref(), refusal, served.clone(), usage.clone())
+    {
+        return Err(error);
+    }
+    if let Some(e) = read_error {
+        return Err(HarnessError::provider_at(
+            "stream_read",
+            "transport",
+            transport_detail("reading the response stream failed", &e),
+        ));
     }
     if finish.is_none() {
         return Err(HarnessError::provider_at(
@@ -787,14 +823,13 @@ async fn read_sse_inner(
             },
         });
     }
+    for (start, end) in content_fragments {
+        on_text(&content[start..end]);
+    }
     Ok(ModelResponse {
         content: (!content.is_empty()).then_some(content),
         tool_calls,
-        finish_reason: if refusal {
-            Some("refusal".into())
-        } else {
-            finish
-        },
+        finish_reason: finish,
         usage,
         served_model: served,
     })
@@ -933,6 +968,7 @@ mod tests {
         let mut image = crate::image::ImageRef::from_bytes(data, None, 1024).unwrap();
         image.sha256 = "0".repeat(64);
         let req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: None,
             messages: vec![Message::UserImages {
                 content: "inspect".into(),
@@ -950,6 +986,7 @@ mod tests {
         let cfg: ProviderConfig = toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'\nmax_tokens = 512\n[extra_body]\nmax_tokens = 9999\nmax_completion_tokens = 9999\nn = 4\nfunctions = []\ntool_choice = 'required'").unwrap();
         let p = OpenAiCompat::from_config(&cfg).unwrap();
         let req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: Some(1024),
             messages: vec![],
             tools: vec![],
@@ -970,6 +1007,7 @@ mod tests {
             toml::from_str("base_url = 'http://127.0.0.1:1/v1'\nmodel = 'test'").unwrap();
         let mut p = OpenAiCompat::from_config(&cfg).unwrap();
         let mut req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: None,
             messages: vec![Message::User {
                 content: "verify".into(),
@@ -1109,6 +1147,26 @@ fn has_refusal(message: &Value) -> bool {
     }
 }
 
+fn withheld_response(
+    finish: Option<&str>,
+    refusal: bool,
+    served: Option<String>,
+    usage: Usage,
+) -> Option<HarnessError> {
+    let detail = if finish == Some("content_filter") {
+        "finish_reason=content_filter: the provider withheld output"
+    } else if refusal || finish == Some("refusal") {
+        "the provider returned a refusal; its content is withheld"
+    } else {
+        return None;
+    };
+    Some(
+        HarnessError::provider_at("response_validation", "response_refusal", detail)
+            .with_served_model(served)
+            .with_usage(usage),
+    )
+}
+
 pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> {
     let v: Value = serde_json::from_slice(buf).map_err(|e| {
         HarnessError::provider(
@@ -1126,6 +1184,31 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
         .ok_or_else(|| {
             HarnessError::provider("malformed_response", "missing choices[0].message")
         })?;
+    let wire_usage = v.get("usage");
+    let usage = Usage {
+        details: wire_usage.map_or_else(Default::default, |u| {
+            super::UsageDetails::from_wire(u, "prompt_tokens_details", "completion_tokens_details")
+        }),
+        prompt_tokens: wire_usage
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64),
+        completion_tokens: wire_usage
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64),
+    };
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let served_model = v.get("model").and_then(Value::as_str).map(str::to_string);
+    if let Some(error) = withheld_response(
+        finish_reason.as_deref(),
+        has_refusal(msg),
+        served_model.clone(),
+        usage.clone(),
+    ) {
+        return Err(error);
+    }
     let content = match msg.get("content") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1183,33 +1266,11 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
             ))
         }
     }
-    let usage = v.get("usage");
     Ok(ModelResponse {
         content,
         tool_calls: calls,
-        finish_reason: if has_refusal(msg) {
-            Some("refusal".into())
-        } else {
-            choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        },
-        usage: Usage {
-            details: usage.map_or_else(Default::default, |u| {
-                super::UsageDetails::from_wire(
-                    u,
-                    "prompt_tokens_details",
-                    "completion_tokens_details",
-                )
-            }),
-            prompt_tokens: usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_u64),
-            completion_tokens: usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_u64),
-        },
-        served_model: v.get("model").and_then(Value::as_str).map(str::to_string),
+        finish_reason,
+        usage,
+        served_model,
     })
 }
