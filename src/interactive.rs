@@ -346,13 +346,19 @@ impl EventSink for TextSink {
                 env.session_id,
                 if *resumed { " (resumed)" } else { "" }
             ),
-            Event::McpServer { report } => say!("[mcp] {} ({} {}) tools offered={} exposed={}",
-                report.server,
-                report.transport,
-                report.protocol_version,
-                report.tools_listed,
-                report.tools_exposed.len()
-            ),
+            Event::McpServer { report } => {
+                say!("[mcp] {} ({} {}) tools listed={} initially exposed={} deferred={}",
+                    report.server,
+                    report.transport,
+                    report.protocol_version,
+                    report.tools_listed,
+                    report.tools_exposed.len(),
+                    report.tools_deferred.len()
+                );
+                if let Some(issue) = report.catalog_issue {
+                    say!("[mcp] {}: {issue}", report.server);
+                }
+            }
             Event::SkillsDiscovered {
                 skills,
                 diagnostics,

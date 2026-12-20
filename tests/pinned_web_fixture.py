@@ -327,6 +327,7 @@ mcp_call_timeout_secs = 7
             with config.open("a") as file:
                 file.write(f"""
 [[mcp_servers]]
+defer_tools = false
 name = "docs"
 transport = "stdio"
 command = {json.dumps(invocation[0])}
