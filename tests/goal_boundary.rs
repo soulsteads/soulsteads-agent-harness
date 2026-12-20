@@ -1484,6 +1484,32 @@ async fn wait_for_review_poll(
     .map_err(|_| "owner never reached the held review poll".to_owned())?
 }
 
+async fn wait_for_original_owner_session(
+    owner: &mut Child,
+    trace: &std::path::Path,
+) -> Result<String, String> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            status = owner.wait() => Err(format!("owner exited before announcing its session: {status:?}")),
+            session = async {
+                loop {
+                    let events = std::fs::read_to_string(trace).map_err(|error| error.to_string())?;
+                    for line in events.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+                        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+                        if event["type"] == "session_started" {
+                            return event["session_id"].as_str().map(str::to_owned)
+                                .ok_or_else(|| "original owner announced no session ID".to_owned());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => session,
+        }
+    })
+    .await
+    .map_err(|_| "owner did not announce its session before the startup deadline".to_owned())?
+}
+
 async fn original_review_owner(
     command: &mut Command,
     setup: &Setup<'_>,
@@ -1494,15 +1520,15 @@ async fn original_review_owner(
         .stdout(std::fs::File::create(&trace).unwrap())
         .spawn()
         .unwrap();
+    // Bound startup and the held viewer poll separately. The latter must
+    // observe a real poll after the owner announces its original session.
+    let started = wait_for_original_owner_session(&mut owner, &trace).await;
+    let session = started.unwrap_or_else(|error| {
+        panic!("{error}\n{}", std::fs::read_to_string(&trace).unwrap());
+    });
     let ready = wait_for_review_poll(&mut owner, reached).await;
     let events = std::fs::read_to_string(&trace).unwrap();
     assert!(ready.is_ok(), "{ready:?}\n{events}");
-    let session = events
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|event| event["type"] == "session_started")
-        .and_then(|event| event["session_id"].as_str().map(str::to_owned))
-        .expect("original owner announced its session");
     // The next viewer poll can begin only after the waiting transition is
     // durable. Read the exact record once while the fixture holds that poll.
     let journal = std::fs::read_to_string(setup.session_path(&session)).unwrap();
