@@ -374,3 +374,34 @@ pub fn live_group_members(group: i32) -> usize {
         .filter(|p| p.group == group && live_state(p.state))
         .count()
 }
+
+/// Build the official rmcp test fixture in its own target directory. A
+/// nested Cargo build can select a different feature graph from a full test
+/// run, so it must not replace artifacts the parent rustdoc still needs.
+pub fn mcp_example_bin() -> std::path::PathBuf {
+    static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let bin = Path::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+            let dir = bin.parent().unwrap();
+            let target = dir.parent().unwrap().join("acp-test-mcp-fixture");
+            let profile = dir.file_name().unwrap();
+            let mut cargo = std::process::Command::new(env!("CARGO"));
+            cargo
+                .args([
+                    "build",
+                    "--locked",
+                    "--example",
+                    "mcp_test_server",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .current_dir(env!("CARGO_MANIFEST_DIR"));
+            if profile == "release" {
+                cargo.arg("--release");
+            }
+            assert!(cargo.status().unwrap().success());
+            target.join(profile).join("examples/mcp_test_server")
+        })
+        .clone()
+}

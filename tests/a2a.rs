@@ -2516,3 +2516,413 @@ async fn history_length_accepts_decimal_strings_and_preserves_artifacts() {
     assert_eq!(fake.requests.lock().unwrap().len(), 10);
     t.srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn blocking_wait_timeout_returns_an_admitted_task_to_follow_without_resubmitting() {
+    for explicit_blocking in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let (fake, received, release) =
+            start_with_response_gate(vec![ok(text_body("fixture done"))], 0).await;
+        let mut s = Setup::new(d.path(), &fake.url);
+        s.tools = &[];
+        let t = start_with(&mut s, "request_timeout_secs = 1").await;
+        let mut params = json!({"message": user_msg("fixture message")});
+        if explicit_blocking {
+            params["configuration"] = json!({"returnImmediately": false});
+        }
+        let t_ref = &t;
+        let ((http, response), ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(t_ref.rpc("SendMessage", params), async {
+                received.await.expect("provider sees the admitted task");
+            })
+        })
+        .await
+        .expect("blocking SendMessage returns at its wait deadline");
+
+        assert_eq!(http, 200, "{response}");
+        assert!(response.get("result").is_none(), "{response}");
+        assert_eq!(code(&response), -32000);
+        assert_eq!(reason(&response), "BLOCKING_WAIT_TIMEOUT");
+        let meta = &response["error"]["data"][0]["metadata"];
+        let task_id = meta["taskId"]
+            .as_str()
+            .expect("error identifies the admitted task");
+        let (_, working) = t.rpc("GetTask", json!({"id":task_id})).await;
+        assert_eq!(working["result"]["id"], task_id);
+        assert_eq!(working["result"]["contextId"], meta["contextId"]);
+        assert_eq!(working["result"]["status"]["state"], "TASK_STATE_WORKING");
+        assert!(working["result"].get("artifacts").is_none(), "{working}");
+
+        release
+            .send(())
+            .expect("release the original provider request");
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, snapshot) = t.rpc("GetTask", json!({"id":task_id})).await;
+                if snapshot["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("original admitted task completes");
+        assert_eq!(completed["result"]["id"], task_id);
+        assert_eq!(
+            completed["result"]["artifacts"][0]["parts"][0]["text"],
+            "fixture done"
+        );
+        assert_eq!(
+            fake.requests.lock().unwrap().len(),
+            1,
+            "no second model dispatch"
+        );
+        let (_, list) = t.rpc("ListTasks", json!({})).await;
+        assert_eq!(list["result"]["totalSize"], 1);
+        t.srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_does_not_repeat_after_new_arrival() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let a = send_text(&t, "a", None).await;
+    let b = send_text(&t, "b", None).await;
+    let (_, p1) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1}),
+        )
+        .await;
+    let tasks = p1["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{p1}");
+    assert_eq!(tasks[0]["id"], b["id"], "newest first: {p1}");
+    let token = p1["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{p1}");
+    let c = send_text(&t, "c", None).await;
+    let (_, p2) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1, "pageToken":token}),
+        )
+        .await;
+    let tasks2 = p2["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 1, "{p2}");
+    assert_eq!(
+        tasks2[0]["id"], a["id"],
+        "page 2 must resume after B, not repeat it: {p2}"
+    );
+    let token2 = p2["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(
+        token2.is_empty(),
+        "page 2 returned the oldest task, so the walk must be exhausted: {p2}"
+    );
+    let (_, fresh) = t
+        .rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED"}))
+        .await;
+    let ids: Vec<&str> = fresh["result"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            c["id"].as_str().unwrap(),
+            b["id"].as_str().unwrap(),
+            a["id"].as_str().unwrap()
+        ],
+        "{fresh}"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_survives_retention_shifting_the_registry_front() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let a = send_text(&t, "first", None).await;
+    let b = send_text(&t, "second", None).await;
+    let (_, first) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(first["result"]["tasks"][0]["id"], b["id"], "{first}");
+    let token = first["result"]["nextPageToken"].as_str().unwrap();
+    assert!(!token.is_empty(), "{first}");
+    let c = send_text(&t, "third", None).await;
+    let (_, gone) = t.rpc("GetTask", json!({"id": a["id"]})).await;
+    assert_eq!(reason(&gone), "TASK_NOT_FOUND", "{gone}");
+    let (_, next) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(next["result"]["tasks"], json!([]), "{next}");
+    assert_eq!(next["result"]["nextPageToken"], "", "{next}");
+    assert_eq!(next["result"]["totalSize"], 2, "{next}");
+    t.srv.shutdown().await;
+
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let (_, stale) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(reason(&stale), "INVALID_PARAMS", "{stale}");
+    let (_, fresh) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(fresh["result"]["tasks"][0]["id"], c["id"], "{fresh}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_keeps_the_boundary_when_an_unseen_task_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let (fake, held_request, release) = start_with_response_gate(
+        vec![
+            ok(text_body("late first result")),
+            ok(text_body("second result")),
+            ok(text_body("third result")),
+        ],
+        0,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_concurrent_tasks = 3").await;
+    let (_, pending) = t
+        .rpc(
+            "SendMessage",
+            json!({
+                "message":user_msg("first task"),
+                "configuration":{"returnImmediately":true}
+            }),
+        )
+        .await;
+    let late = pending["result"]["task"]["id"]
+        .as_str()
+        .expect("working task")
+        .to_string();
+    tokio::time::timeout(Duration::from_secs(4), held_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = send_text(&t, "second task", None).await;
+    let third = send_text(&t, "third task", None).await;
+    let (_, first_page) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(first_page["result"]["tasks"][0]["id"], third["id"]);
+    let token = first_page["result"]["nextPageToken"].as_str().unwrap();
+    let (_, steady) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(steady["result"]["tasks"][0]["id"], second["id"]);
+    let (_, wrong_query) = t
+        .rpc(
+            "ListTasks",
+            json!({
+                "pageSize":1, "pageToken":token, "status":"TASK_STATE_COMPLETED"
+            }),
+        )
+        .await;
+    assert_eq!(code(&wrong_query), -32602, "{wrong_query}");
+
+    // Status timestamps have millisecond precision; keep the gated completion
+    // outside the latest completed task's timestamp bucket.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, task) = t.rpc("GetTask", json!({"id":late})).await;
+            if task["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, continuation) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(continuation["result"]["tasks"][0]["id"], second["id"]);
+    assert_eq!(continuation["result"]["nextPageToken"], "");
+    assert_eq!(continuation["result"]["totalSize"], 3);
+    let (_, restart) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(restart["result"]["tasks"][0]["id"], late);
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_timestamp_filter_is_typed_and_accepts_protojson_offsets() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("one result"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let task = send_text(&t, "one task", None).await;
+    let exact = task["status"]["timestamp"].as_str().unwrap();
+    // Harness emits UTC timestamps with exactly three fractional digits.
+    let milliseconds = exact.strip_suffix('Z').unwrap();
+    let offset = format!("{milliseconds}+00:00");
+    let next_nanosecond = format!("{milliseconds}000001Z");
+    for params in [
+        json!({"statusTimestampAfter":exact}),
+        json!({"status_timestamp_after":offset}),
+        json!({"statusTimestampAfter":null}),
+    ] {
+        let (_, list) = t.rpc("ListTasks", params).await;
+        assert_eq!(list["result"]["totalSize"], 1, "{list}");
+        assert_eq!(list["result"]["tasks"][0]["id"], task["id"], "{list}");
+    }
+    let (_, later) = t
+        .rpc("ListTasks", json!({"statusTimestampAfter":next_nanosecond}))
+        .await;
+    assert_eq!(later["result"]["totalSize"], 0, "{later}");
+    assert_eq!(later["result"]["tasks"], json!([]), "{later}");
+    for bad in [
+        json!({"statusTimestampAfter":123}),
+        json!({"statusTimestampAfter":[]}),
+        json!({"statusTimestampAfter":"2026-02-29T00:00:00Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.0000000001Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+24:00"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+01:-1"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.Z"}),
+        json!({"statusTimestampAfter":null,"status_timestamp_after":exact}),
+        json!({"pageToken":1}),
+    ] {
+        let (_, error) = t.rpc("ListTasks", bad.clone()).await;
+        assert_eq!(code(&error), -32602, "{bad}: {error}");
+    }
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_a2a_send_follows_a_blocking_timeout_without_resending() {
+    use axum::{body::Bytes, routing::post, Router};
+    use soulsteads_harness::{events::Event, policy::ApproveAll, RunRequest, RunStatus};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let reviewer_dir = tempfile::tempdir().unwrap();
+    let (reviewer_model, received, release) =
+        start_with_response_gate(vec![ok(text_body("Review fixture complete."))], 0).await;
+    let mut reviewer_setup = Setup::new(reviewer_dir.path(), &reviewer_model.url);
+    reviewer_setup.tools = &[];
+    let reviewer = start_with(&mut reviewer_setup, "request_timeout_secs = 1").await;
+
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let release = Arc::new(Mutex::new(Some(release)));
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count = request_count.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |request: Bytes| {
+            let release = release.clone();
+            let step = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                let body = match step {
+                    0 => calls_body(&[(
+                        "send",
+                        "a2a_send",
+                        r#"{"peer":"reviewer","brief":"Review the local fixture."}"#,
+                    )]),
+                    1 => {
+                        let response = request["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|message| message["tool_call_id"] == "send")
+                            .and_then(|message| message["content"].as_str())
+                            .unwrap();
+                        let receipt: Value = serde_json::from_str(response).unwrap();
+                        let args = json!({"peer":"reviewer","task_id":receipt["task_id"],"timeout_seconds":5});
+                        release.lock().unwrap().take().unwrap().send(()).unwrap();
+                        calls_body(&[("read", "a2a_wait", &args.to_string())])
+                    }
+                    _ => text_body("The original review was observed."),
+                };
+                ([(axum::http::header::CONTENT_TYPE, "application/json")], body)
+            }
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(provider, app).await.unwrap() });
+    let key = unique_var();
+    std::env::set_var(&key, &reviewer.token);
+    let peers = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{key}'\n",
+        reviewer.srv.local_addr()
+    );
+    let coordinator_dir = tempfile::tempdir().unwrap();
+    let mut coordinator = Setup::new(coordinator_dir.path(), &provider_url);
+    coordinator.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+    coordinator.extra_toml = &peers;
+    let (mut engine, events) = coordinator.engine();
+    engine.approver = Arc::new(ApproveAll);
+    let (result, received) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            engine.run(
+                RunRequest {
+                    task: "Obtain the fixture review.".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                CancellationToken::new(),
+            ),
+            received,
+        )
+    })
+    .await
+    .expect("both coordinator and reviewer respond");
+    received.expect("the reviewer receives the original provider request");
+    let (_, listed) = reviewer.rpc("ListTasks", json!({})).await;
+    std::env::remove_var(key);
+    provider.abort();
+    let _ = provider.await;
+    reviewer.srv.shutdown().await;
+    assert_eq!(reviewer_model.requests.lock().unwrap().len(), 1);
+    assert_eq!(listed["result"]["totalSize"], 1);
+
+    let outputs: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => Some((call_id, status, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result.unwrap().status, RunStatus::Completed, "{outputs:?}");
+    assert_eq!(request_count.load(Ordering::SeqCst), 3);
+    let [(send, send_status, send_output), (read, read_status, read_output)] = outputs.as_slice()
+    else {
+        panic!("expected one send and one read: {outputs:?}");
+    };
+    assert_eq!((send.as_str(), send_status.as_str()), ("send", "ok"));
+    assert_eq!((read.as_str(), read_status.as_str()), ("read", "ok"));
+    let receipt: Value = serde_json::from_str(send_output).unwrap();
+    let snapshot: Value = serde_json::from_str(read_output).unwrap();
+    assert_eq!(receipt["task_id"], listed["result"]["tasks"][0]["id"]);
+    assert_eq!(receipt["state"], "TASK_STATE_WORKING");
+    assert!(receipt.get("untrusted_peer_text").is_none());
+    assert_eq!(snapshot["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(snapshot["untrusted_peer_text"], "Review fixture complete.");
+}
