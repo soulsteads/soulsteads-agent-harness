@@ -137,7 +137,7 @@ impl OpenAiCompat {
             obj.insert("n".into(), json!(1));
             obj.remove("max_tokens");
             obj.remove("max_completion_tokens");
-            if !req.tools.is_empty() && modern_cap.is_some() {
+            if modern_cap.is_some() {
                 obj.insert("max_completion_tokens".into(), json!(cap));
             } else {
                 obj.insert("max_tokens".into(), json!(cap));

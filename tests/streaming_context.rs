@@ -1135,6 +1135,54 @@ parallel_tool_calls = false
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_reserve_preserves_the_selected_cap_without_working_tools() {
+    let server = start(vec![ok(text_body("done"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    setup.limits = r#"[limits.model_context]
+model = "fake-model"
+window_tokens = 8192
+reserve_output_tokens = 48
+"#;
+    setup.provider_extra = "max_tokens = 80";
+    setup.extra_toml = r#"[provider.extra_body]
+max_tokens = 24
+max_completion_tokens = 64
+tool_choice = "required"
+parallel_tool_calls = false
+functions = []
+function_call = "auto"
+n = 3
+"#;
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(setup.config_path())
+        .arg("--home")
+        .arg(setup.home())
+        .args(["run", "Respond with done."])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(body["max_completion_tokens"], 24, "{body}");
+    assert_eq!(body["n"], 1);
+    for absent in [
+        "max_tokens",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+    ] {
+        assert!(body.get(absent).is_none(), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn filtered_tool_completions_are_not_published_or_dispatched() {
     let filtered_message = |content: &str, id: &str, args: &str| {

@@ -271,6 +271,50 @@ baseline = "medium"
 }
 
 #[tokio::test]
+async fn summary_preserves_the_selected_cap_without_tools_or_reasoning() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut steps = initial();
+    steps.push(ok(text_body("Fixture evidence summarized.")));
+    let server = start(steps).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.provider_extra = "max_tokens = 1200";
+    setup.extra_toml = r#"[provider.extra_body]
+max_completion_tokens = 80
+tool_choice = "required"
+parallel_tool_calls = false
+functions = []
+function_call = "auto"
+n = 3
+"#;
+    std::fs::write(setup.workspace().join("old.txt"), "17.50\n".repeat(300)).unwrap();
+    std::fs::write(setup.workspace().join("new.txt"), "recent").unwrap();
+    let (engine, _) = setup.engine();
+    let sid = history(&engine).await;
+    engine
+        .compact(request(Some(&sid), ""), CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let summary: serde_json::Value = serde_json::from_str(&requests[4]).unwrap();
+    assert_eq!(summary["max_completion_tokens"], 80, "{summary}");
+    assert_eq!(summary["n"], 1);
+    for absent in [
+        "max_tokens",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+        "reasoning_effort",
+    ] {
+        assert!(summary.get(absent).is_none(), "{summary}");
+    }
+}
+
+#[tokio::test]
 async fn failures_tools_truncation_cancel_are_charged_without_summary_or_retry() {
     let _serial = serial();
     for (fault, step) in [
