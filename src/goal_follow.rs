@@ -9,7 +9,7 @@ use soulsteads_harness::journal::{
     goals::{self, Disposition, Progress},
     SessionStore,
 };
-use soulsteads_harness::{HarnessError, RunStatus};
+use soulsteads_harness::{Engine, HarnessError, RunStatus};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,12 +47,10 @@ fn load_unchanged(
                 .get(tool)
                 .is_none_or(|mode| matches!(mode, soulsteads_harness::policy::ApprovalMode::Allow))
         })
-        || c.grants.tools.iter().any(|tool| {
-            !matches!(
-                tool.as_str(),
-                "read_file" | "write_file" | "edit_file" | "list_dir" | "search_files"
-            )
-        })
+        || c.grants
+            .tools
+            .iter()
+            .any(|tool| !Engine::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
     {
         return Err(HarnessError::Config(
             "goal-follow requires a Workboard goal and only scoped local file tools".into(),

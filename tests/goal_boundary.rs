@@ -12,9 +12,14 @@ use common::*;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
+    process::{Output, Stdio},
     sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::{process::Command, sync::Notify};
+use tokio::{
+    process::Command,
+    sync::{oneshot, Notify},
+};
 
 struct Board {
     url: String,
@@ -23,6 +28,7 @@ struct Board {
 struct Seen {
     expected: VecDeque<(&'static str, StatusCode, Value, Option<&'static str>)>,
     requests: Vec<String>,
+    hold_next: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     hold: Option<ReadGate>,
 }
 
@@ -37,6 +43,7 @@ async fn board(steps: Vec<(&'static str, StatusCode, Value, Option<&'static str>
     let seen = Arc::new(Mutex::new(Seen {
         expected: steps.into(),
         requests: vec![],
+        hold_next: None,
         hold: None,
     }));
     let router = Router::new()
@@ -54,20 +61,28 @@ async fn issue(
 ) -> impl IntoResponse {
     assert_eq!(headers["authorization"], "Bearer wbv_fixture_viewer");
     assert_eq!(headers["cache-control"], "no-cache, no-store");
-    let ((expected, status, body, age), hold) = {
+    let ((expected, status, body, age), next_gate, keyed_gate) = {
         let mut seen = seen.lock().unwrap();
         seen.requests.push(key.clone());
-        let next = seen
+        let read = seen
             .expected
             .pop_front()
             .expect("unexpected Workboard read");
-        (next, seen.hold.clone().filter(|g| g.key == key))
+        (
+            read,
+            seen.hold_next.take(),
+            seen.hold.clone().filter(|gate| gate.key == key),
+        )
     };
-    if let Some(hold) = hold {
-        hold.entered.notify_one();
-        hold.release.notified().await;
-    }
     assert_eq!(key, expected);
+    if let Some(gate) = keyed_gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+    if let Some((received, release)) = next_gate {
+        let _ = received.send(());
+        let _ = release.await;
+    }
     let mut response = (
         status,
         [("content-type", "application/json")],
@@ -212,6 +227,100 @@ async fn continues_with_verified_work_and_finishes_only_on_fresh_reviewed_done()
     assert_eq!(
         board.seen.lock().unwrap().requests,
         ["DEMO-1", "DEMO-2", "DEMO-1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newly_actionable_work_still_needs_a_prompt_on_the_manual_baseline() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![
+        ok(text_body("Waiting for review")),
+        ok(text_body("Explicitly resumed the ready task")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home());
+        cmd
+    };
+    let initial = invoke()
+        .args(["run", "Wait for the reviewed task"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!initial.status.success(), "{initial:?}");
+    let initial = String::from_utf8(initial.stdout).unwrap();
+    assert!(initial.contains("goal_awaiting_review"), "{initial}");
+    let session = initial
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let journal = setup.session_path(&session);
+    let before = std::fs::read(&journal).unwrap();
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+
+    // With the same epic ID and a strictly newer revision, the fixture now
+    // returns an authorized ready child and eventually a reviewed-done epic.
+    workboard.seen.lock().unwrap().expected.extend([
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+        current(epic("done", 4)),
+    ]);
+
+    let status = invoke()
+        .args(["goal-status", &session])
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["disposition"], "waiting");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
+
+    let resumed = invoke()
+        .args(["run", "--session", &session, "Continue the reviewed task"])
+        .output()
+        .await
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("DEMO-2 under epic DEMO-1"));
+    }
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1"]
     );
 }
 
@@ -759,6 +868,283 @@ async fn foreground_goal_stops_on_signal_before_another_request() {
     foreground_goal_negative(false, true).await;
 }
 
+struct WaitingGoalFixture {
+    dir: tempfile::TempDir,
+    session: String,
+    journal: std::path::PathBuf,
+}
+
+impl WaitingGoalFixture {
+    async fn start(workboard: &Board, model: &FakeServer, skill_approval: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extra = format!(
+            "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+            workboard.url
+        );
+        if let Some(mode) = skill_approval {
+            let skill = dir.path().join("skills/report-format");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: report-format\ndescription: Formats reports.\n---\nUse labeled sections.\n",
+            )
+            .unwrap();
+            extra.push_str(&format!(
+                "[skills]\nroots = [\"skills\"]\napproval = {mode:?}\n"
+            ));
+        }
+        let mut setup = Setup::new(dir.path(), &model.url);
+        setup.extra_toml = &extra;
+        std::fs::write(dir.path().join("agent.toml"), setup.toml()).unwrap();
+        let initial = Self::command(&dir)
+            .args(["run", "Wait for review"])
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(initial.stdout).unwrap();
+        assert_eq!(initial.status.code(), Some(8), "{stdout}");
+        assert!(stdout.contains("goal_awaiting_review"), "{stdout}");
+        let session = stdout
+            .lines()
+            .find_map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        let journal = setup.session_path(&session);
+        Self {
+            dir,
+            session,
+            journal,
+        }
+    }
+
+    fn command(dir: &tempfile::TempDir) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(dir.path().join("agent.toml"))
+            .arg("--home")
+            .arg(dir.path().join("home"));
+        cmd
+    }
+
+    fn follow(&self) -> Command {
+        let mut cmd = Self::command(&self.dir);
+        cmd.args(["goal-follow", &self.session, "--wait-seconds", "15"]);
+        cmd
+    }
+
+    async fn status(&self) -> Value {
+        let result = Self::command(&self.dir)
+            .args(["goal-status", &self.session])
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice(&result.stdout).unwrap()
+    }
+}
+
+fn ready_goal_reads() -> [Read; 3] {
+    [
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+        current(epic("done", 4)),
+    ]
+}
+
+#[tokio::test]
+async fn foreground_goal_refuses_tools_injected_by_configured_skills() {
+    for mode in ["allow", "ask"] {
+        let workboard = board(
+            [current(epic("in_review", 2))]
+                .into_iter()
+                .chain(ready_goal_reads())
+                .collect(),
+        )
+        .await;
+        let model = start(vec![
+            ok(text_body("Waiting for review")),
+            ok(text_body("Reviewed work is ready")),
+        ])
+        .await;
+        let goal = WaitingGoalFixture::start(&workboard, &model, Some(mode)).await;
+        let before = std::fs::read(&goal.journal).unwrap();
+        {
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request: Value = serde_json::from_str(&requests[0]).unwrap();
+            let tools = request["tools"].as_array().unwrap();
+            for name in ["read_file", "skill_activate", "skill_read"] {
+                assert!(tools.iter().any(|tool| tool["function"]["name"] == name));
+            }
+        }
+
+        let result = goal.follow().output().await.unwrap();
+        let details = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!result.status.success(), "skill approval {mode}: {details}");
+        assert!(
+            details.contains("only scoped local file tools"),
+            "{details}"
+        );
+        assert_eq!(std::fs::read(&goal.journal).unwrap(), before);
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
+    }
+}
+
+async fn signal_follower_at(
+    goal: &WaitingGoalFixture,
+    reached: oneshot::Receiver<()>,
+    signal: libc::c_int,
+) -> Output {
+    let follower = goal
+        .follow()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), reached)
+        .await
+        .expect("follower never reached the held request")
+        .unwrap();
+    let pid = follower.id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+    tokio::time::timeout(Duration::from_secs(8), follower.wait_with_output())
+        .await
+        .expect("follower did not stop after the signal")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn foreground_signal_during_workboard_read_leaves_waiting_goal_resumable() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![
+        ok(text_body("Waiting for review")),
+        ok(text_body("Explicitly resumed the authorized task")),
+    ])
+    .await;
+    let goal = WaitingGoalFixture::start(&workboard, &model, None).await;
+    let before = goal.status().await;
+    assert_eq!(before["disposition"], "waiting");
+    assert_eq!(before["requests_reserved"], 1);
+    assert_eq!(before["tools_reserved"], 0);
+    let journal = std::fs::read(&goal.journal).unwrap();
+
+    let (received_tx, received_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    {
+        let mut seen = workboard.seen.lock().unwrap();
+        seen.expected.push_back(ready_goal_reads()[0].clone());
+        seen.hold_next = Some((received_tx, release_rx));
+    }
+    let cancelled = signal_follower_at(&goal, received_rx, libc::SIGINT).await;
+    let _ = release_tx.send(());
+    assert_eq!(cancelled.status.code(), Some(4), "{cancelled:?}");
+    assert!(!String::from_utf8_lossy(&cancelled.stdout).contains("run_started"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1"]
+    );
+    assert_eq!(
+        goal.status().await,
+        before,
+        "pre-admission signal changed goal state"
+    );
+    assert_eq!(std::fs::read(&goal.journal).unwrap(), journal);
+
+    workboard
+        .seen
+        .lock()
+        .unwrap()
+        .expected
+        .extend(ready_goal_reads());
+    let resumed = WaitingGoalFixture::command(&goal.dir)
+        .args([
+            "run",
+            "--session",
+            &goal.session,
+            "Resume the reviewed task",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let after = goal.status().await;
+    assert_eq!(after["goal_id"], before["goal_id"]);
+    assert_eq!(after["disposition"], "verified");
+    assert_eq!(after["requests_reserved"], 2);
+    assert_eq!(after["tools_reserved"], 0);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1"]
+    );
+}
+
+#[tokio::test]
+async fn foreground_signal_during_admitted_model_request_cancels_goal() {
+    let workboard = board(
+        [current(epic("in_review", 2))]
+            .into_iter()
+            .chain(ready_goal_reads().into_iter().take(2))
+            .collect(),
+    )
+    .await;
+    let (model, received, release) = start_with_response_gate(
+        vec![
+            ok(text_body("Waiting for review")),
+            ok(text_body("This pending response should not be used")),
+        ],
+        1,
+    )
+    .await;
+    // A configured but disabled skill does not add to the effective tools.
+    let goal = WaitingGoalFixture::start(&workboard, &model, Some("deny")).await;
+    let before = goal.status().await;
+    assert_eq!(before["disposition"], "waiting");
+    assert_eq!(before["requests_reserved"], 1);
+    let cancelled = signal_follower_at(&goal, received, libc::SIGTERM).await;
+    let _ = release.send(());
+    assert_eq!(cancelled.status.code(), Some(4), "{cancelled:?}");
+    let stdout = String::from_utf8(cancelled.stdout).unwrap();
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| event["type"] == "run_started"));
+    assert_eq!(terminal(&events)["status"], "cancelled");
+    let after = goal.status().await;
+    assert_eq!(after["goal_id"], before["goal_id"]);
+    assert_eq!(after["disposition"], "cancelled");
+    assert_eq!(after["requests_reserved"], 2);
+    assert_eq!(after["tools_reserved"], 0);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1", "DEMO-2"]
+    );
+}
+
 async fn foreground_goal_refuses_changed_authority(change_config: bool) {
     foreground_goal_negative(change_config, false).await;
 }
@@ -939,7 +1325,7 @@ impl WorkerCli {
     }
 }
 
-fn ready_goal_reads(revision: i64) -> [Read; 2] {
+fn worker_ready_goal_reads(revision: i64) -> [Read; 2] {
     let mut child = ready_child();
     child["revision"] = (revision - 1).into();
     [
@@ -974,7 +1360,7 @@ async fn worker_drained_during_readiness_does_not_admit_the_stale_wakeup() {
     };
     {
         let mut seen = board.seen.lock().unwrap();
-        seen.expected = ready_goal_reads(3).into();
+        seen.expected = worker_ready_goal_reads(3).into();
         seen.hold = Some(gate.clone());
     }
     let mut child = cli.start().await;
@@ -1054,7 +1440,7 @@ async fn worker_killed_during_readiness_can_reacquire_without_admitting_the_stal
     };
     {
         let mut seen = board.seen.lock().unwrap();
-        seen.expected = ready_goal_reads(3).into();
+        seen.expected = worker_ready_goal_reads(3).into();
         seen.hold = Some(gate.clone());
     }
     let mut child = cli.start().await;
@@ -1147,7 +1533,7 @@ async fn worker_killed_before_a_provider_reply_does_not_refund_its_final_request
             .unwrap()
     };
     let binding = current().binding;
-    board.seen.lock().unwrap().expected = ready_goal_reads(3).into();
+    board.seen.lock().unwrap().expected = worker_ready_goal_reads(3).into();
     let mut first = cli.start().await;
     tokio::time::timeout(std::time::Duration::from_secs(5), held)
         .await
@@ -1160,7 +1546,7 @@ async fn worker_killed_before_a_provider_reply_does_not_refund_its_final_request
     first.wait().await.unwrap();
     let journal = setup.session_path(&cli.session);
     let prefix = std::fs::read(&journal).unwrap();
-    board.seen.lock().unwrap().expected = ready_goal_reads(4).into();
+    board.seen.lock().unwrap().expected = worker_ready_goal_reads(4).into();
     let restarted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         cli.worker("run").output(),
@@ -1337,7 +1723,7 @@ async fn cold_backup_restore_keeps_worker_dispatch_disabled_without_replaying_wo
         .unwrap()
         .status
         .success());
-    board.seen.lock().unwrap().expected = ready_goal_reads(3)
+    board.seen.lock().unwrap().expected = worker_ready_goal_reads(3)
         .into_iter()
         .chain([current(epic("in_review", 4))])
         .collect();

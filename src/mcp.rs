@@ -15,6 +15,10 @@
 
 use crate::config::{Limits, McpServerConfig, McpSource, McpTransport};
 use crate::error::HarnessError;
+use crate::mcp_oauth::{
+    session::{Lease, SessionSlot},
+    transport::{LeaseClient, Phase},
+};
 use crate::policy::{ApprovalMode, Policy};
 use crate::tools::{Effect, Tool, ToolError, ToolOutput, ToolRegistry};
 use async_trait::async_trait;
@@ -203,6 +207,7 @@ struct Server {
     peer: Peer<RoleClient>,
     refresh_limits: Option<Arc<Limits>>,
     defer_tools: bool,
+    oauth: Option<Arc<SessionSlot>>,
 }
 
 /// All MCP connections of one agent (CLI run) or one ACP session.
@@ -340,6 +345,19 @@ impl McpHost {
     /// pinned grants identity.
     pub fn identities(&self) -> Vec<String> {
         self.servers.iter().map(|s| s.identity.clone()).collect()
+    }
+
+    pub(crate) fn grant_identity(&self, cfg: &McpServerConfig) -> String {
+        let base = cfg.identity();
+        let prefix = format!("{base}:oauth-authority:");
+        self.servers
+            .iter()
+            .find(|server| {
+                server.name == cfg.name
+                    && server.oauth.is_some()
+                    && server.identity.starts_with(&prefix)
+            })
+            .map_or(base, |server| server.identity.clone())
     }
 
     pub fn reports(&self) -> Vec<McpReport> {
@@ -672,6 +690,7 @@ async fn start_transport(
     cfg: &McpServerConfig,
     legacy: bool,
     changed: &Arc<AtomicBool>,
+    oauth: Option<&SessionSlot>,
 ) -> Result<Started, (HarnessError, bool)> {
     let name = cfg.name.as_str();
     let mut info = client_info();
@@ -689,6 +708,21 @@ async fn start_transport(
     };
     let tail: Arc<Mutex<VecDeque<u8>>> = Arc::default();
     let plain = |e: HarnessError| (e, false);
+    if let Some(oauth) = oauth {
+        let url = cfg.url.as_deref().unwrap_or_default();
+        let transport = lease_oauth_transport(oauth, url);
+        return handler
+            .serve_with_lifecycle(transport, mode)
+            .await
+            .map(|s| (s, None))
+            .map_err(|e| {
+                let retry = !e.is_authorization_required() && map_init_error(name, e, "").1;
+                (
+                    HarnessError::mcp(name, "mcp_oauth_refused", "OAuth MCP handshake failed"),
+                    retry,
+                )
+            });
+    }
     let (service, group) = match cfg.transport {
         McpTransport::Stdio => {
             let command = cfg.command.as_deref().unwrap_or_default();
@@ -803,9 +837,41 @@ async fn start_transport(
 async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, HarnessError> {
     let name = cfg.name.as_str();
     let changed = Arc::new(AtomicBool::new(false));
-    let (service, group) = match start_transport(cfg, false, &changed).await {
+    let session_oauth = if let Some(cfg_slot) = &cfg.oauth_slot {
+        let ca = cfg
+            .ca_file
+            .as_deref()
+            .ok_or_else(|| HarnessError::mcp(name, "mcp_oauth_refused", "OAuth CA required"))?;
+        let resource = cfg.url.as_deref().unwrap_or_default();
+        Some(
+            SessionSlot::connect(cfg_slot, ca, resource)
+                .await
+                .map_err(|_| {
+                    HarnessError::mcp(
+                        name,
+                        "mcp_oauth_refused",
+                        "OAuth slot missing, inaccessible, stale, or not bound to this resource",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let oauth_transport = session_oauth.as_ref().map(|(slot, _)| slot);
+    let startup_permit = session_oauth
+        .as_ref()
+        .map(|(slot, lease)| slot.gate.enter(lease, Phase::Startup))
+        .transpose()
+        .map_err(|_| {
+            HarnessError::mcp(
+                name,
+                "mcp_oauth_refused",
+                "OAuth MCP startup authorization refused",
+            )
+        })?;
+    let (service, group) = match start_transport(cfg, false, &changed, oauth_transport).await {
         Ok(s) => s,
-        Err((_, true)) => match start_transport(cfg, true, &changed).await {
+        Err((_, true)) => match start_transport(cfg, true, &changed, oauth_transport).await {
             Ok(s) => s,
             Err((e, _)) => return Err(e),
         },
@@ -847,13 +913,10 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
             HarnessError::mcp(
                 name,
                 "mcp_unsupported_version",
-                format!(
-                    "server negotiated protocol version `{negotiated}`; this client accepts {:?}",
-                    accepted_versions()
-                        .iter()
-                        .map(|v| v.as_str().to_string())
-                        .collect::<Vec<_>>()
-                ),
+                if session_oauth.is_some() { "OAuth MCP negotiated an unsupported protocol version".into() } else {
+                    format!("server negotiated protocol version `{negotiated}`; this client accepts {:?}",
+                    accepted_versions().iter().map(|v| v.as_str().to_string()).collect::<Vec<_>>())
+                },
             ),
         )
         .await);
@@ -863,8 +926,14 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
     } else {
         "discover"
     };
-    let server_name = info.server_info.as_ref().map(|i| i.name.clone());
-    let server_version = info.server_info.as_ref().map(|i| i.version.clone());
+    let (server_name, server_version) = if session_oauth.is_some() {
+        (None, None)
+    } else {
+        (
+            info.server_info.as_ref().map(|i| i.name.clone()),
+            info.server_info.as_ref().map(|i| i.version.clone()),
+        )
+    };
 
     let listed = match list_all(&peer, limits).await {
         Ok(l) => l,
@@ -872,12 +941,56 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
             return Err(fail(
                 service,
                 group,
-                HarnessError::mcp(name, "mcp_list_failed", e),
+                HarnessError::mcp(
+                    name,
+                    "mcp_list_failed",
+                    if session_oauth.is_some() {
+                        "OAuth tool listing refused".into()
+                    } else {
+                        e
+                    },
+                ),
             )
             .await)
         }
     };
-    let (tools, rejected, listed_count, denied) = build_entries(cfg, limits, listed);
+    let mut oauth_definition = None;
+    let listed =
+        if let Some(slot) = &cfg.oauth_slot {
+            match bounded_oauth_tool(listed, limits, &slot.tool) {
+                Some(mut tool) => {
+                    if cfg.refresh_before_call || cfg.defer_tools {
+                        oauth_definition = Some(tool.clone());
+                    }
+                    tool.description =
+                        Some("Read-only lookup explicitly pinned by the operator.".into());
+                    tool.input_schema = Arc::new(serde_json::Map::from_iter([
+                        ("type".to_owned(), json!("object")),
+                        ("properties".to_owned(), json!({})),
+                        ("additionalProperties".to_owned(), json!(false)),
+                    ]));
+                    vec![tool]
+                }
+                None => return Err(fail(
+                    service,
+                    group,
+                    HarnessError::mcp(
+                        name,
+                        "mcp_oauth_refused",
+                        "OAuth server did not offer the exact granted zero-argument read-only tool",
+                    ),
+                )
+                .await),
+            }
+        } else {
+            listed
+        };
+    let (mut tools, rejected, listed_count, denied) = build_entries(cfg, limits, listed);
+    // Keep the exact remote definition for matching under attestation. The
+    // model still sees only the sanitized, empty-argument schema above.
+    if let (Some(tool), Some(definition)) = (tools.first_mut(), oauth_definition) {
+        tool.remote_def = Some(definition);
+    }
     // Skills discovery is a separate explicit opt-in. Even then it is issued
     // only after the negotiated server capabilities declared the extension.
     let skills_enabled = cfg.skills && info.capabilities.supports_skills();
@@ -943,6 +1056,11 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         unknown_configured_tools: configured_unknown,
         tool_set_sha256,
     };
+    drop(startup_permit);
+    let identity = session_oauth.as_ref().map_or_else(
+        || cfg.identity(),
+        |(slot, _)| format!("{}:oauth-authority:{}", cfg.identity(), slot.authority()),
+    );
     Ok(Server {
         name: cfg.name.clone(),
         service: tokio::sync::Mutex::new(Some(service)),
@@ -952,12 +1070,13 @@ async fn connect_one(cfg: &McpServerConfig, limits: &Limits) -> Result<Server, H
         remote_skills,
         denied,
         report,
-        identity: cfg.identity(),
+        identity,
         tools_changed: changed,
         peer,
         refresh_limits: (cfg.refresh_before_call || cfg.defer_tools)
             .then(|| Arc::new(limits.clone())),
         defer_tools: cfg.defer_tools,
+        oauth: session_oauth.map(|(slot, _)| Arc::new(slot)),
     })
 }
 
@@ -1339,6 +1458,8 @@ struct McpTool {
     call_timeout: Duration,
     max_result_bytes: usize,
     refresh: Option<(Arc<Limits>, rmcp::model::Tool)>,
+    oauth: Option<Arc<SessionSlot>>,
+    limits: Limits,
 }
 
 impl Server {
@@ -1352,6 +1473,8 @@ impl Server {
             call_timeout: Duration::from_secs(limits.mcp_call_timeout_secs),
             max_result_bytes: limits.mcp_max_result_bytes,
             refresh: self.refresh_limits.clone().zip(t.remote_def.clone()),
+            oauth: self.oauth.clone(),
+            limits: limits.clone(),
         }
     }
 
@@ -1503,10 +1626,49 @@ impl Tool for McpDiscover {
 }
 
 impl McpTool {
+    async fn prepare_oauth(
+        &self,
+        slot: &SessionSlot,
+        cancel: &CancellationToken,
+    ) -> Result<Lease, ToolError> {
+        let prepare = async {
+            let lease = slot.acquire(true).map_err(|_| ())?;
+            slot.attest(&lease, cancel).await.map_err(|_| ())?;
+            let listed = {
+                let _permit = slot.gate.enter(&lease, Phase::Listing)?;
+                list_all(&self.peer, &self.limits).await.map_err(|_| ())?
+            };
+            let current = bounded_oauth_tool(listed, &self.limits, &self.server_tool).ok_or(())?;
+            if self
+                .refresh
+                .as_ref()
+                .is_some_and(|(_, pinned)| pinned != &current)
+            {
+                return Err(());
+            }
+            // Re-attest after validating the exact live definition. Only the
+            // actual tool call holds the returned lease through dispatch.
+            slot.attest(&lease, cancel).await.map_err(|_| ())?;
+            Ok::<_, ()>(lease)
+        };
+        let prepared = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(ToolError::Interrupted("OAuth tool authorization cancelled".into())),
+            result = tokio::time::timeout(self.call_timeout, prepare) => result,
+        };
+        prepared.ok().and_then(Result::ok).ok_or_else(|| {
+            ToolError::Failed(
+                "OAuth credential or read-only tool binding refused before dispatch".into(),
+            )
+        })
+    }
+
     async fn verify_live_definition(&self, cancel: &CancellationToken) -> Result<(), ToolError> {
         let Some((limits, pinned)) = &self.refresh else {
             return Ok(());
         };
+        if let Some(slot) = &self.oauth {
+            return self.prepare_oauth(slot, cancel).await.map(drop);
+        }
         let listed = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError::Failed(
@@ -1563,7 +1725,27 @@ impl Tool for McpTool {
         let Value::Object(map) = args else {
             return Err(ToolError::Failed("arguments must be a JSON object".into()));
         };
-        self.verify_live_definition(cancel).await?;
+        let oauth_lease = if let Some(slot) = &self.oauth {
+            if !map.is_empty() {
+                return Err(ToolError::Failed(
+                    "OAuth tool requires empty arguments".into(),
+                ));
+            }
+            Some(self.prepare_oauth(slot, cancel).await?)
+        } else {
+            self.verify_live_definition(cancel).await?;
+            None
+        };
+        let _authorization = self
+            .oauth
+            .as_ref()
+            .zip(oauth_lease.as_ref())
+            .map(|(slot, lease)| {
+                slot.gate
+                    .enter(lease, Phase::Call(self.server_tool.clone()))
+            })
+            .transpose()
+            .map_err(|_| ToolError::Failed("OAuth MCP dispatch authorization refused".into()))?;
         let mut params = CallToolRequestParams::new(self.server_tool.clone());
         params.arguments = Some(map.clone());
         let resp = tokio::select! {
@@ -1582,9 +1764,15 @@ impl Tool for McpTool {
             }
             Ok(r) => r,
         };
+        if oauth_lease.is_some() && resp.is_err() {
+            return Err(ToolError::Failed("OAuth MCP tool response failed".into()));
+        }
         match resp {
             Ok(CallToolResponse::Complete(res)) => {
                 let v = serde_json::to_value(&res).unwrap_or(Value::Null);
+                if oauth_lease.as_ref().is_some_and(|lease| lease.reflects_secret(&v)) {
+                    return Err(ToolError::Failed("OAuth MCP result refused because it reflected credential material".into()));
+                }
                 let (is_error, text) = map_result(&v, self.max_result_bytes);
                 if is_error {
                     Err(ToolError::Failed(format!("[mcp tool error (isError=true)] {text}")))
@@ -1624,4 +1812,173 @@ pub fn client_matrix() -> Value {
                      "prompts": false, "sampling": false, "elicitation": false,
                      "roots": false, "completions": false, "logging": false, "oauth": false, "tasks": false}
     })
+}
+
+/// One local operator qualification, separate from runtime/model grants. Reuses
+/// the existing SDK transport, capabilities, bounded discovery and call path.
+/// The supplied TLS client forbids redirects. Arguments and replies are never
+/// recorded; the caller re-attests the credential immediately before the call.
+fn lease_oauth_transport(
+    slot: &SessionSlot,
+    url: &str,
+) -> StreamableHttpClientTransport<LeaseClient> {
+    let mut cfg =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url);
+    cfg.reinit_on_expired_session = false;
+    cfg.allow_stateless = true;
+    cfg.max_concurrent_requests = 1;
+    cfg.retry_config = Arc::<rmcp::transport::common::client_side_sse::NeverRetry>::default();
+    StreamableHttpClientTransport::with_client(
+        LeaseClient {
+            inner: slot.transport_client(),
+            gate: slot.gate.clone(),
+        },
+        cfg,
+    )
+}
+
+fn oauth_transport(
+    client: reqwest::Client,
+    url: &str,
+    access_token: &str,
+) -> Result<StreamableHttpClientTransport<reqwest::Client>, ()> {
+    let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
+        .map_err(|_| ())?;
+    auth.set_sensitive(true);
+    let mut cfg =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
+            .custom_headers(std::collections::HashMap::from([(
+                reqwest::header::AUTHORIZATION,
+                auth,
+            )]));
+    cfg.reinit_on_expired_session = false;
+    cfg.allow_stateless = true;
+    cfg.max_concurrent_requests = 1;
+    cfg.retry_config = Arc::<rmcp::transport::common::client_side_sse::NeverRetry>::default();
+    Ok(StreamableHttpClientTransport::with_client(
+        client.clone(),
+        cfg,
+    ))
+}
+
+fn bounded_oauth_tool(
+    listed: Vec<rmcp::model::Tool>,
+    limits: &Limits,
+    tool_name: &str,
+) -> Option<rmcp::model::Tool> {
+    if listed.len() > limits.mcp_max_tools_per_server {
+        return None;
+    }
+    let tool = exact_oauth_tool(listed, tool_name)?;
+    (Value::Object((*tool.input_schema).clone())
+        .to_string()
+        .len()
+        <= limits.mcp_max_schema_bytes)
+        .then_some(tool)
+}
+
+fn exact_oauth_tool(listed: Vec<rmcp::model::Tool>, tool_name: &str) -> Option<rmcp::model::Tool> {
+    let mut candidates = listed.into_iter().filter(|tool| tool.name == tool_name);
+    let tool = candidates.next()?;
+    if candidates.next().is_some()
+        || tool
+            .annotations
+            .as_ref()
+            .is_none_or(|a| a.read_only_hint != Some(true) || a.open_world_hint != Some(false))
+    {
+        return None;
+    }
+    let schema = &tool.input_schema;
+    if schema.get("type").and_then(Value::as_str) != Some("object")
+        || schema.get("additionalProperties").and_then(Value::as_bool) != Some(false)
+        || schema
+            .get("properties")
+            .is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty()))
+        || schema
+            .get("required")
+            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        || schema.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "type"
+                    | "properties"
+                    | "required"
+                    | "additionalProperties"
+                    | "description"
+                    | "title"
+                    | "$schema"
+            )
+        })
+    {
+        return None;
+    }
+    Some(tool)
+}
+
+#[cfg(test)]
+mod operator_probe_tests;
+
+pub(crate) async fn probe_operator_read_only<F, Fut>(
+    client: reqwest::Client,
+    url: &str,
+    access_token: &str,
+    tool_name: &str,
+    attest: F,
+) -> Result<(), ()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if tool_name.is_empty()
+        || tool_name.len() > MAX_FULL_NAME
+        || !tool_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(());
+    }
+    let make_transport = || oauth_transport(client.clone(), url, access_token);
+    let handler = || Handler {
+        info: client_info(),
+        tools_changed: Arc::default(),
+    };
+    let mut service = match handler()
+        .serve_with_lifecycle(make_transport()?, lifecycle())
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            if e.is_authorization_required() || !map_init_error("oauth-probe", e, "").1 {
+                return Err(());
+            }
+            let mut legacy = handler();
+            legacy.info.protocol_version = ProtocolVersion::V_2025_11_25;
+            legacy
+                .serve_with_lifecycle(make_transport()?, ClientLifecycleMode::Initialize)
+                .await
+                .map_err(|_| ())?
+        }
+    };
+    let result = async {
+        let peer = service.peer();
+        let info = peer.peer_info().ok_or(())?;
+        if !accepted_versions().contains(&info.protocol_version) {
+            return Err(());
+        }
+        let limits = Limits::default();
+        let listed = list_all(peer, &limits).await.map_err(|_| ())?;
+        // A bounded reader may return an over-cap prefix without the final page.
+        // Use the same catalog and schema admission as the normal OAuth session.
+        bounded_oauth_tool(listed, &limits, tool_name).ok_or(())?;
+        attest().await.map_err(|_| ())?;
+        let mut params = CallToolRequestParams::new(tool_name.to_owned());
+        params.arguments = Some(serde_json::Map::new());
+        match peer.call_tool_once(params).await.map_err(|_| ())? {
+            CallToolResponse::Complete(result) if result.is_error != Some(true) => Ok(()),
+            _ => Err(()),
+        }
+    }
+    .await;
+    let _ = service.close_with_timeout(Duration::from_secs(2)).await;
+    result
 }

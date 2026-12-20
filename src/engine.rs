@@ -10,6 +10,7 @@ mod compaction;
 pub mod delegation;
 mod durable_goal;
 mod goal_boundary;
+pub(crate) mod goal_reviewer;
 use crate::journal::goals::{
     Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
 };
@@ -166,6 +167,7 @@ pub struct Engine {
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
     pub goal: Option<crate::goal::WorkboardGoal>,
+    pub(crate) goal_reviewer: Option<goal_reviewer::Reviewer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1136,6 +1138,15 @@ impl Engine {
             .await
     }
 
+    /// The foreground follower admits only these scoped local file tools.
+    pub const FOREGROUND_GOAL_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+    ];
+
     /// Recheck one exact waiting goal without compaction or approval overrides.
     /// Its disposition and identity are checked under the session writer lock.
     pub async fn follow_waiting_goal(
@@ -1146,6 +1157,20 @@ impl Engine {
         foreground_deadline: Instant,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, HarnessError> {
+        // Engine construction can add effective grants (e.g. skill tools)
+        // outside grants.tools. Refuse instead of changing the pinned grants
+        // or offering those tools during a foreground continuation.
+        if self
+            .policy
+            .granted_tools
+            .iter()
+            .any(|tool| !Self::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(HarnessError::Config(
+                "goal-follow requires only scoped local file tools in the effective tool policy"
+                    .into(),
+            ));
+        }
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
         engine.run_owned(
@@ -1662,17 +1687,41 @@ impl Engine {
 
         if resumed {
             let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
-            if let Some(waiting) = durable_goal::preflight(
+            let preflight = durable_goal::preflight(
                 self,
                 &mut ctx,
                 &state,
                 &mut goal_state,
                 &mut req.task,
-                &cancel,
-                deadline,
+                durable_goal::PreflightControl {
+                    cancel: &cancel,
+                    deadline,
+                    foreground_follow: foreground_task_len.is_some(),
+                },
             )
-            .await?
-            {
+            .await?;
+            let preflight = match (preflight, foreground_task_len) {
+                (None, Some(len)) => {
+                    // Frame the validated scope before the operator's pre-armed
+                    // instruction. This is still one admitted, budgeted request.
+                    let verified_scope = req.task.split_off(len);
+                    req.task = format!(
+                        "{}\n\n[Operator continuation within the verified scope]\n{}",
+                        verified_scope.trim(),
+                        req.task
+                    );
+                    // Until admission, a signal or deadline stops only the follow.
+                    pre_check(&cancel, deadline).map(|stop| {
+                        durable_goal::not_admitted(
+                            &session_id,
+                            stop_status(stop),
+                            stop_reason(stop),
+                        )
+                    })
+                }
+                (outcome, _) => outcome,
+            };
+            if let Some(waiting) = preflight {
                 if let Some(goal) = &ctx.goal_progress {
                     ctx.emit(Event::GoalStatus {
                         goal_id: goal.binding.goal_id.clone(),
@@ -1681,16 +1730,6 @@ impl Engine {
                     });
                 }
                 return Ok(waiting);
-            }
-            if let Some(len) = foreground_task_len {
-                // Frame the validated scope before the operator's pre-armed
-                // instruction. This is still one admitted, budgeted request.
-                let verified_scope = req.task.split_off(len);
-                req.task = format!(
-                    "{}\n\n[Operator continuation within the verified scope]\n{}",
-                    verified_scope.trim(),
-                    req.task
-                );
             }
         }
         // The control lock serializes pause/drain/cancel with the durable
@@ -1718,6 +1757,9 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if waiting_goal.is_some() {
+            durable_goal::transition(&mut ctx, GoalDisposition::Runnable)?;
+        }
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
@@ -3540,6 +3582,7 @@ impl Engine {
                     if reason.as_deref().is_some_and(|s| {
                         s.starts_with("goal_awaiting_review")
                             || s.starts_with("goal_no_actionable_work")
+                            || s.starts_with("goal_reviewer_pending")
                     }) =>
                 {
                     GoalDisposition::Waiting
@@ -3856,6 +3899,15 @@ impl Engine {
             self.append_result(ctx, messages, &cr, status, &text, false)?;
             return Ok(None);
         }
+        if let Some(reason) = goal_reviewer::send_denial(self, ctx, &call.name, &args) {
+            ctx.emit(Event::ToolDenied {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                reason: reason.clone(),
+            });
+            self.append_result(ctx, messages, &cr, "denied", &reason, false)?;
+            return Ok(None);
+        }
         // ---- approval: decided and journaled BEFORE the attempt/effect ----
         if mode != ApprovalMode::Allow {
             let (decision, source, reason): (&str, String, Option<String>) = match mode {
@@ -3968,6 +4020,7 @@ impl Engine {
             effect: effect.into(),
             check_id: chk.clone(),
         })?;
+        goal_reviewer::dispatch(self, ctx, &call.name, run_id, attempt_id)?;
         ctx.emit(Event::ToolAttempt {
             attempt_id: attempt_id.into(),
             call_id: call.id.clone(),
