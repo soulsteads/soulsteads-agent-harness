@@ -163,6 +163,9 @@ enum Cmd {
     /// Serve the Agent Client Protocol (ACP) over stdio. stdout carries protocol
     /// frames only; logs go to stderr.
     Acp,
+    /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
+    /// Requires the opt-in adapter described in docs/EDITORS.md.
+    Neovim,
     /// Serve an A2A agent or read a known task from a configured loopback peer.
     A2a {
         #[command(subcommand)]
@@ -447,6 +450,49 @@ fn default_home() -> PathBuf {
         .join(".local/share/soulsteads-harness")
 }
 
+fn launch_neovim(
+    loaded: &soulsteads_harness::config::Loaded,
+    config: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<(), HarnessError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let caller_dir = std::env::current_dir()?;
+    let requested = match &loaded.config.grants.workspace {
+        Some(workspace) => workspace.clone(),
+        None => caller_dir.clone(),
+    };
+    let workspace = permitted_workspace(loaded, &requested)?;
+    // Same PATH order as a normal editor launch, but never search relative to
+    // the workspace we are about to enter instead of the invoking directory.
+    let path = std::env::var_os("PATH");
+    let editor = path
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| caller_dir.join(dir).join("nvim"))
+        .find(|path| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access reads a live, NUL-terminated C string.
+            path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        })
+        .ok_or_else(|| HarnessError::Io("could not start Neovim: nvim not found on PATH".into()))?;
+    // Resolve relative inputs before the editor changes to the project directory.
+    let error = std::process::Command::new(editor)
+        .args(["-c", "CodeCompanionChat adapter=nativeHarness"])
+        .current_dir(workspace)
+        .env("SOULSTEADS_HARNESS_BIN", std::env::current_exe()?)
+        .env("SOULSTEADS_HARNESS_CONFIG", std::path::absolute(config)?)
+        .env("SOULSTEADS_HARNESS_HOME", std::path::absolute(home)?)
+        .exec();
+    Err(HarnessError::Io(format!(
+        "could not start Neovim (nvim on PATH): {error}"
+    )))
+}
+
 fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     let line = e.to_json().to_string();
     if jsonl {
@@ -597,6 +643,7 @@ async fn main() -> ExitCode {
             format: Format::Text,
             ..
         } | Cmd::Acp
+            | Cmd::Neovim
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
@@ -847,6 +894,10 @@ async fn main() -> ExitCode {
             .await
         }
         Cmd::Acp => match soulsteads_harness::acp::serve_stdio(loaded, home).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e, false),
+        },
+        Cmd::Neovim => match launch_neovim(&loaded, &cfg_path, &home) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
         },
