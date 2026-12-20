@@ -2,7 +2,7 @@
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
-**[Install from source](#install-from-source) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
+**[Install from source](#install-from-source) · [Use in Neovim](docs/EDITORS.md) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
@@ -27,6 +27,14 @@ Soulsteads Harness runs model sessions in a local workspace using explicitly gra
 ## Try it
 
 Start with the [read-only task example](#run-a-read-only-task). It creates a disposable project and demonstrates a bounded task before you configure a real workspace. For a safe orientation without running a session, use `soulsteads-harness --help`.
+
+### Neovim
+
+Follow the [one-time CodeCompanion setup](docs/EDITORS.md), then open a Harness chat:
+
+```sh
+soulsteads-harness --config ./agent.toml --home ./state neovim
+```
 
 ## Guides
 

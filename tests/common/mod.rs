@@ -70,7 +70,13 @@ pub fn sse(chunks: &[serde_json::Value]) -> String {
 }
 
 pub async fn start(steps: Vec<Step>) -> FakeServer {
-    start_inner(steps, None).await.0
+    start_inner(steps, None, false).await.0
+}
+
+/// Close the first response one byte before its advertised Content-Length.
+/// The full scripted body is delivered before the HTTP body read error.
+pub async fn start_with_truncated_first_response(steps: Vec<Step>) -> FakeServer {
+    start_inner(steps, None, true).await.0
 }
 
 /// Start the fake server with one scripted response held until the test releases it.
@@ -86,7 +92,7 @@ pub async fn start_with_response_gate(
 ) {
     let (received_tx, received_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let (server, _) = start_inner(steps, Some((gated_step, received_tx, release_rx))).await;
+    let (server, _) = start_inner(steps, Some((gated_step, received_tx, release_rx)), false).await;
     (server, received_rx, release_tx)
 }
 
@@ -97,6 +103,7 @@ async fn start_inner(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    truncate_first: bool,
 ) -> (FakeServer, ()) {
     // Tests build their own `reqwest::Client`s; the product installs the TLS
     // provider itself before it builds one (see `soulsteads_harness::tls`).
@@ -189,7 +196,7 @@ async fn start_inner(
                 let resp = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     step.status,
-                    step.body.len(),
+                    step.body.len() + usize::from(truncate_first && request_index == 0),
                     step.body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
