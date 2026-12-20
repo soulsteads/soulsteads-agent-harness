@@ -17,7 +17,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    process::{Child, Command},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdout, Command},
     sync::oneshot,
 };
 
@@ -178,9 +180,13 @@ fn writer_config(dir: &std::path::Path, workboard: &Board, receipt: Option<Value
     std::fs::write(&mcp, r#"
 import json
 import os
+from pathlib import Path
+import socket
 import sys
 import urllib.request
 assert os.environ["WORKBOARD_API_KEY"] == "wb_fixture_worker"
+startup_port = Path(__file__).with_name("workboard-startup-port")
+startup = None
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -190,6 +196,10 @@ for line in sys.stdin:
                           "error": {"code": -32601, "message": "Method not found"}}), flush=True)
         continue
     if request["method"] == "initialize":
+        if startup_port.exists():
+            startup = socket.create_connection(("127.0.0.1", int(startup_port.read_text())), timeout=30)
+            startup.sendall(b"initialize\n")
+            assert startup.recv(1) == b"R"
         result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}},
                   "serverInfo": {"name": "fixture-workboard", "version": "1"}}
     elif request["method"] == "tools/list":
@@ -222,6 +232,10 @@ for line in sys.stdin:
     else:
         raise AssertionError(request["method"])
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    if startup and request["method"] == "tools/list" and request.get("params", {}).get("cursor") == "last":
+        startup.sendall(b"tools/list\n")
+        startup.close()
+        startup = None
 "#).unwrap();
     format!(
         "writer_mcp_server=\"board\"\nwriter_origin={:?}\n[[mcp_servers]]\nname=\"board\"\ntransport=\"stdio\"\ncommand=\"/usr/bin/python3\"\nargs=[\"-B\", {:?}, {:?}, {:?}]\nenv_pass=[\"WORKBOARD_API_KEY\"]\ntools={{workboard_execute=\"allow\"}}\n",
@@ -1546,67 +1560,176 @@ async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
     );
 }
 
+const OWNER_STARTUP: Duration = Duration::from_secs(8);
+const REVIEW_POLL: Duration = Duration::from_secs(8);
+
+async fn owner_phase<T>(
+    child: &mut Child,
+    deadline: tokio::time::Instant,
+    stage: &str,
+    expected: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        status = child.wait() => Err(format!("owner exited before {stage}: {status:?}")),
+        result = expected => result.map_err(|error| format!("{stage}: {error}")),
+        _ = tokio::time::sleep_until(deadline) => Err(format!("owner timed out before {stage}")),
+    }
+}
+
+async fn review_poll(
+    child: &mut Child,
+    reached: oneshot::Receiver<()>,
+    budget: Duration,
+) -> Result<(), String> {
+    owner_phase(
+        child,
+        tokio::time::Instant::now() + budget,
+        "the held review poll",
+        async { reached.await.map_err(|error| error.to_string()) },
+    )
+    .await
+}
+
 async fn wait_for_review_poll(
     child: &mut Child,
     reached: oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::select! {
-            status = child.wait() => Err(format!("owner exited before the held review poll: {status:?}")),
-            result = reached => result.map_err(|error| format!("held review poll failed: {error}")),
-        }
-    })
-    .await
-    .map_err(|_| "owner never reached the held review poll".to_owned())?
+    review_poll(child, reached, REVIEW_POLL).await
 }
 
-async fn wait_for_original_owner_session(
-    owner: &mut Child,
-    trace: &std::path::Path,
-) -> Result<String, String> {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::select! {
-            status = owner.wait() => Err(format!("owner exited before announcing its session: {status:?}")),
-            session = async {
-                loop {
-                    let events = std::fs::read_to_string(trace).map_err(|error| error.to_string())?;
-                    for line in events.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
-                        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-                        if event["type"] == "session_started" {
-                            return event["session_id"].as_str().map(str::to_owned)
-                                .ok_or_else(|| "original owner announced no session ID".to_owned());
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            } => session,
-        }
-    })
+async fn startup_marker(reader: &mut BufReader<TcpStream>, expected: &str) -> Result<(), String> {
+    let mut marker = String::new();
+    reader
+        .read_line(&mut marker)
+        .await
+        .map_err(|error| error.to_string())?;
+    if marker == expected {
+        Ok(())
+    } else {
+        Err(format!("expected {expected:?}, received {marker:?}"))
+    }
+}
+
+async fn workboard_startup(
+    child: &mut Child,
+    listener: TcpListener,
+    started: tokio::time::Instant,
+    launch_budget: Duration,
+    handshake_budget: Duration,
+    initialization_delay: Duration,
+) -> Result<(), String> {
+    let mut writer = owner_phase(
+        child,
+        started + launch_budget,
+        "Workboard initialize",
+        async {
+            let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
+            let mut writer = BufReader::new(stream);
+            startup_marker(&mut writer, "initialize\n").await?;
+            Ok(writer)
+        },
+    )
+    .await?;
+    let initialized = tokio::time::Instant::now();
+    owner_phase(
+        child,
+        initialized + handshake_budget,
+        "the usable Workboard tool list",
+        async {
+            // Only the regression test intentionally holds this protocol reply.
+            if !initialization_delay.is_zero() {
+                tokio::time::sleep_until(initialized + initialization_delay).await;
+            }
+            writer
+                .write_all(b"R")
+                .await
+                .map_err(|error| error.to_string())?;
+            startup_marker(&mut writer, "tools/list\n").await
+        },
+    )
     .await
-    .map_err(|_| "owner did not announce its session before the startup deadline".to_owned())?
+}
+
+async fn owner_session(
+    pipe: &mut BufReader<ChildStdout>,
+    events: &mut Vec<String>,
+) -> Result<String, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if pipe
+            .read_line(&mut line)
+            .await
+            .map_err(|error| error.to_string())?
+            == 0
+        {
+            return Err("stdout closed without a session event".into());
+        }
+        let event: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        events.push(line.trim_end().to_owned());
+        if event["type"] == "session_started" {
+            return event["session_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "original owner announced no session ID".to_owned());
+        }
+    }
 }
 
 async fn original_review_owner(
     command: &mut Command,
     setup: &Setup<'_>,
     reached: oneshot::Receiver<()>,
+    initialization_delay: Duration,
 ) -> (Child, String) {
-    let trace = setup.dir.join("original-owner.jsonl");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = soulsteads_harness::config::Config::load_for_home(
+        &setup.dir.join("agent.toml"),
+        &setup.home(),
+    )
+    .unwrap();
+    // Leave the expectation open for the product's entire MCP contract
+    // and give its timer one second to report a rejected handshake.
+    let handshake = Duration::from_secs(settings.config.limits.mcp_connect_timeout_secs)
+        + Duration::from_secs(1);
+    let marker = setup.dir.join("workboard-startup-port");
+    std::fs::write(&marker, listener.local_addr().unwrap().port().to_string()).unwrap();
+    let started = tokio::time::Instant::now();
     let mut owner = command
-        .stdout(std::fs::File::create(&trace).unwrap())
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // Bound startup and the held viewer poll separately. The latter must
-    // observe a real poll after the owner announces its original session.
-    let started = wait_for_original_owner_session(&mut owner, &trace).await;
-    let session = started.unwrap_or_else(|error| {
-        panic!("{error}\n{}", std::fs::read_to_string(&trace).unwrap());
+    let mut pipe = BufReader::new(owner.stdout.take().unwrap());
+    let startup = workboard_startup(
+        &mut owner,
+        listener,
+        started,
+        OWNER_STARTUP,
+        handshake,
+        initialization_delay,
+    )
+    .await;
+    std::fs::remove_file(marker).unwrap();
+    startup.unwrap_or_else(|error| panic!("{error}"));
+    assert!(started.elapsed() >= initialization_delay);
+    let mut events = Vec::new();
+    let session = owner_phase(
+        &mut owner,
+        tokio::time::Instant::now() + OWNER_STARTUP,
+        "SessionStarted",
+        owner_session(&mut pipe, &mut events),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}\n{}", events.join("\n")));
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
     });
     let ready = wait_for_review_poll(&mut owner, reached).await;
-    let events = std::fs::read_to_string(&trace).unwrap();
-    assert!(ready.is_ok(), "{ready:?}\n{events}");
-    // The next viewer poll can begin only after the waiting transition is
-    // durable. Read the exact record once while the fixture holds that poll.
+    assert!(ready.is_ok(), "{ready:?}\n{}", events.join("\n"));
+    // Confirm the first poll persisted Waiting while the fixture still
+    // holds the response to the second request.
     let journal = std::fs::read_to_string(setup.session_path(&session)).unwrap();
     assert!(journal.lines().any(|line| {
         let row: Value = serde_json::from_str(line).unwrap();
@@ -1615,12 +1738,97 @@ async fn original_review_owner(
     (owner, session)
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
+async fn owner_startup_reports_early_exit_and_independent_missing_signals() {
+    let python = |program: &str| {
+        Command::new("/usr/bin/python3")
+            .args(["-B", "-c", program])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut early = python("raise SystemExit(23)");
+    let error = owner_phase(
+        &mut early,
+        tokio::time::Instant::now() + OWNER_STARTUP,
+        "Workboard initialize",
+        std::future::pending::<Result<(), String>>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("owner exited before Workboard initialize"),
+        "{error}"
+    );
+    assert_eq!(early.wait().await.unwrap().code(), Some(23));
+
+    let mut idle = python("import signal; signal.pause()");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let budget = Duration::from_millis(75);
+    let error = workboard_startup(
+        &mut idle,
+        listener,
+        tokio::time::Instant::now(),
+        budget,
+        budget,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, "owner timed out before Workboard initialize");
+
+    let mut stdout = BufReader::new(idle.stdout.take().unwrap());
+    let error = owner_phase(
+        &mut idle,
+        tokio::time::Instant::now() + budget,
+        "SessionStarted",
+        owner_session(&mut stdout, &mut Vec::new()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, "owner timed out before SessionStarted");
+
+    let (not_reached, reached) = oneshot::channel();
+    let error = review_poll(&mut idle, reached, budget).await.unwrap_err();
+    assert_eq!(error, "owner timed out before the held review poll");
+    drop(not_reached);
+    idle.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_startup_rejects_a_blocked_workboard_initialize() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = Command::new("/usr/bin/python3")
+        .args(["-B", "-c", "import signal, socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1]))); s.sendall(b'initialize\\n'); assert s.recv(1) == b'R'; signal.pause()"])
+        .arg(listener.local_addr().unwrap().port().to_string())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+    let error = workboard_startup(
+        &mut child,
+        listener,
+        tokio::time::Instant::now(),
+        OWNER_STARTUP,
+        Duration::from_millis(75),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "owner timed out before the usable Workboard tool list"
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_owner_can_wait_for_the_same_review_before_dispatching() {
     restarted_owner_waits_for_review(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_retry_reattaches_without_a_prompt_or_a_second_writer() {
     restarted_owner_waits_for_review(true).await;
 }
@@ -1698,7 +1906,8 @@ async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails(
         .arg("--home")
         .arg(&home)
         .args(["run", "Submit and wait for review"]);
-    let (mut owner, session) = original_review_owner(&mut command, &setup, original_wait).await;
+    let (mut owner, session) =
+        original_review_owner(&mut command, &setup, original_wait, Duration::ZERO).await;
     owner.kill().await.unwrap();
     drop(release_original);
     assert_eq!(
@@ -1907,6 +2116,7 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
     let invoke = |subcommand: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
         cmd.kill_on_drop(true)
+            .env("TOKIO_WORKER_THREADS", "2")
             .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
             .env("WORKBOARD_API_KEY", "wb_fixture_worker")
             .arg("--config")
@@ -1920,6 +2130,11 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
         invoke("run").arg("Submit and wait for independent review"),
         &setup,
         original_wait,
+        if chat_retry {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(8300)
+        },
     )
     .await;
     assert_eq!(model.requests.lock().unwrap().len(), 3);
