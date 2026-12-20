@@ -135,6 +135,21 @@ impl Dir {
         self.walk_components(&components(rel)?, create_mode)
     }
 
+    /// Create a private directory chain and persist each child entry before
+    /// descending. Sync even existing entries: an earlier attempt may have
+    /// created them but failed before its sync completed.
+    pub(crate) fn walk_durable(&self, rel: &Path, mode: u32) -> io::Result<Dir> {
+        let names = components(rel)?;
+        let empty = Path::new("");
+        let mut current = self.walk(empty, None)?;
+        for name in names {
+            let child = current.walk(Path::new(name), Some(mode))?;
+            current.sync(empty)?;
+            current = child;
+        }
+        Ok(current)
+    }
+
     fn walk_components(&self, comps: &[&OsStr], create_mode: Option<u32>) -> io::Result<Dir> {
         let mut cur: Option<OwnedFd> = None;
         for c in comps {

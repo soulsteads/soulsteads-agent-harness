@@ -114,6 +114,26 @@ fn config(
     file
 }
 
+fn route_config(
+    dir: &Path,
+    model: &FakeServer,
+    preferred: &Peer,
+    alternate: &Peer,
+    hint: &str,
+    primary_token_env: &str,
+) -> PathBuf {
+    let mut setup = Setup::new(dir, &model.url);
+    let extra = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{primary_token_env}'\n\n[a2a_peers.alternate]\naddress = '{}'\ntoken_env = 'RECOVERY_PEER_TOKEN'\n\n[a2a_preferences]\nreview = '{hint}'\n",
+        preferred.address, alternate.address,
+    );
+    setup.extra_toml = &extra;
+    setup.tools = &["a2a_send", "a2a_get_task"];
+    let file = dir.join("agent.toml");
+    std::fs::write(&file, setup.toml()).unwrap();
+    file
+}
+
 fn cli(dir: &Path, cfg: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     command.args([
@@ -123,6 +143,7 @@ fn cli(dir: &Path, cfg: &Path) -> Command {
         dir.join("home").to_str().unwrap(),
     ]);
     command.env("RECOVERY_PEER_TOKEN", TOKEN);
+    command.env_remove("UNSET_A2A_TEST_CREDENTIAL");
     command
 }
 
@@ -198,6 +219,105 @@ fn assert_reason(result: (bool, Value), reason: &str) {
         "{:?}",
         result.1
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn route_hints_do_not_replace_explicit_selection_or_approval() {
+    for (selected, approve, denial, sends) in [
+        ("missing", true, Some("unconfigured A2A peer"), 0),
+        (
+            "reviewer",
+            true,
+            Some("A2A peer bearer environment value is missing or invalid"),
+            0,
+        ),
+        ("alternate", false, None, 0),
+        ("alternate", true, None, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = peer(false).await;
+        let alternate = peer(false).await;
+        let args = json!({"peer": selected, "brief": "Review the local fixture only.", "return_immediately": true});
+        let model = start(vec![
+            ok(calls_body(&[(
+                "route-review",
+                "a2a_send",
+                &args.to_string(),
+            )])),
+            ok(text_body("Finished checking the configured route.")),
+        ])
+        .await;
+        let cfg = route_config(
+            dir.path(),
+            &model,
+            &preferred,
+            &alternate,
+            "reviewer",
+            "UNSET_A2A_TEST_CREDENTIAL",
+        );
+        let mut cmd = cli(dir.path(), &cfg);
+        cmd.arg("run").kill_on_drop(true);
+        if approve {
+            cmd.arg("--approve-ask");
+        }
+        let output = tokio::time::timeout(ACK_TIMEOUT, cmd.arg("Review this repository.").output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let session = serde_json::from_str::<Value>(stdout.lines().next().unwrap()).unwrap();
+        let path = Setup::new(dir.path(), &model.url)
+            .session_path(session["session_id"].as_str().unwrap());
+        let journal = std::fs::read_to_string(path).unwrap();
+        let tasks = model.requests.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        let wire: Value = serde_json::from_str(&tasks[0]).unwrap();
+        let tools = wire["tools"].as_array().unwrap();
+        let send = tools
+            .iter()
+            .find(|v| v["function"]["name"] == "a2a_send")
+            .unwrap();
+        assert!(
+            send["function"]["parameters"]["properties"]["peer"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("review: reviewer")
+        );
+        assert!(!stdout.contains(TOKEN) && !journal.contains(TOKEN));
+        assert!(preferred.seen.lock().unwrap().is_empty(), "{selected}");
+        assert_eq!(alternate.seen.lock().unwrap().len(), sends, "{selected}");
+        let records: Vec<Value> = journal
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let record_count = |kind| records.iter().filter(|r| r["kind"] == kind).count();
+        assert_eq!(record_count("tool_attempt"), sends, "{journal}");
+        if let Some(reason) = denial {
+            assert_eq!(record_count("approval_decision"), 0, "{journal}");
+            assert!(
+                tasks[1].contains(reason),
+                "second provider request did not report denial"
+            );
+        }
+        if !approve {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r["kind"] == "approval_decision" && r["decision"] == "deny"),
+                "{journal}"
+            );
+        }
+        if sends == 1 {
+            assert_eq!(*alternate.seen.lock().unwrap(), ["SendMessage"]);
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r["kind"] == "approval_decision" && r["decision"] == "allow"),
+                "{journal}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -282,17 +402,19 @@ async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
     let dir = tempfile::tempdir().unwrap();
-    let peer = peer(true).await;
+    let preferred = peer(true).await;
+    let alternate = peer(false).await;
     let model = start(model_schedule()).await;
-    let cfg = config(
+    let cfg = route_config(
         dir.path(),
         &model,
-        peer.address,
-        &["a2a_send", "a2a_get_task"],
-        "",
+        &preferred,
+        &alternate,
+        "reviewer",
+        "RECOVERY_PEER_TOKEN",
     );
     let (mut child, session) = coordinator(dir.path(), &cfg).await;
-    tokio::time::timeout(ACK_TIMEOUT, peer.notify_on_send.notified())
+    tokio::time::timeout(ACK_TIMEOUT, preferred.notify_on_send.notified())
         .await
         .unwrap();
     child.kill().await.unwrap();
@@ -300,11 +422,21 @@ async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
     let sent = receipt(dir.path(), &cfg, &session).await;
     assert_eq!(sent["outcome"], "unknown");
     let attempt = sent["attempt_id"].as_str().unwrap();
+    let updated_hint = route_config(
+        dir.path(),
+        &model,
+        &preferred,
+        &alternate,
+        "alternate",
+        "RECOVERY_PEER_TOKEN",
+    );
     assert_reason(
-        reconcile(dir.path(), &cfg, &session, attempt).await,
+        reconcile(dir.path(), &updated_hint, &session, attempt).await,
         "dispatch_unknown",
     );
-    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    assert_eq!(*preferred.seen.lock().unwrap(), ["SendMessage"]);
+    assert!(alternate.seen.lock().unwrap().is_empty());
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

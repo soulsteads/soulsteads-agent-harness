@@ -125,7 +125,7 @@ fn refuses_unrelated_changes_changed_workspace_and_nonregular_paths() {
 
 #[test]
 fn leaves_durable_recovery_evidence_when_a_later_write_cannot_start() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let path = f.work.join("approved");
     let second = f.work.join("second");
     fs::write(&second, b"original second").unwrap();
@@ -135,6 +135,21 @@ fn leaves_durable_recovery_evidence_when_a_later_write_cannot_start() {
         &["--path", "approved", "--path", "second"],
     ));
     let id = checkpoint["checkpoint"].as_str().unwrap();
+    // Bring a checkpoint into a separately prepared home whose parent entries
+    // were not synced by the capture path. Apply must persist its own chain.
+    let source = f
+        .home
+        .join("workspace-checkpoints")
+        .join(format!("{id}.json"));
+    f.home = f
+        ._tmp
+        .path()
+        .join("first-restore")
+        .join("nested")
+        .join("home");
+    let target = f.home.join("workspace-checkpoints");
+    fs::create_dir_all(&target).unwrap();
+    fs::copy(source, target.join(format!("{id}.json"))).unwrap();
     fs::write(&path, b"operator edit").unwrap();
     fs::write(&second, b"other edit").unwrap();
     let preview = ok(f.run("restore", &f.work, &[id]));
@@ -213,4 +228,24 @@ fn refused_checkpoint_paths_do_not_create_home_or_workspace_entries() {
     assert!(!f.home.exists());
     assert!(!f.capture().is_empty());
     assert!(f.home.join("workspace-checkpoints").is_dir());
+}
+
+#[test]
+fn refuses_git_administrative_workspaces_but_accepts_ordinary_worktrees() {
+    let f = Fixture::new();
+    let dot_git = f.work.join(".git");
+    let linked_metadata = dot_git.join("worktrees").join("test");
+    fs::create_dir_all(&linked_metadata).unwrap();
+    fs::write(linked_metadata.join("HEAD"), b"fixture").unwrap();
+    let bare = f._tmp.path().join("separate-store");
+    fs::create_dir_all(bare.join("objects")).unwrap();
+    fs::create_dir(bare.join("refs")).unwrap();
+    fs::write(bare.join("HEAD"), b"fixture").unwrap();
+    let alias = f._tmp.path().join("metadata-alias");
+    std::os::unix::fs::symlink(&linked_metadata, &alias).unwrap();
+    for root in [&dot_git, &linked_metadata, &alias, &bare] {
+        refused(f.run("create", root, &["--path", "HEAD"]), "Git metadata");
+    }
+    assert!(!f.home.exists());
+    assert!(!f.capture().is_empty());
 }

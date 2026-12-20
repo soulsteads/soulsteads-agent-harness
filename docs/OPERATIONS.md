@@ -257,6 +257,7 @@ previews; it does not isolate processes that already run with your OS access.
 The workspace must be separate from the Harness home and quiet during preview
 and apply: stop agents, editors that autosave, and other writers first. The
 checkpoint covers up to 32 existing, singly linked regular files (4 MiB total).
+Choose the worktree, not a Git administrative directory.
 It does not create or delete workspace files, follow symlinks within the
 workspace, snapshot Git metadata, change modes, or rewind any other effects.
 It refuses workspace replacement or unrelated file/directory changes after
@@ -267,7 +268,9 @@ same-filesystem bind mounts; those are not detected by this version.
 
 Checkpoint contents and pre-restore bytes are private files under
 `$SOULSTEADS_HARNESS_HOME/workspace-checkpoints/` (or the default Harness home).
-Treat them as sensitive. An interrupted or failed restore is not automatically
+Treat them as sensitive. Restore stops before touching workspace files if it
+cannot sync the recovery record and its directory chain. An interrupted or
+failed restore is not automatically
 rolled back. Its `restore-*.json` file lists every affected path and holds the
 pre-restore bytes (arrays of byte values); compare each current hash to the
 listed hashes before recovering anything. A separate outcome file marks a
@@ -350,8 +353,9 @@ stream succeeds, so incomplete attempts are not shown as part of the answer.
 An additional request can incur provider charges even when the failed stream
 reported no usage. Recovery is off by default and does not apply to shared
 delegation budgets, runs with `max_session_tokens`, completion checks, HTTP
-status failures, or malformed stream frames. The JSONL `provider_stream_retry`
-event names the failed request ordinal and stage.
+status failures, malformed stream frames, or refusals already reported by the
+provider. The JSONL `provider_stream_retry` event names the failed request
+ordinal and stage.
 
 `provider.max_tokens` requests a per-response generation limit from the
 provider. Actual usage and spend depend on the provider. The local threshold

@@ -238,6 +238,39 @@ async fn summary_is_consumed_after_reload_with_anchors_tail_and_real_wire_cap() 
     assert_eq!(requests.len(), 6);
 }
 #[tokio::test]
+async fn opted_in_reasoning_model_caps_tool_free_summary_without_setting_effort() {
+    let _serial = serial();
+    let d = tempfile::tempdir().unwrap();
+    let mut steps = initial();
+    steps.push(ok(text_body("Fixture evidence summarized.")));
+    let srv = start(steps).await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.provider_extra = "max_tokens = 80";
+    s.extra_toml = r#"
+[provider.reasoning]
+model = "fake-model"
+supported_levels = ["medium"]
+mode = "fixed"
+baseline = "medium"
+"#;
+    std::fs::write(s.workspace().join("old.txt"), "17.50\n".repeat(300)).unwrap();
+    std::fs::write(s.workspace().join("new.txt"), "recent").unwrap();
+    let (engine, _) = s.engine();
+    let sid = history(&engine).await;
+    engine
+        .compact(request(Some(&sid), ""), CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let summary: serde_json::Value = serde_json::from_str(&requests[4]).unwrap();
+    assert_eq!(summary["max_completion_tokens"], 80);
+    for absent in ["max_tokens", "tools", "reasoning_effort"] {
+        assert!(summary.get(absent).is_none(), "{summary}");
+    }
+}
+
+#[tokio::test]
 async fn failures_tools_truncation_cancel_are_charged_without_summary_or_retry() {
     let _serial = serial();
     for (fault, step) in [
@@ -539,6 +572,132 @@ fn cli_exit(cfg: &std::path::Path, home: &std::path::Path, args: &[&str]) -> (i3
         out.status.code().unwrap(),
         String::from_utf8(out.stdout).unwrap(),
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_compaction_refusal_is_charged_before_next_admission() {
+    for tokens in [(Some(100), Some(50)), (Some(100), None)] {
+        assert_compaction_refusal_is_charged(false, tokens).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_run_compaction_refusal_is_charged_before_next_admission() {
+    for tokens in [(Some(100), Some(50)), (Some(100), None)] {
+        assert_compaction_refusal_is_charged(true, tokens).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_refusal_is_charged_before_next_admission_without_usage() {
+    for in_run in [false, true] {
+        assert_compaction_refusal_is_charged(in_run, (None, None)).await;
+    }
+}
+
+async fn assert_compaction_refusal_is_charged(in_run: bool, tokens: (Option<u64>, Option<u64>)) {
+    const REFUSAL: &str = "private fixture refusal prose";
+    const CONTENT: &str = "private fixture summary prose";
+    let (prompt, completion) = tokens;
+    let (limit, reason) = match tokens {
+        (Some(_), Some(_)) => (if in_run { 160 } else { 158 }, "max_session_tokens"),
+        _ => (1000, "session_token_usage_unverifiable"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut steps = initial();
+    if in_run {
+        steps[2] = ok(calls_body(&[("b", "read_file", r#"{"path":"old.txt"}"#)]));
+        steps.push(ok(calls_body(&[(
+            "c",
+            "read_file",
+            r#"{"path":"new.txt"}"#,
+        )])));
+    }
+    for step in &mut steps {
+        let mut body: serde_json::Value = serde_json::from_str(&step.body).unwrap();
+        body["usage"] = serde_json::json!({"prompt_tokens": 1, "completion_tokens": 1});
+        step.body = body.to_string();
+    }
+
+    let mut refusal = serde_json::json!({
+        "model": "fixture-summary-model",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": CONTENT, "refusal": REFUSAL}}],
+    });
+    if prompt.is_some() || completion.is_some() {
+        refusal["usage"] =
+            serde_json::json!({"prompt_tokens": prompt, "completion_tokens": completion});
+    }
+    steps.push(ok(refusal.to_string()));
+    steps.push(ok(text_body("unexpected next provider request")));
+    let srv = start(steps).await;
+    let _serial = serial();
+    let mut s = Setup::new(dir.path(), &srv.url);
+    let threshold = if in_run { 8192 } else { 0 };
+    let limits = format!("auto_compact_bytes = {threshold}\nmax_session_tokens = {limit}");
+    s.limits = &limits;
+    std::fs::write(s.workspace().join("old.txt"), "old\n".repeat(500)).unwrap();
+    let new_file = if in_run {
+        "17.50\n".repeat(1200)
+    } else {
+        "new".into()
+    };
+    std::fs::write(s.workspace().join("new.txt"), new_file).unwrap();
+    let (cfg, home) = (s.config_path(), s.home());
+    let cli = |args: &[&str]| cli_exit(&cfg, &home, args);
+    let (code, out) = cli(&["run", "Original task: preserve the exact amount."]);
+    assert_eq!(code, 0, "{out}");
+    let first: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    let sid = first["session_id"].as_str().unwrap();
+    let (code, out) = cli(&["run", "--session", sid, "Correction: review is pending."]);
+    assert_eq!(code, 0, "{out}");
+    if !in_run {
+        let (code, out) = cli(&["context", "compact", "--session", sid]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("no retry performed"), "{out}");
+        assert!(!out.contains(REFUSAL) && !out.contains(CONTENT));
+        assert_eq!(srv.requests.lock().unwrap().len(), 5);
+    }
+    let (code, out) = cli(&["run", "--session", sid, "Continue the review."]);
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        if in_run { 6 } else { 5 },
+        "{reason}: next request must not be sent: {out}"
+    );
+    let compaction: serde_json::Value = serde_json::from_str(requests.last().unwrap()).unwrap();
+    assert!(compaction.get("tools").is_none(), "{compaction}");
+    assert_eq!(code, 6, "{reason}: {out}");
+    let end: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!(end["reason"], reason, "{out}");
+    assert!(!out.contains(REFUSAL) && !out.contains(CONTENT));
+    let raw = std::fs::read_to_string(s.session_path(sid)).unwrap();
+    assert!(!raw.contains(REFUSAL) && !raw.contains(CONTENT));
+    let records = SessionStore::new(&home, "tester").records(sid).unwrap();
+    let results: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::CompactionFinished { result } => Some(result),
+            _ => None,
+        })
+        .collect();
+    let [result] = results.as_slice() else {
+        panic!("expected one compaction result")
+    };
+    assert_eq!(result.status, "failed");
+    assert!(result.summary.is_none() && result.summary_sha256.is_none());
+    assert_eq!(
+        (result.prompt_tokens, result.completion_tokens),
+        (prompt, completion)
+    );
+    assert_eq!(
+        result.served_model.as_deref(),
+        Some("fixture-summary-model")
+    );
+    let diagnostic = result.diagnostic.as_ref().unwrap();
+    assert_eq!(diagnostic.kind, "response_refusal");
+    assert_eq!(diagnostic.stage, "response_validation");
+    assert_eq!(diagnostic.http_status, Some(200));
 }
 
 /// A later failed compact (HTTP 500) is charged exactly once, is not retried,
