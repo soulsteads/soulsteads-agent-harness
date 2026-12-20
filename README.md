@@ -35,11 +35,15 @@ Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoi
 
 ## Try it
 
-### Install from source
+### Install Harness
 
+<a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Follow the [build and install guide](docs/START-HERE.md#install-from-source). The linked prerelease is [source-only](docs/START-HERE.md#what-you-can-download).
+Choose a [native release package](docs/native-releases.md) for Linux or macOS,
+or follow the [source build guide](docs/START-HERE.md#install-from-source).
+The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+remains source-only.
 
 ### Run a read-only task
 

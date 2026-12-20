@@ -29,17 +29,11 @@ command execution.
 
 ### What you can download
 
-The [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
-contains source only. Download its source archive and follow the
-[matching build instructions](https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.1.0/README.md#install-from-source).
-There is no prebuilt binary or Debian package attached to the prerelease.
-
-GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39), and
-builds and smoke-tests a checksummed native Apple Silicon macOS archive. It runs
-the locked Rust tests and verifies the Linux tarball and Debian package. The
-macOS archive is validated in CI but is not retained or published. Routine
-public CI does not publish packages. Binary distribution requires
-[separate notice review](../docs/OPERATIONS.md#attach-packages-to-a-draft-release).
+The [native release guide](native-releases.md) lists tar.gz archives for Linux
+amd64 and ARM64 and for Mac Intel and Apple Silicon. Linux also has Debian
+packages. Verify the checksum before installing and keep the shipped notice
+files with the executable. The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+remains source-only.
 
 ## Run a read-only task
 
@@ -59,7 +53,7 @@ set -o pipefail
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID
 ```
 
-This currently needs a separately built Harness binary. The v0.1.0 prerelease has no attached binary; a build-free installer requires a trusted binary to be published in the Harness release.
+Use the verified CLI from a native release package or the source build above. The walkthrough uses an installed binary and a model endpoint you choose.
 
 For a manual run whose session you can inspect afterward, create a scratch project and config:
 

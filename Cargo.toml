@@ -1,8 +1,8 @@
 [package]
 name = "soulsteads-harness"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Standalone Linux agent harness with local sessions and explicitly granted tools"
+description = "Standalone agent harness for Linux and macOS with local sessions and explicit tool grants"
 license = "Apache-2.0"
 publish = false
 
@@ -22,9 +22,9 @@ futures = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
-# TLS provider: `ring` is the ONLY rustls crypto provider compiled in (no
-# aws-lc-rs or CMake; ring uses a C compiler). With exactly one provider
-# feature enabled rustls installs it as the process default by itself.
+# Harness selects rustls's ring provider for its own clients and listeners.
+# The locked dependency graph also builds AWS-LC through transitive features;
+# that native dependency requires a C toolchain and CMake.
 ring = "=0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

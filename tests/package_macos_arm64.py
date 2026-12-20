@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify the native macOS arm64 archive and exercise its installed CLI."""
+"""Verify the native macOS archive and exercise its installed CLI."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import pathlib
@@ -22,15 +23,18 @@ def run(argv: list[str], *, env: dict[str, str] | None = None) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--qualify-isolation"):
-        fail("usage: package_macos_arm64.py DISTRIBUTION VERSION [--qualify-isolation]")
-    qualify_isolation = len(sys.argv) == 4
-    if qualify_isolation and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-        fail("installed macOS isolation qualification requires native arm64 macOS")
-    dist = pathlib.Path(sys.argv[1]).resolve(strict=True)
-    version = sys.argv[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("distribution", type=pathlib.Path)
+    parser.add_argument("version")
+    parser.add_argument("--arch", choices=("arm64", "x86_64"), default="arm64")
+    parser.add_argument("--qualify-isolation", action="store_true")
+    args = parser.parse_args()
+    if args.qualify_isolation and (platform.system(), platform.machine()) != ("Darwin", args.arch):
+        fail(f"installed macOS isolation qualification requires native {args.arch} macOS")
+    dist = args.distribution.resolve(strict=True)
+    version = args.version
     repo = pathlib.Path(__file__).resolve().parents[1]
-    package = f"soulsteads-harness-{version}-macos-arm64"
+    package = f"soulsteads-harness-{version}-macos-{args.arch}"
     archive_name = package + ".tar.gz"
     archive = dist / archive_name
     expected_files = {archive_name, "SHA256SUMS"}
@@ -44,6 +48,8 @@ def main() -> None:
     notices = ["NOTICE"]
     if (repo / "THIRD-PARTY-NOTICES").is_file():
         notices.append("THIRD-PARTY-NOTICES")
+        if (repo / "THIRD-PARTY-NOTICES.sha256").is_file():
+            notices.append("THIRD-PARTY-NOTICES.sha256")
     expected = sorted(["LICENSE", "soulsteads-harness", *notices])
     with tarfile.open(archive, "r:gz") as bundle:
         members = bundle.getmembers()
@@ -69,8 +75,8 @@ def main() -> None:
         binary.write_bytes(binary_bytes)
         binary.chmod(0o755)
         archs = set(run([os.environ.get("LIPO", "/usr/bin/lipo"), "-archs", str(binary)]).split())
-        if archs != {"arm64"}:
-            fail(f"expected arm64-only Mach-O, got {sorted(archs)}")
+        if archs != {args.arch}:
+            fail(f"expected {args.arch}-only Mach-O, got {sorted(archs)}")
 
         install = root / "install" / "bin"
         install.mkdir(parents=True)
@@ -98,11 +104,11 @@ def main() -> None:
         state = root / "state"
         if state.exists() and any(state.rglob("*")):
             fail("read-only installed sessions smoke unexpectedly wrote state")
-        if qualify_isolation:
+        if args.qualify_isolation:
             fixture = repo / "tests" / "fixtures" / "command_isolation.py"
             subprocess.run([sys.executable, "-B", str(fixture), str(installed)], env=env, check=True)
 
-    print(f"verified {archive_name}: checksum, normalized payload, arm64 installed CLI --version and sessions")
+    print(f"verified {archive_name}: checksum, normalized payload, {args.arch} installed CLI --version and sessions")
 
 
 if __name__ == "__main__":
