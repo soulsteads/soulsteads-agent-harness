@@ -145,6 +145,31 @@ pub struct Capabilities {
 /// keeps it higher-ranked over the fragment's lifetime).
 pub type OnText<'a> = dyn Fn(&str) + Send + Sync + 'a;
 
+/// Transport-local material for one working run, never serialized or logged.
+pub struct WorkingRun {
+    responses: responses::replay::State,
+}
+
+impl WorkingRun {
+    pub(crate) fn new() -> Self {
+        Self {
+            responses: responses::replay::State::default(),
+        }
+    }
+
+    pub(crate) fn requires_tool_history(&self) -> bool {
+        self.responses.bytes() != 0
+    }
+
+    pub(crate) fn message_budget(&self, max: usize) -> usize {
+        if max == 0 {
+            0
+        } else {
+            max.saturating_sub(self.responses.bytes()).max(1)
+        }
+    }
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
@@ -157,6 +182,22 @@ pub trait Provider: Send + Sync {
     /// URL. Never includes credentials (userinfo, query and fragment are
     /// stripped before hashing). Recorded in the journal and compared on resume.
     fn endpoint_id(&self) -> String;
+
+    /// A stateful wire continuation must not resend an interrupted request.
+    fn allows_interrupted_stream_retry(&self) -> bool {
+        true
+    }
+
+    /// Working-run dispatch; other provider calls never see this state.
+    async fn complete_working(
+        &self,
+        req: &ModelRequest,
+        on_text: &OnText<'_>,
+        _run: &mut WorkingRun,
+    ) -> Result<ModelResponse, HarnessError> {
+        self.complete_streaming(req, on_text).await
+    }
+
     /// Cancellation/deadline are applied by the engine by dropping this future.
     async fn complete(&self, req: &ModelRequest) -> Result<ModelResponse, HarnessError>;
 

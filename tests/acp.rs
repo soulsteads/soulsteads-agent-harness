@@ -19,6 +19,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const BIN: &str = env!("CARGO_BIN_EXE_soulsteads-harness");
 const WRITE: &str = r#"{"path":"a.txt","content":"hello"}"#;
+const GOAL_WITHOUT_VIEWER: &str = r#"
+[goal]
+url = "http://127.0.0.1:1"
+viewer_key_env = "HARNESS_ACP_TEST_UNSET_VIEWER_KEY"
+project = "DEMO"
+epic = "DEMO-1"
+created_at = 42
+worker = "worker"
+"#;
 
 #[derive(Clone, Copy)]
 enum Perm {
@@ -184,6 +193,82 @@ fn tool_statuses(ups: &[s::SessionUpdate]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn first_prompt_can_bind_a_goal_only_on_its_fresh_acp_attachment() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = start(vec![ok(text_body("First goal turn"))]).await;
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = GOAL_WITHOUT_VIEWER;
+    let rec = Rec::new(Perm::Allow);
+    client!(rec)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await.unwrap();
+            assert_eq!(journal(&setup, &sid).len(), 1);
+
+            let blocked = prompt(&cx, &sid, text("Start the goal")).await.unwrap_err();
+            assert_eq!(code(&blocked), -32603, "{blocked:?}");
+            assert!(
+                blocked.message.contains("goal_permission_required"),
+                "{blocked:?}"
+            );
+            let rows = journal(&setup, &sid);
+            assert_eq!(rows[1]["kind"], "goal_bound");
+            let requests: Vec<_> = rows
+                .iter()
+                .filter(|row| row["kind"] == "goal_reserved")
+                .collect();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["resource"], "model_request");
+            assert_eq!(requests[0]["ordinal"], 1);
+
+            let paused = prompt(&cx, &sid, text("Check the same goal"))
+                .await
+                .unwrap_err();
+            assert!(
+                paused.message.contains("goal_permission_required"),
+                "{paused:?}"
+            );
+            assert_eq!(model.requests.lock().unwrap().len(), 1);
+
+            let loaded = new_session(&cx, &setup.workspace()).await.unwrap();
+            cx.send_request(s::LoadSessionRequest::new(
+                loaded.clone(),
+                setup.workspace(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+            let refused = prompt(&cx, &loaded, text("Convert this session"))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), -32002, "{refused:?}");
+            assert!(format!("{refused:?}").contains("legacy session"));
+            assert_eq!(journal(&setup, &loaded).len(), 1);
+
+            let interrupted = new_session(&cx, &setup.workspace()).await.unwrap();
+            let path = setup.session_path(&interrupted);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(br#"{"kind":"tool_attempt"#)
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let refused = prompt(&cx, &interrupted, text("Start despite the interruption"))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), -32002, "{refused:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(model.requests.lock().unwrap().len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1126,23 +1211,6 @@ async fn client_mcp_servers_are_refused_by_default_and_the_error_names_the_opera
 
 // ------------------------------------------- client-supplied MCP servers (switch on)
 
-/// Build (once) and locate the official-`rmcp`-server test peer.
-fn mcp_example_bin() -> std::path::PathBuf {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    let debug = std::path::Path::new(BIN).parent().unwrap().to_path_buf();
-    let target = debug.parent().unwrap().to_path_buf();
-    ONCE.call_once(|| {
-        let st = std::process::Command::new(env!("CARGO"))
-            .args(["build", "--example", "mcp_test_server", "--target-dir"])
-            .arg(&target)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .unwrap();
-        assert!(st.success());
-    });
-    debug.join("examples/mcp_test_server")
-}
-
 const ALLOW_CLIENT_MCP: &str = "max_turns = 16\n\n[acp]\nclient_mcp_servers = \"allow\"";
 const NOTE: &str = r#"{"name":"acp.txt","content":"from-acp"}"#;
 
@@ -1162,6 +1230,11 @@ async fn client_supplied_stdio_mcp_server_is_forced_to_ask_and_runs_only_when_ap
         let notes = d.path().join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         let srv = start(vec![
+            ok(calls_body(&[(
+                "select",
+                "mcp_discover",
+                r#"{"tool":"mcp__cs__write_note"}"#,
+            )])),
             ok(calls_body(&[("c1", "mcp__cs__write_note", NOTE)])),
             ok(text_body("finished")),
         ])
@@ -1189,6 +1262,15 @@ async fn client_supplied_stdio_mcp_server_is_forced_to_ask_and_runs_only_when_ap
             })
             .await
             .unwrap();
+        let requests = srv.requests.lock().unwrap();
+        let initial: Value = serde_json::from_str(&requests[0]).unwrap();
+        let initially_offered = initial["tools"].as_array().unwrap();
+        assert!(initially_offered
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp_discover"));
+        assert!(!initially_offered
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp__cs__write_note"));
         // permission was REQUESTED even though nothing in the operator's config says `ask`
         let perms = rec.perms.lock().unwrap();
         assert_eq!(perms.len(), 1, "client-supplied tools must always ask");
@@ -1346,11 +1428,14 @@ async fn acp_client_disconnect_mid_mcp_call_kills_the_server_and_its_grandchild(
     let d = tempfile::tempdir().unwrap();
     let notes = d.path().join("notes");
     std::fs::create_dir_all(&notes).unwrap();
-    let srv = start(vec![ok(calls_body(&[(
-        "c1",
-        "mcp__op__spawn_child",
-        "{}",
-    )]))])
+    let srv = start(vec![
+        ok(calls_body(&[(
+            "select",
+            "mcp_discover",
+            r#"{"tool":"mcp__op__spawn_child"}"#,
+        )])),
+        ok(calls_body(&[("c1", "mcp__op__spawn_child", "{}")])),
+    ])
     .await;
     let mut s = Setup::new(d.path(), &srv.url);
     let limits = format!(
@@ -1672,6 +1757,206 @@ impl Raw {
 }
 
 #[tokio::test]
+async fn retry_is_reserved_without_changing_ordinary_acp_prompts() {
+    let provider = start(vec![
+        ok(text_body("ordinary response")),
+        ok(text_body("attached text response")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), &provider.url);
+    let mut acp = Raw::spawn(&setup);
+    let init = acp
+        .call(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert!(init["result"].is_object());
+    let session = acp
+        .call(
+            2,
+            "session/new",
+            json!({"cwd":setup.workspace(), "mcpServers":[]}),
+        )
+        .await["result"]["sessionId"]
+        .clone();
+    let result = acp
+        .call(
+            3,
+            "session/prompt",
+            json!({
+                "sessionId":session, "prompt":[{"type":"text","text":"/retry"}]
+            }),
+        )
+        .await;
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("requires a receipt-backed Workboard goal"));
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let embedded = acp
+        .call(
+            4,
+            "session/prompt",
+            json!({
+                "sessionId":session, "prompt":[{"type":"text","text":"Explain /retry."}]
+            }),
+        )
+        .await;
+    assert_eq!(embedded["result"]["stopReason"], "end_turn");
+    let multi = acp.call(5, "session/prompt", json!({
+        "sessionId":session, "prompt":[{"type":"text","text":"/retry"},{"type":"text","text":"quoted example"}]
+    })).await;
+    assert_eq!(multi["result"]["stopReason"], "end_turn");
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("Explain /retry."));
+    assert!(requests[1].contains("quoted example"));
+}
+
+#[tokio::test]
+async fn retry_discovery_does_not_admit_work_on_an_empty_goal_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let mut setup = Setup::new(directory.path(), &provider.url);
+    let goal = format!("{GOAL_WITHOUT_VIEWER}\nwait_for_review = true\n");
+    setup.extra_toml = &goal;
+    let params = json!({"cwd": setup.workspace(), "mcpServers": []});
+    let mut peer = Raw::spawn(&setup);
+    peer.call(1, "initialize", json!({"protocolVersion": 1}))
+        .await;
+    let created = peer.call(2, "session/new", params.clone()).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    let notice = peer.recv().await;
+    assert_eq!(notice["method"], "session/update");
+    assert_eq!(notice["params"]["sessionId"], sid);
+    assert_eq!(
+        notice["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+    assert_eq!(
+        notice["params"]["update"]["availableCommands"][0]["name"],
+        "retry"
+    );
+
+    let journal = setup.session_path(sid);
+    let header = std::fs::read(&journal).unwrap();
+    let result = peer
+        .call(
+            3,
+            "session/prompt",
+            json!({
+                "sessionId":sid, "prompt":[{"type":"text","text":"/retry"}]
+            }),
+        )
+        .await;
+    assert_eq!(result["error"]["data"]["code"], "session_invalid");
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no durable goal"));
+    assert_eq!(std::fs::read(journal).unwrap(), header);
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn goal_view_requires_exact_initial_opt_in_and_precedes_terminal_reply() {
+    const CAPABILITY: &str = "soulsteads/goal-status";
+    const NOTIFICATION: &str = "_soulsteads/goal-status";
+    let offers = [
+        None,
+        Some(json!({"version": 2})),
+        Some(json!({"version": 1, "extra": true})),
+        Some(json!({"version": 1})),
+    ];
+    for offer in offers {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = start(vec![ok(text_body("A synthetic model reply"))]).await;
+        let mut setup = Setup::new(directory.path(), &provider.url);
+        setup.extra_toml = GOAL_WITHOUT_VIEWER;
+        let mut peer = Raw::spawn(&setup);
+        let requested = offer.as_ref() == Some(&json!({"version": 1}));
+        let initialize = |offer: Option<Value>| {
+            let mut params = json!({"protocolVersion": 1});
+            if let Some(offer) = offer {
+                params["clientCapabilities"]["_meta"][CAPABILITY] = offer;
+            }
+            params
+        };
+        let init = peer.call(1, "initialize", initialize(offer)).await;
+        assert_eq!(
+            init["result"]["agentCapabilities"]["_meta"]
+                .get(CAPABILITY)
+                .is_some_and(|value| *value == json!({"version": 1})),
+            requested,
+        );
+        if !requested {
+            let repeated = peer
+                .call(2, "initialize", initialize(Some(json!({"version": 1}))))
+                .await;
+            assert!(repeated["result"]["agentCapabilities"]["_meta"][CAPABILITY].is_null());
+        }
+        let session = peer
+            .call(
+                3,
+                "session/new",
+                json!({"cwd": setup.workspace(), "mcpServers": []}),
+            )
+            .await;
+        let sid = session["result"]["sessionId"].as_str().unwrap();
+        let before = std::fs::read(setup.session_path(sid)).unwrap();
+        let probe = peer.call(4, NOTIFICATION, json!({"sessionId": sid})).await;
+        assert_eq!(probe["error"]["code"], -32601);
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(setup.session_path(sid)).unwrap(), before);
+
+        peer.send(
+            &json!({"jsonrpc":"2.0","id":5,"method":"session/prompt",
+                    "params":{"sessionId":sid,"prompt":[{"type":"text","text":"Start the goal"}]}})
+            .to_string(),
+        )
+        .await;
+        let mut views = Vec::new();
+        let response = loop {
+            let frame = peer.recv().await;
+            if frame["id"] == 5 {
+                break frame;
+            }
+            if frame["method"] == NOTIFICATION {
+                views.push(frame["params"].clone());
+            }
+        };
+        assert_eq!(response["error"]["code"], -32603);
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        let terminal = &response["error"]["data"][CAPABILITY];
+        if requested {
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0]["ordinal"], 1);
+            assert_eq!(views[0]["disposition"], "runnable");
+            assert_eq!(views[0]["terminal"], false);
+            assert_eq!(terminal, &views[1]);
+            assert_eq!(terminal["ordinal"], 2);
+            assert_eq!(terminal["disposition"], "blocked");
+            assert_eq!(terminal["reason"], "goal_permission_required");
+            assert_eq!(terminal["nextActor"], "operator");
+            assert_eq!(terminal["sessionId"], sid);
+            assert_eq!(terminal["runId"], response["error"]["data"]["run_id"]);
+            assert_eq!(terminal["goalId"], views[0]["goalId"]);
+            assert_eq!(terminal["budget"]["requestsReserved"], 1);
+            assert_eq!(terminal["terminal"], true);
+            assert_eq!(terminal["observation"], "unavailable");
+            assert!(!terminal.as_object().unwrap().contains_key("observedAtMs"));
+            assert!(!terminal.as_object().unwrap().contains_key("submissionId"));
+            assert!(!terminal.to_string().contains("A synthetic model reply"));
+        } else {
+            assert!(terminal.is_null());
+            assert!(views.is_empty());
+        }
+
+        drop(peer.stdin.take());
+        assert!(peer.child.wait().await.unwrap().success());
+    }
+}
+
+#[tokio::test]
 async fn malformed_frames_get_protocol_errors_and_the_connection_survives() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![]).await;
@@ -1941,7 +2226,8 @@ async fn stdin_eof_during_permission_rejects_queued_correction_and_allows_resume
         ok(text_body("fresh turn completed")),
     ])
     .await;
-    let s = setup_ask(d.path(), &srv.url);
+    let mut s = setup_ask(d.path(), &srv.url);
+    s.extra_toml = "[observation]\napproval_waits = true";
     let cfg = s.config_path();
     let home = s.home();
     let workspace = s.workspace();
@@ -2027,7 +2313,102 @@ async fn stdin_eof_during_permission_rejects_queued_correction_and_allows_resume
         "queued"
     );
 
+    // A separate installed CLI is a reader, not the ACP approver. Disconnect
+    // it after catching up, without answering the ACP owner's pending request.
+    let run = journal(&s, sid)
+        .into_iter()
+        .find(|r| r["kind"] == "run_started")
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let watch = |cursor: Option<&str>| {
+        let mut command = tokio::process::Command::new(BIN);
+        command
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--home")
+            .arg(&home)
+            .args(["watch", sid, "--run", run.as_str(), "--include-approvals"]);
+        if let Some(cursor) = cursor {
+            command.args(["--cursor", cursor]);
+        } else {
+            command.args(["--wait-secs", "10"]);
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let before_watch = std::fs::read(s.session_path(sid)).unwrap();
+    let mut watcher = watch(None);
+    let mut lines = tokio::io::BufReader::new(watcher.stdout.take().unwrap()).lines();
+    let (cursor, watched) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut watched = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(cursor) = line.strip_prefix("Reconnect cursor: ") {
+                return (cursor.to_owned(), watched);
+            }
+            watched.push_str(&line);
+        }
+        panic!("watcher exited without a cursor");
+    })
+    .await
+    .unwrap();
+    assert!(
+        watched.contains("Approval requested (recorded)"),
+        "{watched}"
+    );
+    assert!(
+        watched.contains(call["toolCallId"].as_str().unwrap()),
+        "{watched}"
+    );
+    assert!(!watched.contains("Run finished:"));
+    assert!(!watched.contains("a.txt"));
+    assert!(!watched.contains(CORRECTION));
+    kill_approval_fixture_child(&mut watcher).await.unwrap();
+    assert!(
+        p.child.try_wait().unwrap().is_none(),
+        "reader disconnect stopped owner"
+    );
+    assert_eq!(std::fs::read(s.session_path(sid)).unwrap(), before_watch);
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
     close_approval_peer(&mut p, "exit original ACP after permission-wait EOF").await;
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    let recorded_at_eof = std::fs::read(s.session_path(sid)).unwrap();
+    let observed_at_eof = approval_cli_output(
+        &mut watch(Some(&cursor)),
+        "reattach local watcher after ACP permission EOF",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(observed_at_eof.status.success(), "{observed_at_eof:?}");
+    let observed = String::from_utf8(observed_at_eof.stdout).unwrap();
+    assert_eq!(
+        observed
+            .matches("Approval decision (recorded): cancelled")
+            .count(),
+        1,
+        "{observed}"
+    );
+    assert_eq!(
+        observed.matches("Run finished: cancelled").count(),
+        1,
+        "{observed}"
+    );
+    assert!(
+        !observed.contains("Approval requested (recorded)"),
+        "{observed}"
+    );
+    assert!(!observed.contains("a.txt"), "{observed}");
+    assert!(!observed.contains(CORRECTION), "{observed}");
+    assert_eq!(std::fs::read(s.session_path(sid)).unwrap(), recorded_at_eof);
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
     let rejected = steer(
         &mut p,
@@ -2646,4 +3027,109 @@ async fn inline_image_frame_over_transport_ceiling_never_reaches_provider() {
     assert!(p.out.next_line().await.unwrap().is_none());
     assert_eq!(std::fs::read(journal).unwrap(), before);
     assert!(srv.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn model_window_checkpoints_acp_and_reopens_with_verified_context_without_tool_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"path":"evidence.txt"}"#;
+    let seeded = start(vec![
+        ok(calls_body(&[("read-1", "read_file", args)])),
+        ok(text_body("first answer")),
+        ok(calls_body(&[("read-2", "read_file", args)])),
+        ok(text_body("second answer")),
+        ok(calls_body(&[("read-3", "read_file", args)])),
+        ok(text_body(
+            "Accepted evidence reference: evidence.txt line 1.",
+        )),
+        ok(text_body("corrected answer")),
+        ok(text_body("loaded answer")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &seeded.url);
+    setup.limits = "max_turns = 8\n[limits.model_context]\nmodel = \"fake-model\"\nwindow_tokens = 10000\nreserve_output_tokens = 1024";
+    std::fs::write(
+        setup.workspace().join("evidence.txt"),
+        "CHECKPOINT FACT\n".repeat(190),
+    )
+    .unwrap();
+    let session = Arc::new(Mutex::new(String::new()));
+    let captured = session.clone();
+    let first = Rec::new(Perm::Allow);
+    client!(first)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &setup.workspace()).await?;
+            *captured.lock().unwrap() = sid.clone();
+            for message in [
+                "Read the evidence",
+                "Check more of the same source",
+                "Correction: preserve the latest accepted value",
+            ] {
+                assert_eq!(
+                    prompt(&cx, &sid, text(message)).await?.stop_reason,
+                    s::StopReason::EndTurn
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let sid = session.lock().unwrap().clone();
+    let next = Rec::new(Perm::Allow);
+    client!(next)
+        .connect_with(transport(&setup), async |cx| {
+            init(&cx).await;
+            cx.send_request(s::LoadSessionRequest::new(sid.clone(), setup.workspace()))
+                .block_task()
+                .await?;
+            assert_eq!(
+                prompt(
+                    &cx,
+                    &sid,
+                    text("Verify that the correction survived restart")
+                )
+                .await?
+                .stop_reason,
+                s::StopReason::EndTurn
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let wire = seeded.requests.lock().unwrap();
+    assert_eq!(
+        wire.len(),
+        8,
+        "one extra model request solely for the summary"
+    );
+    let summary: Value = serde_json::from_str(&wire[5]).unwrap();
+    assert!(summary.get("tools").is_none());
+    for request in &wire[6..] {
+        let value: Value = serde_json::from_str(request).unwrap();
+        assert_eq!(value["max_tokens"], 1024);
+        assert!(request.contains("Accepted evidence reference: evidence.txt line 1."));
+        assert!(request.contains("preserve the latest accepted value"));
+        let messages = value["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["tool_call_id"] == "read-3"));
+        assert!(messages
+            .iter()
+            .any(|m| m["tool_calls"][0]["id"] == "read-3"));
+    }
+    drop(wire);
+    let records = journal(&setup, &sid);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "tool_attempt")
+            .count(),
+        3
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["kind"] == "compaction_finished")
+            .count(),
+        1
+    );
 }

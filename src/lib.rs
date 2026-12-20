@@ -18,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod followup;
 pub mod goal;
+pub mod goal_worker;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
@@ -28,6 +29,8 @@ pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
+#[cfg(target_os = "linux")]
+pub mod process_lifetime;
 pub mod provider;
 pub mod reasoning;
 #[cfg(target_os = "linux")]
@@ -144,6 +147,31 @@ pub async fn connect_mcp(
     mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
 }
 
+/// Connect the one operator-pinned stdio Workboard server for a supervised CLI
+/// goal. The server dies with its native Harness owner, including on SIGKILL.
+#[cfg(target_os = "linux")]
+pub async fn connect_supervised_workboard(
+    loaded: &config::Loaded,
+    workspace: Option<&Path>,
+    executable: &std::fs::File,
+    database_identity: (u64, u64),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    use std::os::fd::AsRawFd;
+    let mut cfgs = effective_mcp_configs(loaded, &[], workspace);
+    if let [cfg] = cfgs.as_mut_slice() {
+        // Keep the configured identity in the Engine. Exec the exact verified
+        // native binary even if an installer replaces the path during startup.
+        cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+    }
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
+}
+
 /// Resolve a client-supplied directory to a workspace the operator's config
 /// permits: it must exist and lie inside (or equal) `grants.workspace`. If the
 /// config grants no workspace there are no file tools, so the directory is only
@@ -235,9 +263,17 @@ fn build_engine_from(
         }
         launch.admit(home)?;
     }
+    let local_goal = matches!(cfg.goal, Some(goal::GoalConfig::LocalArtifact(_)));
+    if local_goal && (opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some())
+    {
+        return Err(HarnessError::Config(
+            "local [goal] does not admit workspace overrides or client MCP".into(),
+        ));
+    }
     let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
         (Some(ws), false) => {
             let ws = tools::Workspace::new(
@@ -261,6 +297,16 @@ fn build_engine_from(
             }
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
+            if local_goal {
+                let config_path = loaded.config_file.canonicalize()?;
+                if config_path.starts_with(ws.root()) || workspace_overlaps_home(ws.root(), home) {
+                    return Err(HarnessError::Config(
+                        "local goal config and session home must be outside its workspace".into(),
+                    ));
+                }
+                goal_workspace = Some(ws.clone());
+            }
+
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
@@ -433,7 +479,7 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
-    tool_names.extend(cfg.goal.as_ref().map(goal::WorkboardGoalConfig::identity));
+    tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
@@ -507,6 +553,23 @@ fn build_engine_from(
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }
+    if local_goal
+        && policy
+            .granted_tools
+            .iter()
+            .any(|name| !goal::local_goal_file_tool(name))
+    {
+        return Err(HarnessError::Config(
+            "local [goal] requires only scoped file tools in the effective tool policy".into(),
+        ));
+    }
+    let goal = cfg
+        .goal
+        .clone()
+        .map(|config| {
+            goal::GoalVerifier::new(config, goal_workspace, &cfg.mcp_servers, ws_path.as_deref())
+        })
+        .transpose()?;
     Ok(Engine {
         goal_reviewer: engine::goal_reviewer::Reviewer::from_config(cfg),
         session_identity_model: None,
@@ -533,7 +596,7 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal,
         before_stop: cfg
             .hooks
             .before_stop
@@ -814,3 +877,5 @@ fn command_tool(
         None => command,
     })
 }
+
+pub mod workspace_checkpoint;

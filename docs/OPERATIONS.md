@@ -70,6 +70,36 @@ uses of that session rule, so do not count those rows as individual prompts.
 Review disagreements manually before estimating prompts saved. There is no
 live auto-approve mode.
 
+## Check a standalone repair against an evaluator manifest
+
+Run your independent tests and release-note review against the same snapshot.
+Have the evaluator publish a v1 JSON manifest and its SHA-256 through a trusted
+channel after both checks pass. Keep the manifest outside the agent's granted
+workspace. List the exact source and release-note paths that the evaluator checked.
+
+```json
+{"version":1,"files":[{"path":"invoice.py","sha256":"<source SHA-256>"},{"path":"RELEASE.md","sha256":"<note SHA-256>"}]}
+```
+
+```sh
+soulsteads-harness --config ./agent.toml verify-artifacts \
+  --manifest /private/evaluator/manifest.json \
+  --manifest-sha256 "$EVALUATOR_MANIFEST_SHA256" \
+  --artifact-path invoice.py --artifact-path RELEASE.md
+```
+
+With valid command syntax, the verifier writes one JSON object to stdout.
+
+| Exit | Meaning | JSON fields |
+| --- | --- | --- |
+| `0` | Every selected file in `grants.workspace` matches the pinned manifest. | `type: "artifact_verification"`, `matches: true`, `manifest_sha256`, `paths` |
+| `8` | The admitted manifest has a digest mismatch or an unsupported file list, or a selected artifact is unreadable or has changed. | `type: "artifact_verification"`, `matches: false`, `reason` |
+| `2` | Configuration or input is invalid. The manifest must be a single-link regular file outside `grants.workspace` and at most 64 KiB. A symlink, hard link, or missing manifest in an existing directory is rejected here. | `type: "error"`, `code` (for example, `config_invalid`), `message` |
+| `3` | An I/O error occurred, for example when resolving a missing manifest parent directory or reading an opened manifest. | `type: "error"`, `code: "io_error"`, `message` |
+
+The read-only command checks the bytes on each invocation. Rerun the evaluator
+and obtain its new manifest and digest when any checked file changes.
+
 ## Workspace and commands
 
 The built-in file tools use descriptor-relative path checks beneath the
@@ -252,6 +282,33 @@ the run finished. Restart observation at offset zero after replacing the
 journal. Use the [session evidence tools](SESSION_EVIDENCE.md) for bounded
 content retrieval under a separate grant.
 
+### Retry a Workboard goal
+
+For a foreground Workboard goal configured with `[goal] wait_for_review = true`,
+reopen the original session after process loss using the same config, home,
+workspace and credentials:
+
+```sh
+soulsteads-harness --config "$config" --home "$state" chat --session "$session"
+```
+
+Enter `/retry` by itself. It reattaches to the submission recorded in that
+session. Harness checks the current Workboard assignment, writer authorization,
+submission and review under the original deadline and cumulative budget. A
+pending review waits without model calls. A current, actionable changes request
+can start a correction. If the reviewer already closed the issue, Harness checks
+the approved evidence, including artifact bytes when configured, without a model
+call. Use `/stop` to cancel the active retry.
+
+A cancelled or already verified goal, a competing writer, a missing receipt,
+or an unresolved effect causes a refusal. Use `goal-status SESSION_ID` and
+`show --human SESSION_ID` to inspect the recorded state and confirm outstanding
+effects in Workboard. An ordinary interrupted chat turn has no Workboard review
+receipt. Inspect its journal and actual effects using the steps above before
+giving a new instruction. The command takes no arguments and starts no new
+session. Chat requires ordinary tool approvals for retry even if you used
+`--approve-ask` on an earlier invocation.
+
 ### Qualification drill
 
 Use a disposable workspace, a fresh state directory and an approved local
@@ -282,6 +339,50 @@ request, tool and time limits. Start with this file:
 
 See the [recorded qualification results](QUALIFICATION.md) for installed
 local-model runs and their limits.
+
+### Checkpoint local file contents
+
+Use a checkpoint before a turn when you want the option to restore a few
+specific files afterward. This is separate from conversation history. It does
+not start an agent, change Git history, or undo remote effects such as a pushed
+commit, an API call, or a sent message.
+
+```bash
+soulsteads-harness workspace-checkpoint create --workspace ./project --path src/main.rs
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID --apply-plan PLAN_TOKEN
+```
+
+The first command prints a checkpoint ID. The second is a read-only preview that
+lists exactly which files would change, with before/after sizes and SHA-256
+digests. Apply only after reviewing that plan. The token is tied to the
+checkpoint and the current workspace state. The command is not exposed as a
+Harness agent tool or provider operation. The plan token guards against stale
+previews; it does not isolate processes that already run with your OS access.
+
+The workspace must be separate from the Harness home and quiet during preview
+and apply: stop agents, editors that autosave, and other writers first. The
+checkpoint covers up to 32 existing, singly linked regular files (4 MiB total).
+Choose the worktree and select files outside Git administrative directories,
+including separate Git storage located inside a worktree.
+It does not create or delete workspace files, follow symlinks within the
+workspace, snapshot Git metadata, change modes, or rewind any other effects.
+It refuses workspace replacement or unrelated file/directory changes after
+capture. Dirty files outside the selected paths may already exist at capture
+and will not be touched. Workspaces with symlinks, special files, cross-filesystem mounts, or
+more than 8,192 inspected entries are refused. Do not use a workspace with
+same-filesystem bind mounts; those are not detected by this version.
+
+Checkpoint contents and pre-restore bytes are private files under
+`$SOULSTEADS_HARNESS_HOME/workspace-checkpoints/` (or the default Harness home).
+Treat them as sensitive. Restore stops before touching workspace files if it
+cannot sync the recovery record and its directory chain. An interrupted or
+failed restore is not automatically
+rolled back. Its `restore-*.json` file lists every affected path and holds the
+pre-restore bytes (arrays of byte values); compare each current hash to the
+listed hashes before recovering anything. A separate outcome file marks a
+completed or failed/possibly partial apply; its absence means the outcome is
+unknown. Multiple file writes are not one atomic filesystem transaction.
 
 ## Context, checkpoints and usage
 
@@ -319,8 +420,10 @@ lossy text, does not claim line numbers, and can be continued with
 `next_byte_offset`. Pagination requires an output budget of at least 256 bytes.
 
 Automatic attempts are bounded, skip ineligible histories, and suspend after
-two consecutive unusable results until explicit compaction succeeds. No
-automatic A2A or delegated compaction is provided.
+two consecutive unusable results until explicit compaction succeeds. Delegated
+runs do not compact automatically. Both manual and automatic compaction stay
+disabled for durable goals: checkpoints are not yet accounted against the
+goal's stored request budget and deadline.
 
 The [scripted Linux continuity fixture](../tests/fixtures/nh1_nh3_core_continuity.py)
 combines two linked explicit reductions, run-scoped evidence retrieval, an
@@ -375,6 +478,140 @@ default. Investigation uses an explicit read-only subset, with any command
 allowlist constrained to exact existing approved prefixes. Requiring checker
 evidence rejects a completion that lacks a successful current-check result.
 The checker does not establish model reasoning quality or semantic correctness.
+
+### Estimate context for a particular model
+
+For an agent with a known context window, optionally add this to its
+configuration (replace the example model and numbers with the values for the
+endpoint you configured):
+
+```toml
+[limits.model_context]
+model = "your-exact-model-name"
+window_tokens = 32768
+reserve_output_tokens = 2048
+```
+
+Harness estimates one token per byte of message content, reserves room for tool
+schemas and framing, and holds back the specified output allowance. The
+estimate triggers the existing semantic checkpoint, not a claim that the
+provider will accept the request. Image tokenization and provider-added context
+are not known to Harness. The allowance also caps each working request
+(subject to a lower delegation or provider cap); it does not change checker or
+summary limits. Keep `max_context_bytes` for a separate hard byte bound.
+
+Run `context preview --format json "the next task"` to inspect the
+`model_window` estimate without contacting the provider. It shows reserved
+input capacity, estimated input, and the contribution of available schemas
+and framing after byte elision, before any new semantic checkpoint. Offline
+preview cannot discover live MCP schemas. The byte verdict remains separate;
+an estimate over budget is not a refusal. See [Context management](CONTEXT_MANAGEMENT.md)
+for the long-run verification plan.
+
+If the model name does not match exactly, only the existing byte-based
+configuration applies. CLI and ACP use the estimate on resume and between
+completed tool rounds. Resume conservatively counts granted schemas; active
+rounds count only schemas that would be offered on the next request. A2A
+opts in between completed tool rounds only, after durable run admission.
+The legacy byte-only trigger still does not apply to A2A. Durable goals
+exclude separate semantic checkpoints. An owned delegated child with an exact
+model-window opt-in can checkpoint after a complete tool round. The checkpoint
+uses one request from the parent's shared allowance, the existing shared
+provider slot and the remaining deadline. Harness records provider-reported
+usage in the parent ledger before releasing the slot. Unknown usage blocks
+further admission when a token ceiling is configured. The child checkpoint
+stays in child history. The existing no-checkpoint rule still applies to
+delegating parents, byte-only delegation and pre-resume delegation.
+
+### Opt-in Responses encrypted tool continuation
+
+For a Responses model whose backend supports encrypted stateless tool
+continuations, explicitly set `responses_encrypted_replay = true` inside
+`[provider]` with `kind = "openai-responses"`. Use a pinned model ID that the
+endpoint returns exactly. This is a declaration, not a compatibility probe.
+The default continues to refuse reasoning items.
+
+Working requests use `store: false` and request
+`include: ["reasoning.encrypted_content"]` as described in the
+[Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning).
+The supported shape is one encrypted leading item with no visible
+reasoning content, then one completed plain-text message or ordinary local
+function. A function continues with the original encrypted item, exact
+function item and tool call IDs, and the engine's corresponding tool
+result; this does not execute a tool a second time. A function without its
+opaque item, a replayed call identity, or changed tool history is refused
+rather than sending detached continuation state.
+
+Opaque items exist only in memory during the working run, for at most eight
+function rounds and 64 KiB combined. They are not journaled, printed,
+restored across runs, or sent by checker or compaction requests. Streamed
+reasoning metadata must match the completed response before output or tools
+are admitted. An active semantic checkpoint waits while tool continuation
+requires the original history. Interrupted streams are never retried in this
+mode. Tool grants, approvals, and the hard message byte limit still apply.
+Do not enable it for an unverified backend or rely on it for Codex or
+cross-run reasoning continuity. The local protocol fixture is
+`python3 tests/fixtures/responses_encrypted.py PATH_TO_HARNESS`.
+
+## Serve ACP over WebSocket
+
+For a dedicated ACP listener, start with an ordinary Harness provider
+configuration and a narrow workspace grant. This example uses a local
+OpenAI-compatible provider on port 8080. Set its base URL and model to your
+approved service and start it before sending prompts.
+
+```toml
+[agent]
+id = "acp-readonly"
+instructions = "Answer questions about the configured workspace."
+
+[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "your-configured-model"
+
+[grants]
+workspace = "/absolute/path/to/project"
+tools = ["list_dir", "read_file"]
+```
+
+Save the config outside the workspace as `acp-agent.toml`. From that directory,
+create a private token and start the listener.
+
+```sh
+umask 077
+mkdir -p acp-private
+(set -C; openssl rand -hex 32 > acp-private/bearer)
+soulsteads-harness --config acp-agent.toml --home "$PWD/acp-private/state" \
+  acp --listen 127.0.0.1:7413 --token-file "$PWD/acp-private/bearer"
+```
+
+Connect a native ACP WebSocket client to `ws://127.0.0.1:7413/acp` with the
+bearer from that file. The client should use the output of
+`realpath /absolute/path/to/project` as its session `cwd`. For a remote
+connection, provide a TLS certificate chain and its private key with
+`--tls-cert` and `--tls-key`, and set `--listen` to the operator-selected
+interface. Connect via `wss://HOST:7413/acp` using a hostname or IP in the
+server certificate and a CA trusted by the client.
+
+Use a private state directory dedicated to this listener's trust boundary.
+The config, token, private key and state must be outside the workspace. The
+state directory is owner-only. The token and key must be regular files owned
+by the service account, with mode `0600` or `0400` and a single link. Restart
+the listener after token rotation. Treat every holder of its token as the
+same operator, including authority to read the listener's journals and answer
+tool approval requests. Use a separate service account, token and state for
+a different trust boundary.
+
+Workspace filesystem tools and explicitly configured operator MCP tools use
+their ordinary grants and approval policies. A read-only config such as the
+example can run with stdio or WebSocket. The listener refuses foreground
+`run_command`, background command jobs, delegation and `[trusted_launch]`
+profiles at startup. The [trusted launch](#trusted-linux-command-launch)
+profile remains available through CLI run and session inspection.
+Client-supplied MCP is available only through the separate stdio opt-in.
+When serving Workboard goals, configure the same operator-pinned Workboard
+credentials and tool policies as for stdio. The [protocol guide](PROTOCOLS.md#acp-over-websocket)
+describes connection setup, session recovery and supported clients.
 
 ## Verify on Linux without credentials
 
@@ -449,6 +686,68 @@ attachments until the reviewed notice bundle and its fingerprint are committed.
    an incomplete or different asset with the expected name, it stops instead
    of overwriting it. Inspect the draft before retrying or removing any asset.
 
+### Inspect a durable goal
+
+Use the original agent configuration, private Harness home and exact session
+ID. These reads work while the owning process is running and after it exits.
+The view is available without Messaging.
+
+```sh
+soulsteads-harness --config "$config" --home "$state" goal-status "$session" --format text
+```
+
+For a local browser report, create a private directory once and rerun the
+export block when you want a new snapshot.
+
+```sh
+umask 077
+report_dir=$(mktemp -d)
+
+snapshot=$(mktemp "$report_dir/report.XXXXXX")
+if soulsteads-harness --config "$config" --home "$state" \
+    goal-status "$session" --format html >"$snapshot"; then
+  mv -f -- "$snapshot" "$report_dir/goal.html"
+  printf '%s\n' "$report_dir/goal.html"
+else
+  rm -f -- "$snapshot"
+fi
+```
+
+Open `goal.html` as a local file. After exporting again for the same session,
+reload the file. The Generated timestamp identifies which export the browser
+is showing. Closing the page leaves the owning session alone. The file
+has no scripts or external resources and contains private goal metadata.
+Keep it in the private directory. The same command without `--format` still
+returns the v1 JSON status.
+When the owning client cancels during an empty-task readback, v1 reports that
+cancellation and its operator action for the same goal. The earlier run
+remains in the session history. A goal blocked by a recorded Workboard
+cancellation tells the operator to review that cancellation.
+
+The report shows when it was generated and when Harness last recorded verifier
+evidence. The writer-lock sample describes the capture moment. The timeline
+shows the latest activity from the available records, with coverage notices for
+omitted journal records and older activity entries outside the display. The
+current reason follows the recorded goal disposition. Earlier waits remain in
+the timeline. Request and tool totals show durable reservations and unreserved
+units under the original caps. With incomplete coverage, the report shows
+reservations from the available records, and remaining budget and execution
+eligibility are unavailable.
+
+The status summary shows the bound Workboard issue, revision and stage from
+the latest recorded verifier readback. A correction label applies to the
+listed revision. Older corrections remain in the timeline when a later
+revision is recorded. An incomplete snapshot labels the last recorded goal
+disposition and verification as evidence from the available records. Check a
+fresh export for current status. The verifier's live submission details and
+reviewer identity are unavailable in the local record. Any recorded local child
+outcome is shown separately from independent goal verification. Durable goal admission excludes
+embedded delegation. When a goal has a configured file scope, verified file
+evidence refers to the recorded check. Use the explicit [`verify-artifacts`
+command](#check-a-standalone-repair-against-an-evaluator-manifest) against an
+independently obtained manifest to check current files. For verified goals
+with no configured files, read the independently approved Workboard report.
+
 ### Reconnect to one run's recorded status
 
 For a terminal view of one exact run, use `watch SESSION --run RUN`.
@@ -481,6 +780,14 @@ is not an authorization token. Pages never contain commands, tool output,
 prompts or provider credentials, and they do not execute work, grant an
 approval or signal a process. This is a local polling contract, not a hosted
 status service or a cancellation endpoint.
+
+To let a second local terminal request cancellation, the execution owner
+must opt in by setting `limits.local_run_control = true` before starting the
+run. A client under the same OS account and configured agent can then run
+`cancel-run SESSION RUN`. This queues cancellation for that exact live run
+only. Check the reconnectable status for the eventual result; a request
+can race with completion and cannot undo an effect that already happened.
+There is no PID signaling, remote permission, or approval shortcut.
 
 See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
 
@@ -664,8 +971,10 @@ tool = "fixture_read"
 This narrow mode permits one operator server and no local workspace, file or
 shell tools, client-supplied MCP servers, or skills. The resource and tool must
 match the encrypted pins. The tool must declare a closed-world, read-only
-schema that allows no arguments. Before dispatch, Harness rechecks the exact
-tool schema and re-attests the same token under the slot lock. The SDK
+schema that allows no arguments. The pinned tool uses the same default
+[on-demand discovery](PROTOCOLS.md#on-demand-tool-schemas) as other MCP tools. Before
+dispatch, Harness rechecks the exact tool schema and re-attests the same token
+under the slot lock. The SDK
 transport sends credentials only while that authorization is live. It does
 not open an authenticated background stream or send remote session teardown.
 

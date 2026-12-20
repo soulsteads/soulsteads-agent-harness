@@ -263,6 +263,14 @@ pub struct Envelope {
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, env: &Envelope);
+
+    #[doc(hidden)]
+    fn wants_goal_view(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn goal_view(&self, _view: crate::goal::view::GoalView) {}
 }
 
 pub struct NullSink;

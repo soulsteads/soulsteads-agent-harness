@@ -166,11 +166,20 @@ mutating task or responding to a journal error.
 To start a new conversation from an earlier turn without rerunning tools or
 rewinding files, see [Fork a conversation](docs/conversation-forks.md).
 
+For a session with a durable goal, inspect its recorded decisions, remaining
+budget and verification in the terminal or export a private local browser
+report. [Inspect a durable goal](docs/OPERATIONS.md#inspect-a-durable-goal)
+
+After unexpected process loss during a receipt-backed Workboard review, reopen
+the original session with `chat --session SESSION_ID` and enter `/retry`.
+Harness checks the current review before doing more work. [Retry a Workboard goal](docs/OPERATIONS.md#retry-a-workboard-goal)
+
 ## Operator guides
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Tools, recovery, approvals, context and usage](docs/OPERATIONS.md)
 - [ACP, MCP, A2A and Agent Skills](docs/PROTOCOLS.md) and [Neovim setup](docs/EDITORS.md)
+- [Run an authenticated ACP WebSocket listener](docs/OPERATIONS.md#serve-acp-over-websocket)
 - [Installable MCP plugins](docs/PROTOCOLS.md#installable-mcp-plugins)
 - [Owned child tasks](docs/DELEGATION.md), [session evidence](docs/SESSION_EVIDENCE.md), and
   [read-only pinned web retrieval](docs/PINNED_WEB.md)

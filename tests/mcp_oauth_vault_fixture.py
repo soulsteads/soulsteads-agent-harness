@@ -297,15 +297,17 @@ subject="fixture-account"
             request = json.loads(raw)
             state["model_requests"] += 1
             names = [entry["function"]["name"] for entry in request.get("tools", [])]
-            if state["mode"] == "agent_deferred":
+            if state["mode"] in {"agent_deferred", "agent_default_lazy"}:
+                selector = ("mcp_discover__oauth" if state["mode"] == "agent_deferred"
+                            else "mcp_discover")
                 if state["model_requests"] == 1:
-                    assert names == ["mcp_discover__oauth"]
+                    assert names == [selector]
                     message = {"role":"assistant","content":None,"tool_calls":[
                         {"id":"fixture-select","type":"function","function":{
-                            "name":"mcp_discover__oauth","arguments":'{"tool":"mcp__oauth__fixture_read"}'}}]}
+                            "name":selector,"arguments":'{"tool":"mcp__oauth__fixture_read"}'}}]}
                     reason = "tool_calls"
                 elif state["model_requests"] == 2:
-                    assert set(names) == {"mcp_discover__oauth", "mcp__oauth__fixture_read"}
+                    assert set(names) == {selector, "mcp__oauth__fixture_read"}
                     message = {"role":"assistant","content":None,"tool_calls":[
                         {"id":"fixture-call","type":"function","function":{
                             "name":"mcp__oauth__fixture_read","arguments":"{}"}}]}
@@ -369,6 +371,7 @@ url="{base}/mcp"
 ca_file="ca.pem"
 default_approval="deny"
 tools={{fixture_read="allow"}}
+defer_tools=false
 [mcp_servers.oauth_slot]
 home="home"
 pins="pins"
@@ -421,15 +424,15 @@ tool="fixture_read"
     run("revoke", True)
     pins.write_text(original_pins)
     run("enroll", True)
-    # Catalog refresh and selection use the existing Authorization gate. A
-    # benign source definition change still refuses dispatch when refresh is on.
-    for mode, flag, turns, calls in [
-        ("agent_deferred", "defer_tools", 3, 1),
-        ("agent_definition_drift", "refresh_before_call", 2, 0),
+    # Both selectors still use the OAuth authorization gate. Eager opt-in
+    # with refresh similarly refuses dispatch when the live definition changes.
+    for mode, settings, turns, calls in [
+        ("agent_default_lazy", "", 3, 1),
+        ("agent_deferred", "defer_tools=true\n", 3, 1),
+        ("agent_definition_drift", "defer_tools=false\nrefresh_before_call=true\n", 2, 0),
     ]:
         catalog_config = root/f"{mode}.toml"
-        catalog_config.write_text(config.read_text().replace(
-            "[mcp_servers.oauth_slot]", f"{flag}=true\n[mcp_servers.oauth_slot]"))
+        catalog_config.write_text(config.read_text().replace("defer_tools=false\n", settings))
         state.update(paths=[], mode=mode, model_requests=0)
         control = subprocess.run([binary,"--home",root/f"{mode}-home","--config",catalog_config,
             "run","Use the granted read-only fixture once."],capture_output=True,timeout=20)
@@ -450,6 +453,7 @@ ca_file="ca.pem"
 header_value_env="FIXTURE_STATIC_BEARER"
 default_approval="deny"
 tools={{fixture_read="allow"}}
+defer_tools=false
 """)
     state.update(paths=[], mode="agent_ok", model_requests=0)
     state["binding"]["active"] = True
@@ -491,6 +495,7 @@ command={json.dumps(sys.executable)}
 args=[{json.dumps(str(rpc_code))}]
 default_approval="deny"
 tools={{fixture_read="allow"}}
+defer_tools=false
 """)
     state.update(paths=[], mode="agent_ok", model_requests=0)
     stdio_run = subprocess.run([binary,"--home",root/"stdio-home","--config",stdio_config,

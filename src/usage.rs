@@ -262,8 +262,36 @@ impl SessionUsage {
                 _ => None,
             })
             .collect();
+        let mut shared = BTreeMap::new();
+        for r in records.clone() {
+            if let Record::DelegationCheckpointUsage {
+                checkpoint_id,
+                finished,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } = r
+            {
+                let entry = shared.entry(checkpoint_id.as_str()).or_insert(None);
+                if *finished {
+                    *entry = Some((*prompt_tokens, *completion_tokens));
+                }
+            }
+        }
+        for token_pair in shared.values() {
+            if token_pair.is_none() {
+                u.compaction_coverage.reservations_without_result += 1;
+            }
+            let (prompt, completion) = token_pair.unwrap_or((None, None));
+            u.compaction.add(prompt, completion);
+        }
         for r in records {
             match r {
+                // Grouped above by checkpoint ID; the incremental reducer
+                // below is only for live updates to the held provider slot.
+                Record::DelegationCheckpointUsage { .. } => {}
+                Record::CompactionFinished { result }
+                    if shared.contains_key(result.id.as_str()) => {}
                 Record::CompactionFinished { result } => {
                     if let Some((prompt, completion)) = compaction_response_tokens(result) {
                         u.compaction.add(prompt, completion);
@@ -274,7 +302,8 @@ impl SessionUsage {
                 // A reservation with no result contributes unknown usage. It
                 // may be in flight or interrupted; upstream receipt is unknown.
                 Record::CompactionStarted { request }
-                    if !finished.contains(request.id.as_str()) =>
+                    if !finished.contains(request.id.as_str())
+                        && !shared.contains_key(request.id.as_str()) =>
                 {
                     u.compaction_coverage.reservations_without_result += 1;
                     u.compaction.add(None, None)
@@ -304,6 +333,12 @@ impl SessionUsage {
                 actor.add(*prompt_tokens, *completion_tokens);
                 actor.reported_breakdowns.add(*details);
             }
+            Record::DelegationCheckpointUsage {
+                finished: true,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => self.compaction.add(*prompt_tokens, *completion_tokens),
             Record::ChildModelResponse { response, .. } => {
                 let n = |k: &str| response.get(k).and_then(serde_json::Value::as_u64);
                 self.children
