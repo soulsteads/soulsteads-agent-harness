@@ -1,3 +1,5 @@
+<a name="soulsteads-harness"></a>
+
 # Soulsteads Agent Harness
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
