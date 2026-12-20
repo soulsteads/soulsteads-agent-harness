@@ -103,6 +103,15 @@ pub struct GoalState {
     last_step: Option<(String, i64)>,
 }
 
+impl GoalState {
+    /// Split a ready observation from the step that may be admitted later.
+    pub(crate) fn defer_dispatch(&mut self, prior: &Self) -> Self {
+        let admitted = self.clone();
+        self.last_step.clone_from(&prior.last_step);
+        admitted
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum IssueState {

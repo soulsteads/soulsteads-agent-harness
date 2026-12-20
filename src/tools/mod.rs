@@ -189,6 +189,13 @@ impl ToolRegistry {
         r
     }
 
+    pub(crate) fn file_workspace_identity(&self) -> std::io::Result<Option<(u64, u64)>> {
+        self.read_batch
+            .as_ref()
+            .map(|batch| batch.0.directory_identity())
+            .transpose()
+    }
+
     pub(crate) fn read_batch(&self) -> Option<Arc<ReadBatch>> {
         self.read_batch.clone()
     }

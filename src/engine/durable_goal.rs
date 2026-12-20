@@ -108,6 +108,8 @@ pub(super) struct PreflightControl<'a> {
     pub deadline: Instant,
     /// Before admission, a signal ends the foreground wait, not the goal.
     pub foreground_follow: bool,
+    /// For a worker, hold the dispatch snapshot until its final arming check.
+    pub worker_dispatch: Option<&'a mut Option<GoalState>>,
 }
 
 pub(super) fn not_admitted(session_id: &str, status: RunStatus, reason: String) -> RunOutcome {
@@ -136,6 +138,7 @@ pub(super) async fn preflight(
         cancel,
         deadline,
         foreground_follow,
+        worker_dispatch,
     }: PreflightControl<'_>,
 ) -> Result<Option<RunOutcome>, HarnessError> {
     let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
@@ -192,9 +195,15 @@ pub(super) async fn preflight(
         }
     }
 
+    let prior = worker_dispatch.as_ref().map(|_| verifier_state.clone());
     let mut decision = super::guarded(verifier.check(verifier_state), cancel, deadline).await;
     if let Some(stop) = pre_check(cancel, deadline) {
         decision = Err(stop);
+    }
+    if matches!(&decision, Ok(GoalDecision::Continue { .. })) {
+        if let (Some(pending), Some(prior)) = (worker_dispatch, prior.as_ref()) {
+            *pending = Some(verifier_state.defer_dispatch(prior));
+        }
     }
     if decision.is_ok() {
         ctx.journal.append(&Record::GoalEvidence {

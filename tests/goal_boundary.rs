@@ -388,11 +388,34 @@ async fn permission_and_inconclusive_model_output_cannot_consult_done() {
         .starts_with("goal_permission_required"));
     for reason in ["length", "content_filter", "stop"] {
         let model = start(vec![ok(json!({"choices":[{"index":0,"finish_reason":reason,"message":{"role":"assistant","content":"inconclusive","refusal":(reason == "stop").then_some("structured refusal")}}]}).to_string())]).await;
-        let (_, events, _) = run(&workboard, &model, true, false, "").await;
-        assert!(terminal(&events)["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("goal_inconclusive_reply"));
+        let (code, events, records) = run(&workboard, &model, true, false, "").await;
+        assert_ne!(code, 0, "{reason}: {events:#?}");
+        assert_eq!(
+            terminal(&events)["status"],
+            "blocked",
+            "{reason}: {events:#?}"
+        );
+        assert!(
+            terminal(&events)["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("goal_inconclusive_reply"),
+            "{reason}: {events:#?}"
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert!(records
+            .iter()
+            .any(|r| r["kind"] == "goal_decision" && r["decision"] == "pause"));
+        assert!(!records.iter().any(|r| r["kind"] == "goal_evidence"));
+        if reason != "length" {
+            assert!(!events.iter().any(|e| matches!(
+                e["type"].as_str(),
+                Some("assistant_delta" | "assistant_message")
+            )));
+            assert!(!records.iter().any(|r| r["kind"] == "assistant_message"));
+            assert!(!json!(events).to_string().contains("structured refusal"));
+            assert!(!json!(records).to_string().contains("structured refusal"));
+        }
     }
     assert!(workboard.seen.lock().unwrap().requests.is_empty());
 }
@@ -1342,7 +1365,11 @@ fn worker_ready_goal_reads(revision: i64) -> [Read; 2] {
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_drained_during_readiness_does_not_admit_the_stale_wakeup() {
     let board = board(vec![current(epic("in_review", 2))]).await;
-    let model = start(vec![ok(text_body("Await review."))]).await;
+    let model = start(vec![
+        ok(text_body("Await review.")),
+        ok(text_body("The ready work is complete.")),
+    ])
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let mut setup = Setup::new(dir.path(), &model.url);
     let cli = WorkerCli::seed(&board, &mut setup).await;
@@ -1409,6 +1436,168 @@ async fn worker_drained_during_readiness_does_not_admit_the_stale_wakeup() {
         .unwrap()
         .next()
         .is_none());
+
+    // The same still-ready issue was observed, not dispatched. A new armed
+    // owner may accept exactly that revision, with the original budget.
+    {
+        let mut seen = board.seen.lock().unwrap();
+        seen.hold = None;
+        seen.expected = worker_ready_goal_reads(3)
+            .into_iter()
+            .chain([current(epic("done", 4))])
+            .collect();
+    }
+    assert!(cli
+        .worker("resume")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let resumed = tokio::time::timeout(Duration::from_secs(5), cli.worker("run").output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("goal_verified"));
+    let records = store.records(&cli.session).unwrap();
+    let admitted: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, soulsteads_harness::journal::Record::RunAdmitted { .. }))
+        .collect();
+    assert_eq!(admitted.len(), 2);
+    let first_dispatch = records
+        .iter()
+        .position(|r| match r {
+            soulsteads_harness::journal::Record::GoalEvidence { observation } => {
+                serde_json::to_value(observation).unwrap()["last_step"] == json!(["DEMO-2", 2])
+            }
+            _ => false,
+        })
+        .expect("dispatch snapshot is durable");
+    assert_eq!(first_dispatch, admitted[1].0 + 1);
+    let final_goal = soulsteads_harness::journal::goals::progress(&records)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (final_goal.requests_reserved, final_goal.tools_reserved),
+        (2, 0)
+    );
+    assert!(final_goal.binding == goal.binding);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        board.seen.lock().unwrap().requests.as_slice(),
+        ["DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1", "DEMO-2", "DEMO-1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_refuses_a_replaced_workspace_before_observing_or_running() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let journal = setup.session_path(&cli.session);
+    let before = std::fs::read(&journal).unwrap();
+
+    let workspace = setup.workspace();
+    let original = dir.path().join("original-workspace");
+    std::fs::rename(&workspace, &original).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    for command in ["resume", "run"] {
+        let refused = cli.worker(command).output().await.unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            output.contains("worker workspace directory changed"),
+            "{output}"
+        );
+    }
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(board.seen.lock().unwrap().requests, ["DEMO-1"]);
+    assert!(std::fs::read_dir(&workspace).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&original).unwrap().next().is_none());
+
+    std::fs::remove_dir(&workspace).unwrap();
+    std::fs::rename(&original, &workspace).unwrap();
+    board.seen.lock().unwrap().expected = [current(epic("done", 4))].into();
+    let restored = cli.worker("run").output().await.unwrap();
+    assert!(restored.status.success(), "{restored:?}");
+    assert!(String::from_utf8_lossy(&restored.stdout).contains("goal_verified"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(board.seen.lock().unwrap().requests, ["DEMO-1", "DEMO-1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_legacy_sidecar_remains_visible_but_cannot_arm() {
+    let board = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Await review."))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &model.url);
+    let cli = WorkerCli::seed(&board, &mut setup).await;
+    assert!(cli
+        .worker("enroll")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    let store = soulsteads_harness::journal::SessionStore::new(&cli.home, "tester");
+    let marker = store
+        .inbox_dir(&cli.session)
+        .unwrap()
+        .with_extension("worker.json");
+    let mut enrollment: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert!(enrollment
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_identity")
+        .is_some());
+    enrollment["version"] = 1.into();
+    std::fs::write(&marker, serde_json::to_vec(&enrollment).unwrap()).unwrap();
+
+    let journal = setup.session_path(&cli.session);
+    let before = std::fs::read(&journal).unwrap();
+    let status = cli.worker("status").output().await.unwrap();
+    assert!(status.status.success(), "{status:?}");
+    assert!(String::from_utf8_lossy(&status.stdout).contains("armed"));
+    for command in ["resume", "run"] {
+        let refused = cli.worker(command).output().await.unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            output.contains("legacy enrollment has no workspace identity"),
+            "{output}"
+        );
+    }
+    assert!(cli
+        .worker("cancel")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(board.seen.lock().unwrap().requests, ["DEMO-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -35,6 +35,12 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn directory_identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.base.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -32,9 +32,17 @@ pub struct Enrollment {
     version: u8,
     pub goal_id: String,
     policy_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_identity: Option<(u64, u64)>,
     pub mode: Mode,
     pub revision: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerPolicy {
+    digest: String,
+    workspace_identity: (u64, u64),
+}
+
 #[derive(Clone)]
 pub struct Gate {
     store: SessionStore,
@@ -98,7 +106,7 @@ impl Gate {
         }
         let e: Enrollment =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid enrollment"))?;
-        if e.version != 1
+        if !matches!((e.version, e.workspace_identity), (1, None) | (2, Some(_)))
             || !crate::journal::valid_session_id(&e.goal_id)
             || e.policy_sha256.len() != 64
             || !e.policy_sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -155,7 +163,7 @@ impl Gate {
             .ok_or_else(|| invalid("session has no durable goal"))
     }
 
-    pub fn enroll(&self, policy_sha256: String) -> Result<Enrollment, HarnessError> {
+    pub fn enroll(&self, policy: WorkerPolicy) -> Result<Enrollment, HarnessError> {
         // Do not create a lock or state directory for an unknown session.
         self.store.inspect(&self.session)?;
         let _session = self.store.lock(&self.session)?;
@@ -168,9 +176,10 @@ impl Gate {
             return Err(invalid("enroll an existing waiting goal"));
         }
         let e = Enrollment {
-            version: 1,
+            version: 2,
             goal_id: goal.binding.goal_id,
-            policy_sha256,
+            policy_sha256: policy.digest,
+            workspace_identity: Some(policy.workspace_identity),
             mode: Mode::Armed,
             revision: 1,
         };
@@ -181,6 +190,9 @@ impl Gate {
     pub fn set_mode(&self, mode: Mode) -> Result<Enrollment, HarnessError> {
         let _lock = self.take(&self.lock)?;
         let mut e = self.existing()?;
+        if mode == Mode::Armed && e.workspace_identity.is_none() {
+            return Err(unpinned());
+        }
         if e.mode == mode {
             return Ok(e);
         }
@@ -206,9 +218,14 @@ impl Gate {
         Ok(e)
     }
 
-    pub fn snapshot(&self, policy: &str) -> Result<Enrollment, HarnessError> {
+    pub fn snapshot(&self, policy: &WorkerPolicy) -> Result<Enrollment, HarnessError> {
         let e = self.existing()?;
-        if e.policy_sha256 != policy {
+        if e.workspace_identity.ok_or_else(unpinned)? != policy.workspace_identity {
+            return Err(invalid(
+                "worker workspace directory changed; no turn admitted",
+            ));
+        }
+        if e.policy_sha256 != policy.digest {
             return Err(invalid(
                 "configured worker policy changed; no turn admitted",
             ));
@@ -244,11 +261,11 @@ impl Gate {
 pub struct Pin {
     pub(crate) gate: Gate,
     pub(crate) goal_id: String,
-    pub(crate) policy: String,
+    policy: WorkerPolicy,
     revision: u64,
 }
 impl Gate {
-    pub fn pin(&self, policy: &str) -> Result<Pin, HarnessError> {
+    pub fn pin(&self, policy: &WorkerPolicy) -> Result<Pin, HarnessError> {
         let e = self.snapshot(policy)?;
         if e.mode != Mode::Armed {
             return Err(invalid("enrollment is not armed"));
@@ -256,16 +273,34 @@ impl Gate {
         Ok(Pin {
             gate: self.clone(),
             goal_id: e.goal_id,
-            policy: policy.into(),
+            policy: policy.clone(),
             revision: e.revision,
         })
     }
 }
 
+impl Pin {
+    pub(crate) fn verify_tool_workspace(
+        &self,
+        registry: &crate::tools::ToolRegistry,
+    ) -> Result<(), HarnessError> {
+        if registry.file_workspace_identity()? != Some(self.policy.workspace_identity) {
+            return Err(invalid(
+                "open tool workspace differs from enrollment; no turn admitted",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn unpinned() -> HarnessError {
+    invalid("legacy enrollment has no workspace identity; create and enroll a new waiting goal")
+}
+
 /// Small, explicit file-tool policy only. Hash non-secret grant/limit choices;
 /// the engine separately verifies the actual model, endpoint, system and goal
 /// identity from the existing journal. Do not persist the raw config hash.
-pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<String, HarnessError> {
+pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<WorkerPolicy, HarnessError> {
     let c = &loaded.config;
     let g = &c.grants;
     if c.goal.is_none()
@@ -297,14 +332,21 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<String, HarnessError
         .workspace
         .as_ref()
         .ok_or_else(|| invalid("requires an explicit workspace"))?;
-    let ws = std::fs::canonicalize(if ws.is_absolute() {
+    let ws = if ws.is_absolute() {
         ws.clone()
     } else {
         loaded.config_dir.join(ws)
-    })?;
+    };
+    let workspace = crate::tools::Workspace::new(
+        &ws,
+        c.limits.tool_output_max_bytes,
+        c.limits.max_write_bytes,
+    )?;
+    let ws = workspace.root();
+    let workspace_identity = workspace.directory_identity()?;
     let home = std::fs::canonicalize(home)?;
     let config_file = std::fs::canonicalize(&loaded.config_file)?;
-    if home.starts_with(&ws) || ws.starts_with(&home) || config_file.starts_with(&ws) {
+    if home.starts_with(ws) || ws.starts_with(&home) || config_file.starts_with(ws) {
         return Err(invalid(
             "worker home and config must be outside the tool workspace",
         ));
@@ -324,7 +366,7 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<String, HarnessError
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     let l = &c.limits;
-    Ok(crate::instructions::sha256_hex(&serde_json::to_vec(&serde_json::json!({
+    let digest = crate::instructions::sha256_hex(&serde_json::to_vec(&serde_json::json!({
         "workspace": ws, "home": home, "config_file": config_file, "modes": modes,
         "max_turns": l.max_turns, "max_tool_calls": l.max_tool_calls, "deadline_secs": l.deadline_secs,
         "tool_output_max_bytes": l.tool_output_max_bytes, "max_write_bytes": l.max_write_bytes,
@@ -332,5 +374,49 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<String, HarnessError
         "max_session_tokens": l.max_session_tokens, "retry_interrupted_stream": l.retry_interrupted_stream,
         "api_key_env": c.provider.api_key_env, "base_url_env": c.provider.base_url_env,
         "max_tokens": c.provider.max_tokens, "temperature": c.provider.temperature, "stream": c.provider.stream
-    })).map_err(|_| invalid("cannot encode policy identity"))?))
+    })).map_err(|_| invalid("cannot encode policy identity"))?);
+    Ok(WorkerPolicy {
+        digest,
+        workspace_identity,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{ToolRegistry, Workspace};
+    use std::{fs, sync::Arc};
+
+    #[test]
+    fn pin_compares_the_open_workspace_used_by_the_tools() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("workspace");
+        fs::create_dir(&path).unwrap();
+        let enrolled = Arc::new(Workspace::new(&path, 4096, 4096).unwrap());
+        let policy = WorkerPolicy {
+            digest: "fixture".into(),
+            workspace_identity: enrolled.directory_identity().unwrap(),
+        };
+        let pin = Pin {
+            gate: Gate::new(
+                SessionStore::new(fixture.path(), "tester"),
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .unwrap(),
+            goal_id: uuid::Uuid::new_v4().to_string(),
+            policy,
+            revision: 1,
+        };
+        let original_registry = ToolRegistry::with_file_tools(enrolled);
+        fs::rename(&path, fixture.path().join("original-workspace")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let other_registry =
+            ToolRegistry::with_file_tools(Arc::new(Workspace::new(&path, 4096, 4096).unwrap()));
+
+        // The original descriptor is still the enrolled directory. Opening
+        // the same path now points to a different directory, not that grant.
+        assert!(pin.verify_tool_workspace(&original_registry).is_ok());
+        assert!(pin.verify_tool_workspace(&other_registry).is_err());
+        assert!(pin.verify_tool_workspace(&ToolRegistry::empty()).is_err());
+    }
 }

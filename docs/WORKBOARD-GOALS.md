@@ -151,7 +151,13 @@ A restart reads the existing session journal without migration. A cleanly
 recorded result isn't replayed. An unknown tool effect, torn tail, changed
 authority or blocked goal stops the worker and requires manual recovery
 instead of guessing. A supervisor may explicitly rerun a cleanly enrolled
-worker with the same command; it cannot reset its budget or deadline.
+worker with the same command; it cannot reset its budget or deadline. Enrollment pins
+the workspace directory, not just its name: a replacement at the same path
+is refused before the worker starts a turn. Earlier experimental enrollments
+without a directory pin can still be inspected or cancelled, but cannot
+start or rearm a worker. Start and enroll a new waiting goal to opt in again.
+A ready revision checked before a drain can still be admitted after rearming
+if it remains ready and no previous turn was admitted for it.
 
 To verify the restart path against a disposable Workboard and real local
 model, use the included fixture with trusted local executables and model

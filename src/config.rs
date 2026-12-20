@@ -66,6 +66,10 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -1146,6 +1150,8 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u32>,
     /// Extra JSON merged into every request body (e.g. server-specific knobs).
     pub extra_body: Option<toml::Table>,
+    /// Operator-declared reasoning levels; omitted preserves the wire body.
+    pub reasoning: Option<crate::reasoning::ReasoningPolicy>,
     /// Seconds allowed to establish a connection.
     pub connect_timeout_secs: Option<u64>,
     /// Request SSE for the working model. Chat Completions emits text deltas.
@@ -1419,6 +1425,20 @@ impl Config {
                 ));
             }
         }
+        if let Some(reasoning) = &self.provider.reasoning {
+            reasoning.validate(&self.provider)?;
+            if reasoning.mode == crate::reasoning::ReasoningMode::Adaptive
+                && !self
+                    .hooks
+                    .before_stop
+                    .as_ref()
+                    .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "provider.reasoning: adaptive mode requires enabled hooks.before_stop".into(),
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for t in &self.grants.tools {
             if !KNOWN_TOOLS.contains(&t.as_str()) {
@@ -1533,6 +1553,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()

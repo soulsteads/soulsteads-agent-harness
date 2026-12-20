@@ -6,7 +6,7 @@ use clap::Subcommand;
 use soulsteads_harness::{
     config::Config,
     events::JsonlSink,
-    goal_worker::{check_policy, Enrollment, Gate, Mode},
+    goal_worker::{check_policy, Enrollment, Gate, Mode, WorkerPolicy},
     journal::{goals::Disposition, SessionStore},
     HarnessError, RunStatus,
 };
@@ -121,7 +121,7 @@ async fn run(
     home: &Path,
     session: String,
     gate: Gate,
-    policy: String,
+    policy: WorkerPolicy,
     source_sha256: String,
     wait_seconds: u64,
 ) -> Result<RunStatus, HarnessError> {
