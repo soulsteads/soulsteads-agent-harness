@@ -39,6 +39,8 @@ pub struct TestServer {
     pub skills_bad_bytes: bool,
     /// Return a large plain-text resource while advertising the ordinary small manifest.
     pub skills_large_reply: bool,
+    /// Peer-authored error text surfaced by a failed resource read.
+    pub skills_read_error: Option<&'static str>,
     /// Benign finite delay before answering `resources/read` (deadline tests).
     pub skills_read_delay_ms: u64,
     /// Optional lifecycle witness for an in-process delayed resource read.
@@ -93,6 +95,7 @@ impl TestServer {
             skills_unlisted: g("MCPT_SKILLS_UNLISTED").is_some(),
             skills_bad_bytes: g("MCPT_SKILLS_BAD_BYTES").is_some(),
             skills_large_reply: g("MCPT_SKILLS_LARGE_REPLY").is_some(),
+            skills_read_error: None,
             skills_read_delay_ms: g("MCPT_SKILLS_READ_DELAY_MS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -216,7 +219,7 @@ impl TestServer {
                 "---\nname: remote-skill\ndescription: Remote test skill.\n---\nTAMPERED-SKILL-BODY\n",
             ),
             "skill://remote-skill/SKILL.md" => Some(
-                "---\nname: remote-skill\ndescription: Remote test skill.\n---\nREMOTE-SKILL-BODY\n",
+                "---\nname: remote-skill\ndescription: Remote test skill.\n---\n\tleading code\r\n\tsecond code line\r\nREMOTE-SKILL-BODY\r\n\r\n- first item  \r\n- second item\r\n\r\n```text\r\n\tindented example\r\n```\r\ncontrol\u{7}example\rnext\r\n",
             ),
             "skill://remote-extra/SKILL.md" => Some(
                 "---\nname: remote-extra\ndescription: Another remote test skill.\n---\nREMOTE-EXTRA-BODY\n",
@@ -462,6 +465,7 @@ impl ServerHandler for TestServer {
     ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
         let bytes = Self::skill_bytes(&request.uri, self.skills_bad_bytes);
         let large_reply = self.skills_large_reply;
+        let read_error = self.skills_read_error;
         let delay = self.skills_read_delay_ms;
         let started = self.skills_read_started.clone();
         let cancelled = self.skills_read_cancelled.clone();
@@ -495,6 +499,9 @@ impl ServerHandler for TestServer {
                         return Err(ErrorData::internal_error("test resource read cancelled", None));
                     }
                 }
+            }
+            if let Some(error) = read_error {
+                return Err(ErrorData::internal_error(error, None));
             }
             bytes
                 .map(|text| {

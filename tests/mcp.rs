@@ -351,12 +351,19 @@ async fn remote_entry_activation_is_explicit_framed_and_never_journaled() {
     assert_eq!(outcome.status, RunStatus::Completed);
     let requests = provider.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].contains("REMOTE-SKILL-BODY"), "{}", requests[0]);
-    assert!(
-        requests[0].contains("trust=\\\"untrusted\\\""),
-        "{}",
-        requests[0]
-    );
+    let wire: Value = serde_json::from_str(&requests[0]).unwrap();
+    let entry = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|body| body.contains("REMOTE-SKILL-BODY"))
+        .expect("selected entry must reach the provider");
+    assert!(entry.contains("trust=\"untrusted\""));
+    assert!(entry.contains(
+        "\n\tleading code\n\tsecond code line\nREMOTE-SKILL-BODY\n\n- first item  \n- second item\n\n```text\n\tindented example\n```\ncontrol example next\n\nEND-"
+    ), "{entry:?}");
+    assert!(!entry.contains('\u{7}'));
     assert_eq!(
         resource_reads.load(Ordering::SeqCst),
         1,
@@ -369,6 +376,153 @@ async fn remote_entry_activation_is_explicit_framed_and_never_journaled() {
     );
     h.shutdown().await;
     server_cancel.cancel();
+}
+
+fn remote_entry_cli(config: &Path, home: &Path, format: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(BIN);
+    cmd.arg("--config")
+        .arg(config)
+        .arg("--home")
+        .arg(home)
+        .args([
+            "run",
+            "--format",
+            format,
+            "--remote-skill-origin",
+            "web",
+            "--remote-skill-uri",
+            "skill://remote-skill/SKILL.md",
+            "Do not call the provider.",
+        ])
+        .kill_on_drop(true);
+    cmd
+}
+
+#[tokio::test]
+async fn remote_entry_cli_hides_peer_errors_in_jsonl_and_text() {
+    const PEER_DETAIL: &str = "SYNTHETIC-PRIVATE-PEER-DIAGNOSTIC";
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (url, _, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_error: Some(PEER_DETAIL),
+            skills_read_requests: Some(reads.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let setup = Setup::new(d.path(), &provider.url);
+    let cfg = d.path().join("remote-error.toml");
+    std::fs::write(
+        &cfg,
+        format!("{}{}\nskills=true\n", setup.toml(), http::entry(&url, None)),
+    )
+    .unwrap();
+
+    for format in ["jsonl", "text"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(12),
+            remote_entry_cli(&cfg, &setup.home(), format).output(),
+        )
+        .await
+        .expect("CLI skill refusal reached the test deadline")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stdout.contains(PEER_DETAIL), "{stdout}");
+        assert!(!stderr.contains(PEER_DETAIL), "{stderr}");
+        let diagnostic = if format == "jsonl" { stdout } else { stderr };
+        let error: Value = serde_json::from_str(&diagnostic).unwrap();
+        assert_eq!(
+            error,
+            json!({
+                "type": "error",
+                "code": "remote_skill_activation_failed",
+                "message": "the selected remote skill could not be read or verified"
+            })
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().join("agents").exists());
+    server_cancel.cancel();
+}
+
+async fn assert_remote_entry_cli_stop(cancel_read: bool, code: i32, status: &str, reason: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let started = Arc::new(Notify::new());
+    let (url, _, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_delay_ms: 60_000,
+            skills_read_started: Some(started.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.limits = if cancel_read {
+        "deadline_secs = 10"
+    } else {
+        "deadline_secs = 1"
+    };
+    let cfg = d.path().join("remote-stop.toml");
+    std::fs::write(
+        &cfg,
+        format!("{}{}\nskills=true\n", setup.toml(), http::entry(&url, None)),
+    )
+    .unwrap();
+    let child = remote_entry_cli(&cfg, &setup.home(), "jsonl")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    tokio::select! {
+        _ = started.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("resource read did not start"),
+        result = &mut output => panic!("CLI ended before the MCP read started: {result:?}"),
+    }
+    if cancel_read {
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let output = tokio::time::timeout(Duration::from_secs(12), output)
+        .await
+        .expect("activation did not stop")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        event,
+        json!({"type": "run_preflight_stopped", "status": status, "reason": reason})
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().join("agents").exists());
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_entry_cli_cancels_in_flight_before_creating_a_session() {
+    assert_remote_entry_cli_stop(true, 4, "cancelled", "cancelled").await;
+}
+
+#[tokio::test]
+async fn remote_entry_cli_times_out_in_flight_before_creating_a_session() {
+    assert_remote_entry_cli_stop(false, 5, "timed_out", "deadline_exceeded").await;
 }
 
 #[tokio::test]

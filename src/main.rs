@@ -904,7 +904,25 @@ async fn main() -> ExitCode {
                 h.shutdown().await;
             }
             match result {
-                Ok(o) => ExitCode::from(exit_code(o.status)),
+                Ok(o) => {
+                    if o.session_id.is_empty() && o.run_id.is_empty() {
+                        // A remote skill preflight can stop before admitting a
+                        // session. Report the outcome without inventing IDs.
+                        if jsonl {
+                            println!(
+                                "{}",
+                                json!({
+                                    "type": "run_preflight_stopped",
+                                    "status": o.status,
+                                    "reason": o.reason,
+                                })
+                            );
+                        } else if let Some(reason) = &o.reason {
+                            eprintln!("Run stopped before starting a session: {reason}");
+                        }
+                    }
+                    ExitCode::from(exit_code(o.status))
+                }
                 Err(e) => fail(&e, jsonl),
             }
         }
