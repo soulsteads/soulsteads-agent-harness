@@ -16,7 +16,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{process::Command, sync::oneshot};
+use tokio::{
+    process::{Child, Command},
+    sync::oneshot,
+};
 
 struct Board {
     url: String,
@@ -27,7 +30,29 @@ struct Seen {
     requests: Vec<String>,
     writer_evidence: Option<Value>,
     writer_override: Option<Value>,
-    hold_next: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    held_issue: Option<HeldIssue>,
+}
+
+struct HeldIssue {
+    request: usize,
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Board {
+    fn hold_issue(&self, request: usize) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, observed) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let mut seen = self.seen.lock().unwrap();
+        assert!(request > seen.requests.len());
+        assert!(seen.held_issue.is_none());
+        seen.held_issue = Some(HeldIssue {
+            request,
+            reached,
+            release: released,
+        });
+        (observed, release)
+    }
 }
 
 async fn board(steps: Vec<(&'static str, StatusCode, Value, Option<&'static str>)>) -> Board {
@@ -36,7 +61,7 @@ async fn board(steps: Vec<(&'static str, StatusCode, Value, Option<&'static str>
         requests: vec![],
         writer_evidence: None,
         writer_override: None,
-        hold_next: None,
+        held_issue: None,
     }));
     let router = Router::new()
         .route("/api/issues/{key}", get(issue))
@@ -63,11 +88,18 @@ async fn issue(
             .pop_front()
             .expect("unexpected Workboard read");
         seen.writer_evidence = Some(read.2.clone());
-        (read, seen.hold_next.take())
+        let hold = seen
+            .held_issue
+            .as_ref()
+            .is_some_and(|hold| hold.request == seen.requests.len());
+        (read, if hold { seen.held_issue.take() } else { None })
     };
     assert_eq!(key, expected);
-    if let Some((received, release)) = hold {
-        let _ = received.send(());
+    if let Some(HeldIssue {
+        reached, release, ..
+    }) = hold
+    {
+        let _ = reached.send(());
         let _ = release.await;
     }
     let mut response = (
@@ -1379,6 +1411,49 @@ async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
     );
 }
 
+async fn wait_for_review_poll(
+    child: &mut Child,
+    reached: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            status = child.wait() => Err(format!("owner exited before the held review poll: {status:?}")),
+            result = reached => result.map_err(|error| format!("held review poll failed: {error}")),
+        }
+    })
+    .await
+    .map_err(|_| "owner never reached the held review poll".to_owned())?
+}
+
+async fn original_review_owner(
+    command: &mut Command,
+    setup: &Setup<'_>,
+    reached: oneshot::Receiver<()>,
+) -> (Child, String) {
+    let trace = setup.dir.join("original-owner.jsonl");
+    let mut owner = command
+        .stdout(std::fs::File::create(&trace).unwrap())
+        .spawn()
+        .unwrap();
+    let ready = wait_for_review_poll(&mut owner, reached).await;
+    let events = std::fs::read_to_string(&trace).unwrap();
+    assert!(ready.is_ok(), "{ready:?}\n{events}");
+    let session = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["type"] == "session_started")
+        .and_then(|event| event["session_id"].as_str().map(str::to_owned))
+        .expect("original owner announced its session");
+    // The next viewer poll can begin only after the waiting transition is
+    // durable. Read the exact record once while the fixture holds that poll.
+    let journal = std::fs::read_to_string(setup.session_path(&session)).unwrap();
+    assert!(journal.lines().any(|line| {
+        let row: Value = serde_json::from_str(line).unwrap();
+        row["kind"] == "goal_disposition" && row["disposition"] == "waiting"
+    }));
+    (owner, session)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_owner_can_wait_for_the_same_review_before_dispatching() {
     restarted_owner_waits_for_review(false).await;
@@ -1426,17 +1501,8 @@ async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails(
 
     let mut pending = epic("in_review", 4);
     pending["review"] = Value::Null;
-    let workboard = board(vec![
-        current(pending.clone()),
-        current(pending.clone()),
-        (
-            "writer_session",
-            StatusCode::OK,
-            json!({"agent":{"id":"worker","active":true}}),
-            None,
-        ),
-    ])
-    .await;
+    let workboard = board(vec![current(pending.clone()), current(pending.clone())]).await;
+    let (original_wait, release_original) = workboard.hold_issue(2);
     let model = start(vec![
         ok(calls_body(&[(
             "select",
@@ -1461,7 +1527,8 @@ async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails(
     let config = dir.path().join("agent.toml");
     std::fs::write(&config, setup.toml()).unwrap();
     let home = setup.home();
-    let mut owner = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+    command
         .kill_on_drop(true)
         .env("RECOVERY_RACE_TEST_VIEWER", "wbv_fixture_viewer")
         .env("WORKBOARD_API_KEY", "wb_fixture_worker")
@@ -1469,29 +1536,15 @@ async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails(
         .arg(&config)
         .arg("--home")
         .arg(&home)
-        .args(["run", "Submit and wait for review"])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let session = tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "jsonl")
-                        && std::fs::read_to_string(&path)
-                            .is_ok_and(|rows| rows.contains(r#""disposition":"waiting""#))
-                    {
-                        return path.file_stem().unwrap().to_string_lossy().into_owned();
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("original owner reached review");
+        .args(["run", "Submit and wait for review"]);
+    let (mut owner, session) = original_review_owner(&mut command, &setup, original_wait).await;
     owner.kill().await.unwrap();
+    drop(release_original);
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1"]
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
 
     let loaded = soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap();
     let offline = build_offline_engine(&loaded, &home, None).unwrap();
@@ -1666,15 +1719,8 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
             None,
         )
     };
-    let workboard = board(vec![
-        current(pending.clone()),
-        current(pending.clone()),
-        writer_identity(),
-        current(rejected),
-        writer_identity(),
-        current(epic("canceled", 6)),
-    ])
-    .await;
+    let workboard = board(vec![current(pending.clone()), current(pending.clone())]).await;
+    let (original_wait, release_original) = workboard.hold_issue(2);
     let model = start(vec![
         ok(calls_body(&[("select", "mcp_discover", SELECT)])),
         ok(calls_body(&[(
@@ -1690,7 +1736,7 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
     let extra = format!(
         "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n{}",
         workboard.url,
-        writer_config(dir.path(), &workboard, Some(pending)),
+        writer_config(dir.path(), &workboard, Some(pending.clone())),
     );
     let mut setup = Setup::new(dir.path(), &model.url);
     setup.extra_toml = &extra;
@@ -1709,30 +1755,13 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
             .arg(subcommand);
         cmd
     };
-    let mut owner = invoke("run")
-        .arg("Submit and wait for independent review")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let session = tokio::time::timeout(Duration::from_secs(6), async {
-        let sessions = home.join("agents/tester/sessions");
-        loop {
-            if let Ok(entries) = std::fs::read_dir(&sessions) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "jsonl")
-                        && std::fs::read_to_string(&path)
-                            .is_ok_and(|rows| rows.contains(r#""disposition":"waiting""#))
-                    {
-                        return path.file_stem().unwrap().to_string_lossy().into_owned();
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("original owner reached review");
+    let (mut owner, session) = original_review_owner(
+        invoke("run").arg("Submit and wait for independent review"),
+        &setup,
+        original_wait,
+    )
+    .await;
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
     let recovery_engine = soulsteads_harness::build_offline_engine(
         &soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap(),
         &home,
@@ -1744,6 +1773,11 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
         Err(soulsteads_harness::HarnessError::SessionLocked(_))
     ));
     owner.kill().await.unwrap();
+    drop(release_original);
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1"]
+    );
     let claim = recovery_engine.claim_goal_recovery(&session, None).unwrap();
     let point = claim.point.clone();
     assert!(matches!(
@@ -1756,6 +1790,16 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
             .claim_goal_recovery(&session, Some(&point))
             .unwrap(),
     );
+    // Only the replacement receives these responses. Hold its first poll
+    // after it has corroborated the pending review until the assertions finish.
+    workboard.seen.lock().unwrap().expected.extend([
+        current(pending),
+        writer_identity(),
+        current(rejected),
+        writer_identity(),
+        current(epic("canceled", 6)),
+    ]);
+    let (replacement_wait, release_review) = workboard.hold_issue(6);
     let retry = || {
         let mut cmd = invoke("chat");
         cmd.args(["--session", &session]).stdin(Stdio::piped());
@@ -1782,14 +1826,30 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
             .spawn()
             .unwrap()
     };
-    tokio::time::timeout(Duration::from_millis(900), async {
-        while workboard.seen.lock().unwrap().requests.len() < 4 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    if let Err(error) = wait_for_review_poll(&mut resumed, replacement_wait).await {
+        let _ = resumed.start_kill();
+        let output = tokio::time::timeout(Duration::from_secs(2), resumed.wait_with_output()).await;
+        if let Ok(Ok(output)) = output {
+            panic!(
+                "replacement failed to corroborate the pending review: {error}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
-    })
-    .await
-    .expect("reattached owner corroborated the pending review");
+        panic!("replacement failed to corroborate the pending review: {error}");
+    }
     assert!(resumed.try_wait().unwrap().is_none());
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        [
+            "DEMO-1",
+            "DEMO-1",
+            "DEMO-1",
+            "writer_session",
+            "writer_resource",
+            "DEMO-1"
+        ]
+    );
     assert_eq!(model.requests.lock().unwrap().len(), 3);
     if chat_retry {
         let mut contender = retry()
@@ -1804,11 +1864,15 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
             .write_all(b"/retry\n/exit\n")
             .await
             .unwrap();
-        let result = contender.wait_with_output().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(4), contender.wait_with_output())
+            .await
+            .expect("second writer did not stop")
+            .unwrap();
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("session_locked"));
         assert_eq!(model.requests.lock().unwrap().len(), 3);
     }
+    release_review.send(()).unwrap();
 
     let output = tokio::time::timeout(Duration::from_secs(6), resumed.wait_with_output())
         .await
@@ -1828,7 +1892,22 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
     assert_eq!(requests.len(), 4);
     assert!(requests[3].contains("Report the observed result."));
     assert!(requests.iter().all(|request| !request.contains("/retry")));
-    assert!(workboard.seen.lock().unwrap().expected.is_empty());
+    let seen = workboard.seen.lock().unwrap();
+    assert_eq!(
+        seen.requests,
+        [
+            "DEMO-1",
+            "DEMO-1",
+            "DEMO-1",
+            "writer_session",
+            "writer_resource",
+            "DEMO-1",
+            "writer_session",
+            "writer_resource",
+            "DEMO-1"
+        ]
+    );
+    assert!(seen.expected.is_empty());
     assert!(recovery_engine
         .claim_goal_recovery(&session, Some(&point))
         .is_err());
@@ -2363,13 +2442,13 @@ async fn foreground_signal_during_workboard_read_leaves_waiting_goal_resumable()
     assert_eq!(before["tools_reserved"], 0);
     let journal = std::fs::read(&goal.journal).unwrap();
 
-    let (received_tx, received_rx) = oneshot::channel();
-    let (release_tx, release_rx) = oneshot::channel();
-    {
-        let mut seen = workboard.seen.lock().unwrap();
-        seen.expected.push_back(ready_goal_reads()[0].clone());
-        seen.hold_next = Some((received_tx, release_rx));
-    }
+    workboard
+        .seen
+        .lock()
+        .unwrap()
+        .expected
+        .push_back(ready_goal_reads()[0].clone());
+    let (received_rx, release_tx) = workboard.hold_issue(2);
     let cancelled = signal_follower_at(&goal, received_rx, libc::SIGINT).await;
     let _ = release_tx.send(());
     assert_eq!(cancelled.status.code(), Some(4), "{cancelled:?}");
