@@ -23,6 +23,7 @@ pub mod compaction;
 pub mod consumer;
 pub mod evidence;
 pub mod fork;
+pub mod goal_inspection;
 pub mod goals;
 pub mod jobs;
 pub mod observation;
@@ -33,7 +34,7 @@ use crate::provider::{Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn is_harness_id(value: &str) -> bool {
@@ -1052,6 +1053,56 @@ impl SessionStore {
         Ok((j, state))
     }
 
+    /// Pin one exact byte snapshot under the session writer lock. The boundary
+    /// check and digest are derived from the same read, not separate lookups.
+    pub(crate) fn recovery_snapshot(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+    ) -> Result<(SessionState, Vec<Record>, String), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        let records = records_from_bytes(&bytes)?;
+        Ok((state, records, crate::instructions::sha256_hex(&bytes)))
+    }
+
+    /// Recovery never repairs a journal. Check the fingerprint on the exact
+    /// descriptor that will receive records while the writer lock is held.
+    pub(crate) fn open_for_recovery(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+        expected_sha256: &str,
+    ) -> Result<(Journal, SessionState), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read_append(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if crate::instructions::sha256_hex(&bytes) != expected_sha256 {
+            return Err(HarnessError::SessionInvalid(
+                "the recovery journal changed before opening its writer".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        if state.torn_tail.is_some() || state.unterminated_tail {
+            return Err(HarnessError::SessionInvalid(
+                "supervised recovery cannot repair an incomplete journal".into(),
+            ));
+        }
+        let journal = Journal {
+            file: std::sync::Arc::new(std::sync::Mutex::new(file)),
+            path,
+        };
+        Ok((journal, state))
+    }
+
     /// Is another live process holding this session's lock right now?
     /// Read-only: it never creates the lock file (no file = no writer) and
     /// takes nothing it does not release immediately. Advisory and racy by
@@ -1193,6 +1244,21 @@ impl Journal {
             file: self.file.clone(),
             path: self.path.clone(),
         })
+    }
+
+    /// Use the already-verified read/append descriptor, rather than resolving
+    /// the journal path again to build supervised recovery history.
+    pub(crate) fn recovery_records(&self) -> Result<Vec<Record>, HarnessError> {
+        let mut bytes = Vec::new();
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| HarnessError::Journal("journal writer poisoned".into()))?;
+            file.rewind()?;
+            file.read_to_end(&mut bytes)?;
+        }
+        records_from_bytes(&bytes)
     }
 
     pub fn append(&mut self, r: &Record) -> Result<(), HarnessError> {
@@ -1507,6 +1573,18 @@ fn decode_line(raw: &[u8], offset: usize) -> Result<Option<Line>, HarnessError> 
         offset,
         detail: format!("complete record does not parse: {error}"),
     })
+}
+
+fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>, HarnessError> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+        if let Some(line) = decode_line(raw, offset)? {
+            out.push(line.record);
+        }
+        offset += raw.len();
+    }
+    Ok(out)
 }
 
 fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {

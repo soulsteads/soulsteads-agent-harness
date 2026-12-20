@@ -25,6 +25,8 @@ struct Board {
 struct Seen {
     expected: VecDeque<(&'static str, StatusCode, Value, Option<&'static str>)>,
     requests: Vec<String>,
+    writer_evidence: Option<Value>,
+    writer_override: Option<Value>,
     hold_next: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -32,10 +34,14 @@ async fn board(steps: Vec<(&'static str, StatusCode, Value, Option<&'static str>
     let seen = Arc::new(Mutex::new(Seen {
         expected: steps.into(),
         requests: vec![],
+        writer_evidence: None,
+        writer_override: None,
         hold_next: None,
     }));
     let router = Router::new()
         .route("/api/issues/{key}", get(issue))
+        .route("/api/session", get(writer_session))
+        .route("/fixture-writer-resource", get(writer_resource))
         .with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -56,6 +62,7 @@ async fn issue(
             .expected
             .pop_front()
             .expect("unexpected Workboard read");
+        seen.writer_evidence = Some(read.2.clone());
         (read, seen.hold_next.take())
     };
     assert_eq!(key, expected);
@@ -73,6 +80,33 @@ async fn issue(
         response.headers_mut().insert("age", age.parse().unwrap());
     }
     response
+}
+
+async fn writer_session(
+    State(seen): State<Arc<Mutex<Seen>>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    assert_eq!(headers["authorization"], "Bearer wb_fixture_worker");
+    assert_eq!(headers["cache-control"], "no-cache, no-store");
+    let mut seen = seen.lock().unwrap();
+    seen.requests.push("writer_session".into());
+    let (expected, status, body, _) = seen.expected.pop_front().expect("writer identity check");
+    assert_eq!(expected, "writer_session");
+    (
+        status,
+        [("content-type", "application/json")],
+        body.to_string(),
+    )
+}
+
+async fn writer_resource(State(seen): State<Arc<Mutex<Seen>>>) -> impl IntoResponse {
+    let mut seen = seen.lock().unwrap();
+    seen.requests.push("writer_resource".into());
+    seen.writer_override
+        .as_ref()
+        .or(seen.writer_evidence.as_ref())
+        .expect("viewer issue read precedes writer read")
+        .to_string()
 }
 
 type Read = (&'static str, StatusCode, Value, Option<&'static str>);
@@ -96,8 +130,92 @@ async fn run(
     required_approval: bool,
     limits: &str,
 ) -> (i32, Vec<Value>, Vec<Value>) {
+    run_goal_style(
+        workboard,
+        model,
+        goal_mode,
+        required_approval,
+        limits,
+        false,
+    )
+    .await
+}
+
+fn writer_config(dir: &std::path::Path, workboard: &Board, receipt: Option<Value>) -> String {
+    let mcp = dir.join("workboard_mcp.py");
+    std::fs::write(&mcp, r#"
+import json
+import os
+import sys
+import urllib.request
+assert os.environ["WORKBOARD_API_KEY"] == "wb_fixture_worker"
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "server/discover":
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                          "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}},
+                  "serverInfo": {"name": "fixture-workboard", "version": "1"}}
+    elif request["method"] == "tools/list":
+        if request.get("params", {}).get("cursor") == "last":
+            result = {"tools": [{"name": "ungranted_tool", "inputSchema": {"type": "object"}}]}
+        else:
+            result = {"tools": [{"name": "workboard_execute", "inputSchema": {"type": "object"}}],
+                      "nextCursor": "last"}
+    elif request["method"] == "tools/call":
+        params = request["params"]
+        assert params["name"] == "workboard_execute"
+        assert params["arguments"] == {
+            "op": "issue_submit", "key": "DEMO-1", "expected_revision": 3,
+        }
+        receipt = json.loads(sys.argv[2])
+        assert receipt is not None
+        result = {"content": [{"type": "text", "text": "Submitted report"}],
+                  "structuredContent": {"result": receipt}}
+    elif request["method"] == "resources/read":
+        uri = request["params"]["uri"]
+        assert uri == "workboard://issues/DEMO-1"
+        url = sys.argv[1] + "/fixture-writer-resource"
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=3) as reply:
+            text = reply.read().decode()
+        if text == "null":
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                              "error": {"code": -32001, "message": "revoked fixture writer"}}), flush=True)
+            continue
+        result = {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
+    else:
+        raise AssertionError(request["method"])
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#).unwrap();
+    format!(
+        "writer_mcp_server=\"board\"\nwriter_origin={:?}\n[[mcp_servers]]\nname=\"board\"\ntransport=\"stdio\"\ncommand=\"/usr/bin/python3\"\nargs=[\"-B\", {:?}, {:?}, {:?}]\nenv_pass=[\"WORKBOARD_API_KEY\"]\ntools={{workboard_execute=\"allow\"}}\n",
+        workboard.url,
+        mcp,
+        workboard.url,
+        receipt.unwrap_or(Value::Null).to_string(),
+    )
+}
+
+async fn run_goal_style(
+    workboard: &Board,
+    model: &FakeServer,
+    goal_mode: bool,
+    required_approval: bool,
+    limits: &str,
+    wait_for_review: bool,
+) -> (i32, Vec<Value>, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
-    let extra = format!("[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n", workboard.url);
+    let mut extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review={wait_for_review}\n",
+        workboard.url
+    );
+    if wait_for_review {
+        extra.push_str(&writer_config(dir.path(), workboard, None));
+    }
     let mut s = Setup::new(dir.path(), &model.url);
     s.limits = limits;
     if goal_mode {
@@ -111,6 +229,7 @@ async fn run(
     std::fs::write(s.workspace().join("fixture.txt"), "fixture data").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
         .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+        .env("WORKBOARD_API_KEY", "wb_fixture_worker")
         .args([
             "--config",
             file.to_str().unwrap(),
@@ -208,6 +327,504 @@ async fn continues_with_verified_work_and_finishes_only_on_fresh_reviewed_done()
         board.seen.lock().unwrap().requests,
         ["DEMO-1", "DEMO-2", "DEMO-1"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_workboard_catalog_reports_availability_without_a_permission_denial() {
+    let board = board(vec![]).await;
+    let model = start(vec![
+        ok(calls_body(&[
+            ("browse", "mcp_discover", r#"{"server":"board"}"#),
+            (
+                "guess",
+                "mcp__board__workboard_execute",
+                r#"{"op":"issue_get"}"#,
+            ),
+        ])),
+        ok(text_body("Workboard is unavailable.")),
+    ])
+    .await;
+    let (code, events, _) =
+        run_goal_style(&board, &model, true, false, "mcp_max_list_pages = 1", true).await;
+    assert_eq!(code, 8, "{events:#?}");
+    let reason = terminal(&events)["reason"].as_str().unwrap();
+    assert!(reason.starts_with("goal_writer_catalog_unavailable"));
+    assert!(reason.contains("limits.mcp_max_list_pages") && reason.contains("resume this goal"));
+    assert!(events.iter().any(|event| event["type"] == "tool_result"
+        && event["call_id"] == "guess"
+        && event["status"] == "not_executed"));
+    assert!(board.seen.lock().unwrap().requests.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_waits_continues_one_rejection_and_verifies_the_revised_submission() {
+    let mut pending = epic("in_review", 4);
+    pending["review"] = Value::Null;
+    let mut rejected = epic("in_review", 5);
+    rejected["review"]["approved"] = false.into();
+    rejected["review"]["note"] = "Include the exact checker failure".into();
+    let mut resubmitted = epic("in_review", 7);
+    resubmitted["submission"]["id"] = "report-2".into();
+    resubmitted["review"] = Value::Null;
+    let mut approved = epic("done", 9);
+    approved["submission"]["id"] = "report-2".into();
+    approved["review"]["submission_id"] = "report-2".into();
+    let board = board(vec![
+        current(pending.clone()),
+        current(pending),
+        current(rejected.clone()),
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        ),
+        current(rejected),
+        current(resubmitted),
+        current(approved),
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        ),
+    ])
+    .await;
+    let model = start(vec![
+        ok(calls_body(&[
+            ("miss", "mcp_discover", r#"{"tool":"workboard_execute"}"#),
+            (
+                "not_loaded",
+                "mcp__board__workboard_execute",
+                r#"{"op":"issue_get"}"#,
+            ),
+        ])),
+        ok(calls_body(&[(
+            "select",
+            "mcp_discover",
+            r#"{"tool":"mcp__board__workboard_execute"}"#,
+        )])),
+        ok(text_body("First report")),
+        ok(text_body("Revised report")),
+    ])
+    .await;
+    let (code, events, records) = run_goal_style(&board, &model, true, false, "", true).await;
+    assert_eq!(code, 0, "{events:#?}");
+    assert_eq!(terminal(&events)["final_text"], "Revised report");
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].contains("Include the exact checker failure"));
+    assert!(requests[3].contains("report-1"));
+    assert!(!requests[3].contains("MCP selections reset on resume"));
+    assert!(events.iter().any(|event| event["type"] == "tool_result"
+        && event["call_id"] == "miss"
+        && event["status"] == "error"));
+    assert!(events.iter().any(|event| event["type"] == "tool_result"
+        && event["call_id"] == "not_loaded"
+        && event["status"] == "not_executed"));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row["kind"] == "goal_evidence")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_correction_explains_only_its_bound_deferred_writer() {
+    const WRITER: &str = "mcp__board__workboard_execute";
+    const SELECT: &str = r#"{"tool":"mcp__board__workboard_execute"}"#;
+    for (defer_setting, selector, effect_floor) in [
+        ("", Some("mcp_discover"), ""),
+        ("defer_tools = true", Some("mcp_discover__board"), ""),
+        ("defer_tools = false", None, r#"read_only = "deny""#),
+        ("", Some("mcp_discover"), r#"read_only = "deny""#),
+        (
+            "defer_tools = true",
+            Some("mcp_discover__board"),
+            r#"read_only = "ask""#,
+        ),
+        ("", Some("mcp_discover"), r#"unknown = "ask""#),
+        ("", Some("mcp_discover"), r#"unknown = "deny""#),
+    ] {
+        let mut pending = epic("in_review", 4);
+        pending["review"] = Value::Null;
+        let mut rejected = epic("in_review", 5);
+        rejected["review"]["approved"] = false.into();
+        rejected["review"]["note"] = "Clarify the existing evidence.".into();
+        let writer_blocked = effect_floor.starts_with("unknown");
+        let selector_restricted = effect_floor.starts_with("read_only");
+        let mut reads = vec![current(pending.clone()), current(rejected)];
+        if !writer_blocked {
+            reads.push((
+                "writer_session",
+                StatusCode::OK,
+                json!({"agent":{"id":"worker","active":true}}),
+                None,
+            ));
+            if selector.is_none() || !selector_restricted {
+                reads.push(current(epic("canceled", 6)));
+            }
+        }
+        let board = board(reads).await;
+        let mut replies = Vec::new();
+        if let Some(selector) = selector {
+            replies.push(ok(calls_body(&[("initial-select", selector, SELECT)])));
+        }
+        replies.push(ok(calls_body(&[(
+            "submit-original",
+            WRITER,
+            r#"{"op":"issue_submit","key":"DEMO-1","expected_revision":3}"#,
+        )])));
+        replies.push(ok(text_body("Original report")));
+        let wake_index = replies.len();
+        if !writer_blocked {
+            if let Some(selector) = selector {
+                replies.push(ok(calls_body(&[("reselect", selector, SELECT)])));
+            }
+            replies.push(ok(text_body("Correction interrupted by cancellation")));
+        }
+        let model = start(replies).await;
+        let dir = tempfile::tempdir().unwrap();
+        let extra = format!(
+            "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n{}{defer_setting}\n",
+            board.url,
+            writer_config(dir.path(), &board, Some(pending)),
+        );
+        let mut setup = Setup::new(dir.path(), &model.url);
+        setup.extra_toml = &extra;
+        let config = dir.path().join("agent.toml");
+        std::fs::write(&config, setup.toml()).unwrap();
+        let home = setup.home();
+        let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
+        let invoke = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+            cmd.kill_on_drop(true)
+                .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+                .env("WORKBOARD_API_KEY", "wb_fixture_worker")
+                .arg("--config")
+                .arg(&config)
+                .arg("--home")
+                .arg(&home)
+                .arg("run");
+            cmd
+        };
+        let mut running = invoke()
+            .arg("Write a report and apply any requested corrections")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reached_wait = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if running.try_wait().unwrap().is_some() {
+                    return None;
+                }
+                if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
+                    for path in entries.flatten().map(|entry| entry.path()) {
+                        if path.extension().is_none_or(|ext| ext != "jsonl") {
+                            continue;
+                        }
+                        let id = path.file_stem().unwrap().to_str().unwrap();
+                        if store.records(id).is_ok_and(|records| {
+                            records.iter().any(|record| {
+                                matches!(
+                                    record,
+                                    soulsteads_harness::journal::Record::GoalDisposition {
+                                        disposition: soulsteads_harness::journal::goals::Disposition::Waiting,
+                                        ..
+                                    }
+                                )
+                            })
+                        }) {
+                            return Some(id.to_owned());
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let Ok(Some(session)) = reached_wait else {
+            let _ = running.start_kill();
+            let output = running.wait_with_output().await.unwrap();
+            panic!(
+                "original report did not reach Waiting ({defer_setting:?}): {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        };
+        running.kill().await.unwrap();
+        if !effect_floor.is_empty() {
+            std::fs::write(
+                &config,
+                format!("{}\n[hooks.before_tool]\n{effect_floor}\n", setup.toml()),
+            )
+            .unwrap();
+        }
+        let resumed = invoke()
+            .args(["--allow-grants-change", "--session", &session, ""])
+            .output()
+            .await
+            .unwrap();
+        let output = String::from_utf8_lossy(&resumed.stdout);
+        assert_eq!(resumed.status.code(), Some(8), "{output}");
+        let requests = model.requests.lock().unwrap();
+        if writer_blocked {
+            assert!(output.contains("goal_permission_required"), "{output}");
+            assert_eq!(requests.len(), wake_index);
+            assert!(board.seen.lock().unwrap().expected.is_empty());
+            continue;
+        }
+        let expected_reason = if selector.is_some() && selector_restricted {
+            "goal_permission_required"
+        } else {
+            "goal_canceled"
+        };
+        assert!(output.contains(expected_reason), "{output}");
+        assert!(board.seen.lock().unwrap().expected.is_empty());
+        assert_eq!(
+            requests.len(),
+            wake_index + 1 + usize::from(selector.is_some())
+        );
+        let wake: Value = serde_json::from_str(&requests[wake_index]).unwrap();
+        let content = wake["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(content.contains("Clarify the existing evidence."));
+        assert!(content.contains("untrusted reviewer feedback"));
+        let has_schema = |request: &Value, name: &str| {
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name)
+        };
+        if let Some(selector) = selector {
+            assert!(has_schema(&wake, selector));
+            assert!(!has_schema(&wake, WRITER));
+            assert!(!content.contains("ungranted_tool"));
+            assert!(requests[wake_index].contains("Selected mcp__board__workboard_execute"));
+            let after_select: Value = serde_json::from_str(&requests[wake_index + 1]).unwrap();
+            let select_instruction = format!("call {selector} with {SELECT}");
+            if selector_restricted {
+                assert!(!has_schema(&after_select, WRITER));
+                assert!(output.contains("\"call_id\":\"reselect\""), "{output}");
+                assert!(output.contains("\"status\":\"denied\""), "{output}");
+                if effect_floor.ends_with(r#""deny""#) {
+                    assert!(!content.contains(&select_instruction));
+                    assert!(content.contains("Current policy denies MCP discovery"));
+                } else {
+                    assert!(content.contains(&select_instruction));
+                    assert!(content.contains("Loading the Workboard tool requires approval"));
+                    assert!(content.contains("Use the tool only after approval"));
+                }
+            } else {
+                assert!(content.contains(&select_instruction));
+                assert!(has_schema(&after_select, WRITER));
+            }
+        } else {
+            assert!(has_schema(&wake, WRITER));
+            assert!(!has_schema(&wake, "mcp_discover"));
+            assert!(!content.contains("MCP selections reset on resume"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_requires_the_owning_workboard_to_confirm_done() {
+    let mut pending = epic("in_review", 4);
+    pending["review"] = Value::Null;
+    let board = board(vec![
+        current(epic("done", 6)),
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        ),
+    ])
+    .await;
+    board.seen.lock().unwrap().writer_override = Some(detail(pending, vec![]));
+    let model = start(vec![ok(text_body("First report"))]).await;
+    let (code, events, records) = run_goal_style(&board, &model, true, false, "", true).await;
+    assert_eq!(code, 8, "{events:#?}");
+    assert!(terminal(&events)["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("goal_evidence_stale"));
+    assert!(!records.iter().any(|row| row["disposition"] == "verified"));
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_stops_when_bound_writer_has_been_revoked_or_is_the_wrong_agent() {
+    let mut pending = epic("in_review", 5);
+    pending["review"] = Value::Null;
+    let mut rejected = epic("in_review", 6);
+    rejected["review"]["approved"] = false.into();
+    for (status, identity) in [
+        (StatusCode::UNAUTHORIZED, Value::Null),
+        (
+            StatusCode::OK,
+            json!({"agent":{"id":"other-worker","active":true}}),
+        ),
+    ] {
+        let board = board(vec![
+            current(pending.clone()),
+            current(rejected.clone()),
+            ("writer_session", status, identity, None),
+        ])
+        .await;
+        let model = start(vec![ok(text_body("First report"))]).await;
+        let (code, events, _) = run_goal_style(&board, &model, true, false, "", true).await;
+        assert_eq!(code, 8, "{events:#?}");
+        assert!(terminal(&events)["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("goal_permission_required"));
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            board.seen.lock().unwrap().requests,
+            ["DEMO-1", "DEMO-1", "writer_session"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_stops_when_active_http_writer_has_revoked_or_divergent_mcp() {
+    let mut rejected = epic("in_review", 6);
+    rejected["review"]["approved"] = false.into();
+    for (evidence, reason) in [
+        (Value::Null, "goal_permission_required"),
+        (detail(epic("in_review", 5), vec![]), "goal_evidence_stale"),
+    ] {
+        let board = board(vec![
+            current(rejected.clone()),
+            (
+                "writer_session",
+                StatusCode::OK,
+                json!({"agent":{"id":"worker","active":true}}),
+                None,
+            ),
+        ])
+        .await;
+        board.seen.lock().unwrap().writer_override = Some(evidence);
+        let model = start(vec![ok(text_body("First report"))]).await;
+        let (code, events, _) = run_goal_style(&board, &model, true, false, "", true).await;
+        assert_eq!(code, 8, "{events:#?}");
+        assert!(
+            terminal(&events)["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(reason),
+            "{events:#?}"
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            board.seen.lock().unwrap().requests,
+            ["DEMO-1", "writer_session", "writer_resource"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_stops_on_empty_or_filtered_correction_or_approval_of_an_old_submission() {
+    let mut rejected = epic("in_review", 5);
+    rejected["review"]["approved"] = false.into();
+    let mut stale_approval = epic("done", 8);
+    stale_approval["submission"]["id"] = "report-2".into();
+    for (finish, content, expected) in [
+        ("stop", "", "goal_inconclusive_reply"),
+        (
+            "content_filter",
+            "truncated response",
+            "goal_inconclusive_reply",
+        ),
+        ("stop", "Revised report", "goal_review_authority_lost"),
+    ] {
+        let mut reads = vec![
+            current(rejected.clone()),
+            (
+                "writer_session",
+                StatusCode::OK,
+                json!({"agent":{"id":"worker","active":true}}),
+                None,
+            ),
+        ];
+        if expected == "goal_review_authority_lost" {
+            reads.push(current(stale_approval.clone()));
+        }
+        let board = board(reads).await;
+        let correction = json!({
+            "choices":[{"index":0,"finish_reason":finish,"message":{"role":"assistant","content":content}}]
+        });
+        let model = start(vec![
+            ok(text_body("First report")),
+            ok(correction.to_string()),
+        ])
+        .await;
+        let (code, events, _) = run_goal_style(&board, &model, true, false, "", true).await;
+        assert_eq!(code, 8, "{events:#?}");
+        assert!(
+            terminal(&events)["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(expected),
+            "{events:#?}"
+        );
+        assert_eq!(model.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreground_stops_on_stale_review_or_changed_ownership_without_inference() {
+    let mut pending = epic("in_review", 5);
+    pending["review"] = Value::Null;
+    let mut stale = epic("in_review", 4);
+    stale["review"]["approved"] = false.into();
+    let mut same_revision = epic("in_review", 5);
+    same_revision["review"]["approved"] = false.into();
+    let mut reassigned = epic("ready", 6);
+    reassigned["assignee"] = "other-worker".into();
+    reassigned["review"] = Value::Null;
+    reassigned["submission"] = Value::Null;
+    for (response, reason) in [
+        (current(stale), "goal_evidence_stale"),
+        (current(same_revision), "goal_evidence_stale"),
+        (
+            (
+                "DEMO-1",
+                StatusCode::OK,
+                detail(reassigned, vec![ready_child()]),
+                None,
+            ),
+            "goal_review_authority_lost",
+        ),
+        (
+            (
+                "DEMO-1",
+                StatusCode::UNAUTHORIZED,
+                "unauthorized".into(),
+                None,
+            ),
+            "goal_permission_required",
+        ),
+    ] {
+        let board = board(vec![current(pending.clone()), response]).await;
+        let model = start(vec![ok(text_body("First report"))]).await;
+        let (code, events, _) = run_goal_style(&board, &model, true, false, "", true).await;
+        assert_ne!(code, 0, "{events:#?}");
+        assert!(terminal(&events)["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with(reason));
+        let stopped = terminal(&events)["reason"].as_str().unwrap();
+        assert!(stopped.contains("Configured worker: worker"));
+        assert!(stopped.contains("Next action: "));
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -426,15 +1043,20 @@ async fn continuation_retains_existing_turn_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_operator_goal_resumes_from_the_same_journal_without_resending_the_write() {
-    killed_goal_resume(false).await;
+    killed_goal_resume(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ambiguous_goal_write_blocks_resume_without_refunding_or_replaying() {
-    killed_goal_resume(true).await;
+    killed_goal_resume(true, false).await;
 }
 
-async fn killed_goal_resume(ambiguous: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresolved_foreground_effect_is_reported_as_blocked_on_restart() {
+    killed_goal_resume(true, true).await;
+}
+
+async fn killed_goal_resume(ambiguous: bool, foreground: bool) {
     let workboard = board(vec![
         current(epic("in_review", 2)),
         current(epic("done", 3)),
@@ -455,7 +1077,7 @@ async fn killed_goal_resume(ambiguous: bool) {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let extra = format!(
-        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review={foreground}\n",
         workboard.url
     );
     let mut setup = Setup::new(dir.path(), &model.url);
@@ -562,6 +1184,27 @@ async fn killed_goal_resume(ambiguous: bool) {
             .unwrap();
         assert_eq!(goal.requests_reserved, 1);
         assert_eq!(goal.tools_reserved, 1);
+        if foreground {
+            let readback = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+                .args(["--config"])
+                .arg(&config)
+                .args(["--home"])
+                .arg(&home)
+                .args(["goal-status", &sid])
+                .output()
+                .await
+                .unwrap();
+            assert!(readback.status.success(), "{readback:?}");
+            let status: Value = serde_json::from_slice(&readback.stdout).unwrap();
+            assert_eq!(status["disposition"], "blocked");
+            assert!(status["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("goal_unknown_effect"));
+            assert_eq!(status["requests_reserved"], 1);
+            assert_eq!(status["tools_reserved"], 1);
+            assert_eq!(store.records(&sid).unwrap().len(), records.len());
+        }
         assert_eq!(records.iter().filter(|r| matches!(
             r, soulsteads_harness::journal::Record::ToolAttempt { name, .. } if name == "write_file"
         )).count(), 1);
@@ -591,6 +1234,18 @@ async fn killed_goal_resume(ambiguous: bool) {
         String::from_utf8_lossy(&done.stderr)
     );
     assert!(stdout.contains("goal_verified"));
+    let verified = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["--home"])
+        .arg(&home)
+        .args(["goal-status", &sid])
+        .output()
+        .await
+        .unwrap();
+    let view: Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(view["disposition"], "verified");
+    assert_eq!(view["reason"], "goal_verified");
     let fork = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
         .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
         .arg("--config")
@@ -621,6 +1276,662 @@ async fn killed_goal_resume(ambiguous: bool) {
     assert_eq!(records.iter().filter(|r| matches!(
         r, soulsteads_harness::journal::Record::ToolAttempt { name, .. } if name == "write_file"
     )).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut pending = epic("in_review", 5);
+    pending["review"] = Value::Null;
+    let mut reassigned = epic("ready", 6);
+    reassigned["assignee"] = "other-worker".into();
+    reassigned["review"] = Value::Null;
+    reassigned["submission"] = Value::Null;
+    let changed = (
+        "DEMO-1",
+        StatusCode::OK,
+        detail(reassigned, vec![ready_child()]),
+        None,
+    );
+    let board = board(vec![current(pending), changed.clone(), changed]).await;
+    let model = start(vec![ok(text_body("First report"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n",
+        board.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
+    let invoke = |subcommand: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .args(["--config"])
+            .arg(&config)
+            .args(["--home"])
+            .arg(&home)
+            .arg(subcommand);
+        cmd
+    };
+    let mut running = invoke("run")
+        .arg("Write a report and wait for review")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sid = tokio::time::timeout(Duration::from_millis(950), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
+                for path in entries.flatten().map(|entry| entry.path()) {
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let id = path.file_stem().unwrap().to_str().unwrap();
+                    if store.records(id).is_ok_and(|records| {
+                        records.iter().any(|record| {
+                            matches!(
+                                record,
+                                soulsteads_harness::journal::Record::GoalDisposition {
+                                    disposition:
+                                        soulsteads_harness::journal::goals::Disposition::Waiting,
+                                    ..
+                                }
+                            )
+                        })
+                    }) {
+                        return id.to_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("owning run reached first Waiting before the next poll");
+    running.kill().await.unwrap();
+    for _ in 0..2 {
+        let result = invoke("run")
+            .args(["--session", &sid, "Inspect recovery"])
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert_eq!(result.status.code(), Some(8), "{text}");
+        assert!(text.contains("goal_review_authority_lost"), "{text}");
+    }
+    let records = store.records(&sid).unwrap();
+    let progress = soulsteads_harness::journal::goals::progress(&records)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (progress.requests_reserved, progress.tools_reserved),
+        (1, 0)
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        board.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1", "DEMO-1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_owner_can_wait_for_the_same_review_before_dispatching() {
+    restarted_owner_waits_for_review(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_retry_reattaches_without_a_prompt_or_a_second_writer() {
+    restarted_owner_waits_for_review(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails() {
+    use soulsteads_harness::events::{Envelope, Event, EventSink};
+    use soulsteads_harness::{
+        build_engine_with, build_offline_engine, EngineOptions, HarnessError,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct Gate {
+        starts: AtomicUsize,
+        entered: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl EventSink for Gate {
+        fn emit(&self, env: &Envelope) {
+            if matches!(env.event, Event::SessionStarted { .. }) {
+                assert_eq!(
+                    self.starts.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "a second invocation entered SessionStarted with the shared claim"
+                );
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }
+
+    let mut pending = epic("in_review", 4);
+    pending["review"] = Value::Null;
+    let workboard = board(vec![
+        current(pending.clone()),
+        current(pending.clone()),
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        ),
+    ])
+    .await;
+    let model = start(vec![
+        ok(calls_body(&[(
+            "select",
+            "mcp_discover",
+            r#"{"tool":"mcp__board__workboard_execute"}"#,
+        )])),
+        ok(calls_body(&[(
+            "submit",
+            "mcp__board__workboard_execute",
+            r#"{"op":"issue_submit","key":"DEMO-1","expected_revision":3}"#,
+        )])),
+        ok(text_body("Original report")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"RECOVERY_RACE_TEST_VIEWER\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n{}",
+        workboard.url, writer_config(dir.path(), &workboard, Some(pending)),
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let mut owner = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .kill_on_drop(true)
+        .env("RECOVERY_RACE_TEST_VIEWER", "wbv_fixture_viewer")
+        .env("WORKBOARD_API_KEY", "wb_fixture_worker")
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["run", "Submit and wait for review"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let session = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "jsonl")
+                        && std::fs::read_to_string(&path)
+                            .is_ok_and(|rows| rows.contains(r#""disposition":"waiting""#))
+                    {
+                        return path.file_stem().unwrap().to_string_lossy().into_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("original owner reached review");
+    owner.kill().await.unwrap();
+
+    let loaded = soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap();
+    let offline = build_offline_engine(&loaded, &home, None).unwrap();
+    let failed = Arc::new(offline.claim_goal_recovery(&session, None).unwrap());
+    let original = std::fs::read(setup.session_path(&session)).unwrap();
+    assert!(matches!(
+        offline.recover_goal_review(failed.clone(), CancellationToken::new()).await,
+        Err(HarnessError::Config(message)) if message.contains("not connected")
+    ));
+    let reuse_after_error = offline
+        .recover_goal_review(failed.clone(), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        offline.claim_goal_recovery(&session, None),
+        Err(HarnessError::SessionLocked(_))
+    ));
+    let point = failed.point.clone();
+    drop(failed);
+    let path = setup.session_path(&session);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // A stopped restoration may contain the same session, goal and run IDs
+    // and number of rows while retaining a different receipt. Keep the
+    // alternate fixture type-valid and separately eligible in its own right.
+    let text = std::str::from_utf8(&original).unwrap();
+    let mut alternate = String::new();
+    let mut updated = 0;
+    for line in text.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["kind"] == "tool_result" && row["call_id"] == "submit" {
+            let receipt = row["content"].as_str().unwrap();
+            assert!(receipt.contains("report-1"), "{receipt}");
+            row["content"] = receipt.replace("report-1", "restored-report").into();
+            alternate.push_str(&row.to_string());
+            updated += 1;
+        } else {
+            alternate.push_str(line);
+        }
+        alternate.push('\n');
+    }
+    assert_eq!(updated, 1);
+    assert_eq!(text.lines().count(), alternate.lines().count());
+    std::fs::write(&path, &alternate).unwrap();
+    let alternate_point = offline
+        .claim_goal_recovery(&session, None)
+        .unwrap()
+        .point
+        .clone();
+    assert_eq!(alternate_point.goal_id, point.goal_id);
+    let calls_before_restore = workboard.seen.lock().unwrap().requests.len();
+    let model_before_restore = model.requests.lock().unwrap().len();
+    assert!(matches!(
+        offline.claim_goal_recovery(&session, Some(&point)),
+        Err(HarnessError::SessionInvalid(message)) if message.contains("changed before recovery")
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), alternate.as_bytes());
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests.len(),
+        calls_before_restore
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), model_before_restore);
+
+    std::fs::write(&path, &original).unwrap();
+    let claim = Arc::new(offline.claim_goal_recovery(&session, Some(&point)).unwrap());
+    // The fixture MCP requires an exact test-only key. Set it explicitly in
+    // its child environment without modifying the test process environment.
+    let mut connector = soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap();
+    connector.config.mcp_servers[0].env_pass.clear();
+    connector.config.mcp_servers[0]
+        .env
+        .insert("WORKBOARD_API_KEY".into(), "wb_fixture_worker".into());
+    let host = Arc::new(
+        soulsteads_harness::connect_mcp(&connector, &[], None, &CancellationToken::new())
+            .await
+            .unwrap(),
+    );
+    let (entered, at_gate) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let sink = Arc::new(Gate {
+        starts: AtomicUsize::new(0),
+        entered,
+        release: Mutex::new(released),
+    });
+    let engine = build_engine_with(
+        &loaded,
+        &home,
+        sink.clone(),
+        EngineOptions {
+            mcp: Some(host.clone()),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let (engine, claim, cancel) = (engine.clone(), claim.clone(), cancel.clone());
+        async move { engine.recover_goal_review(claim, cancel).await }
+    });
+    tokio::task::spawn_blocking(move || at_gate.recv_timeout(Duration::from_secs(6)))
+        .await
+        .unwrap()
+        .expect("first caller opened its journal");
+    let before = std::fs::read(setup.session_path(&session)).unwrap();
+    let calls_before = workboard.seen.lock().unwrap().requests.len();
+    let models_before = model.requests.lock().unwrap().len();
+    let contender = tokio::spawn({
+        let (engine, claim) = (engine.clone(), claim.clone());
+        async move {
+            engine
+                .recover_goal_review(claim, CancellationToken::new())
+                .await
+        }
+    });
+    let denied = tokio::time::timeout(Duration::from_secs(3), contender).await;
+    let unchanged = std::fs::read(setup.session_path(&session)).unwrap() == before;
+    let no_reads = workboard.seen.lock().unwrap().requests.len() == calls_before;
+    let no_model = model.requests.lock().unwrap().len() == models_before;
+    cancel.cancel();
+    release.send(()).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .unwrap();
+    let reuse_after_cancel = engine
+        .recover_goal_review(claim.clone(), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        offline.claim_goal_recovery(&session, None),
+        Err(HarnessError::SessionLocked(_))
+    ));
+    host.shutdown().await;
+    assert!(
+        matches!(denied, Ok(Ok(Err(HarnessError::SessionInvalid(message)))) if message.contains("already consumed")),
+        "shared claim was admitted a second time"
+    );
+    assert!(unchanged && no_reads && no_model);
+    assert_eq!(sink.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        first.unwrap().unwrap().status,
+        soulsteads_harness::RunStatus::Cancelled
+    );
+    for reuse in [reuse_after_error, reuse_after_cancel] {
+        assert!(
+            matches!(reuse, Err(HarnessError::SessionInvalid(message)) if message.contains("already consumed"))
+        );
+    }
+    let records = std::fs::read_to_string(setup.session_path(&session)).unwrap();
+    assert_eq!(
+        records
+            .lines()
+            .filter(|line| line.contains(r#""kind":"run_finished""#))
+            .count(),
+        1
+    );
+}
+
+async fn restarted_owner_waits_for_review(chat_retry: bool) {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    const WRITER: &str = "mcp__board__workboard_execute";
+    const SELECT: &str = r#"{"tool":"mcp__board__workboard_execute"}"#;
+    let mut pending = epic("in_review", 4);
+    pending["review"] = Value::Null;
+    let mut rejected = epic("in_review", 5);
+    rejected["review"]["approved"] = false.into();
+    rejected["review"]["note"] = "Report the observed result.".into();
+    let writer_identity = || {
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        )
+    };
+    let workboard = board(vec![
+        current(pending.clone()),
+        current(pending.clone()),
+        writer_identity(),
+        current(rejected),
+        writer_identity(),
+        current(epic("canceled", 6)),
+    ])
+    .await;
+    let model = start(vec![
+        ok(calls_body(&[("select", "mcp_discover", SELECT)])),
+        ok(calls_body(&[(
+            "submit",
+            WRITER,
+            r#"{"op":"issue_submit","key":"DEMO-1","expected_revision":3}"#,
+        )])),
+        ok(text_body("Original report")),
+        ok(text_body("Correction stopped on Workboard cancellation")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n{}",
+        workboard.url,
+        writer_config(dir.path(), &workboard, Some(pending)),
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let invoke = |subcommand: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .env("WORKBOARD_API_KEY", "wb_fixture_worker")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(&home)
+            .arg(subcommand);
+        cmd
+    };
+    let mut owner = invoke("run")
+        .arg("Submit and wait for independent review")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let session = tokio::time::timeout(Duration::from_secs(6), async {
+        let sessions = home.join("agents/tester/sessions");
+        loop {
+            if let Ok(entries) = std::fs::read_dir(&sessions) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "jsonl")
+                        && std::fs::read_to_string(&path)
+                            .is_ok_and(|rows| rows.contains(r#""disposition":"waiting""#))
+                    {
+                        return path.file_stem().unwrap().to_string_lossy().into_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("original owner reached review");
+    let recovery_engine = soulsteads_harness::build_offline_engine(
+        &soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap(),
+        &home,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        recovery_engine.claim_goal_recovery(&session, None),
+        Err(soulsteads_harness::HarnessError::SessionLocked(_))
+    ));
+    owner.kill().await.unwrap();
+    let claim = recovery_engine.claim_goal_recovery(&session, None).unwrap();
+    let point = claim.point.clone();
+    assert!(matches!(
+        recovery_engine.claim_goal_recovery(&session, Some(&point)),
+        Err(soulsteads_harness::HarnessError::SessionLocked(_))
+    ));
+    drop(claim);
+    drop(
+        recovery_engine
+            .claim_goal_recovery(&session, Some(&point))
+            .unwrap(),
+    );
+    let retry = || {
+        let mut cmd = invoke("chat");
+        cmd.args(["--session", &session]).stdin(Stdio::piped());
+        cmd
+    };
+    let mut resumed = if chat_retry {
+        let mut child = retry()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/retry\n/exit\n")
+            .await
+            .unwrap();
+        child
+    } else {
+        invoke("run")
+            .args(["--session", &session, "--wait-for-review", ""])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while workboard.seen.lock().unwrap().requests.len() < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reattached owner corroborated the pending review");
+    assert!(resumed.try_wait().unwrap().is_none());
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    if chat_retry {
+        let mut contender = retry()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        contender
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/retry\n/exit\n")
+            .await
+            .unwrap();
+        let result = contender.wait_with_output().await.unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("session_locked"));
+        assert_eq!(model.requests.lock().unwrap().len(), 3);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(6), resumed.wait_with_output())
+        .await
+        .expect("same owner processed the observed review")
+        .unwrap();
+    let text = String::from_utf8_lossy(if chat_retry {
+        &output.stderr
+    } else {
+        &output.stdout
+    });
+    assert_eq!(output.status.code(), Some(8), "{text}");
+    assert!(
+        text.contains("goal_awaiting_review") && text.contains("goal_canceled"),
+        "{text}"
+    );
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].contains("Report the observed result."));
+    assert!(requests.iter().all(|request| !request.contains("/retry")));
+    assert!(workboard.seen.lock().unwrap().expected.is_empty());
+    assert!(recovery_engine
+        .claim_goal_recovery(&session, Some(&point))
+        .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_request_without_a_receipt_stops_for_reconciliation() {
+    let idle = epic("in_progress", 3);
+    let workboard = board(vec![
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(idle.clone(), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+        current(idle),
+        current(epic("canceled", 4)),
+    ])
+    .await;
+    let model = start(vec![Step {
+        status: 200,
+        delay_ms: 20_000,
+        body: text_body("response never received by the interrupted run"),
+    }])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let invoke = |subcommand: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(&home)
+            .arg(subcommand);
+        cmd
+    };
+    let mut active = invoke("run")
+        .arg("Prepare the original report")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while model.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the provider received the charged request");
+    active.kill().await.unwrap();
+    let journal = std::fs::read_dir(home.join("agents/tester/sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let sid = journal.file_stem().unwrap().to_str().unwrap();
+
+    for reason in [
+        "goal_initial_dispatch_unconfirmed",
+        "goal_initial_dispatch_unconfirmed",
+        "goal_canceled",
+    ] {
+        let resumed = invoke("run")
+            .args(["--session", sid, ""])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(resumed.status.code(), Some(8), "{resumed:?}");
+        let readback = invoke("goal-status").arg(sid).output().await.unwrap();
+        assert!(readback.status.success(), "{readback:?}");
+        let status: Value = serde_json::from_slice(&readback.stdout).unwrap();
+        assert_eq!(status["disposition"], "blocked");
+        assert_eq!(status["revision"], 1);
+        assert_eq!(status["requests_reserved"], 1);
+        assert_eq!(status["tools_reserved"], 0);
+        assert_eq!(status["configured_worker"], "worker");
+        let actual_reason = status["reason"].as_str().unwrap();
+        assert!(actual_reason.starts_with(reason));
+        if reason == "goal_initial_dispatch_unconfirmed" {
+            assert!(actual_reason.contains("reconciliation"));
+            assert!(status["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("do not replay"));
+        }
+    }
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert!(workboard.seen.lock().unwrap().expected.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

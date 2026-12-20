@@ -27,6 +27,8 @@ pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
+#[cfg(target_os = "linux")]
+pub mod process_lifetime;
 pub mod provider;
 pub mod reasoning;
 #[cfg(target_os = "linux")]
@@ -141,6 +143,31 @@ pub async fn connect_mcp(
     }
     let cfgs = effective_mcp_configs(loaded, client, workspace);
     mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
+}
+
+/// Connect the one operator-pinned stdio Workboard server for a supervised CLI
+/// goal. The server dies with its native Harness owner, including on SIGKILL.
+#[cfg(target_os = "linux")]
+pub async fn connect_supervised_workboard(
+    loaded: &config::Loaded,
+    workspace: Option<&Path>,
+    executable: &std::fs::File,
+    database_identity: (u64, u64),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    use std::os::fd::AsRawFd;
+    let mut cfgs = effective_mcp_configs(loaded, &[], workspace);
+    if let [cfg] = cfgs.as_mut_slice() {
+        // Keep the configured identity in the Engine. Exec the exact verified
+        // native binary even if an installer replaces the path during startup.
+        cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+    }
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
 }
 
 /// Resolve a client-supplied directory to a workspace the operator's config
@@ -532,7 +559,11 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal: cfg
+            .goal
+            .clone()
+            .map(|goal| goal::WorkboardGoal::new(goal, &cfg.mcp_servers, ws_path.as_deref()))
+            .transpose()?,
         before_stop: cfg
             .hooks
             .before_stop

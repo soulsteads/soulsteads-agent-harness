@@ -153,17 +153,20 @@ fn has_entry(dir: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
+fn git_metadata_layout(mut has_entry: impl FnMut(&str) -> io::Result<bool>) -> io::Result<bool> {
+    // Recognize ordinary bare/separate Git directories and linked worktree
+    // administrative directories without running Git or reading metadata.
+    Ok(has_entry("HEAD")?
+        && ((has_entry("objects")? && has_entry("refs")?)
+            || (has_entry("commondir")? && has_entry("gitdir")?)))
+}
+
 fn git_metadata_root(path: &Path) -> io::Result<bool> {
     if git_metadata_component(path) {
         return Ok(true);
     }
     for ancestor in path.ancestors() {
-        // Recognize ordinary bare/separate Git directories and linked worktree
-        // administrative directories without running Git or reading metadata.
-        if has_entry(ancestor, "HEAD")?
-            && ((has_entry(ancestor, "objects")? && has_entry(ancestor, "refs")?)
-                || (has_entry(ancestor, "commondir")? && has_entry(ancestor, "gitdir")?))
-        {
+        if git_metadata_layout(|name| has_entry(ancestor, name))? {
             return Ok(true);
         }
     }
@@ -230,8 +233,35 @@ fn read_owned(file: &File, before: &Stamp) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn refuse_git_metadata_paths(ws: &Workspace, allow: &BTreeSet<String>) -> io::Result<()> {
+    // Check selected parents by descriptor, including alternative spellings
+    // resolved by the filesystem. The workspace root was checked at admission.
+    let mut inspected = BTreeSet::new();
+    for path in allow {
+        for parent in Path::new(path)
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| !parent.as_os_str().is_empty())
+        {
+            if !inspected.insert(parent) {
+                break;
+            }
+            let directory = ws.dir.walk(parent, None)?;
+            if git_metadata_layout(|name| match directory.stat_nofollow(Path::new(name)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            })? {
+                return Err(refuse("Git metadata cannot be a checkpoint path"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan(ws: &Workspace, allow: &BTreeSet<String>) -> io::Result<String> {
     verify_identity(ws)?;
+    refuse_git_metadata_paths(ws, allow)?;
     let mut pending = vec![PathBuf::new()];
     let mut names = 0;
     let mut outside = Map::new();

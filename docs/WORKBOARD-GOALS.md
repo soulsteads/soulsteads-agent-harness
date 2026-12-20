@@ -44,7 +44,57 @@ sequence is bounded; repeated unchanged actionable work pauses instead of
 provoking the model indefinitely. `[goal]` and an enabled `[hooks.before_stop]`
 are mutually exclusive.
 
+## Wait for review in the foreground
+
+Set `wait_for_review = true` in `[goal]` to keep the owning `run` open
+while its selected epic is in review. The Harness checks Workboard at most
+once per second after each read and respects the existing goal deadline.
+Unchanged review state uses no model turns. Use `goal-status SESSION`
+from a separate process to inspect the saved waiting state.
+
+A matching rejection from an independent reviewer can start one correction
+turn for that observed revision. The configured worker needs its own existing
+authorized Workboard tool to recheck, reopen, and resubmit the work. In
+`[goal]`, set `writer_mcp_server` to the name of that operator-configured
+stdio MCP server and `writer_origin` to the exact Workboard origin explicitly
+authorized to receive its existing `WORKBOARD_API_KEY`. Configure that MCP
+server with `env_pass = ["WORKBOARD_API_KEY"]` and
+`tools = {workboard_execute = "allow"}`. Keep the viewer key separate.
+With default on-demand MCP loading, the agent uses the MCP selector to load
+`mcp__SERVER__workboard_execute` before making its first model-driven Workboard
+call in a run. A resumed run loads it again. Harness's bound readbacks use
+the configured connection directly. When an authorized correction resumes,
+Harness gives guidance for loading the bound tool again under the current
+approval policy. It identifies a required approval or a denied selector
+when applicable. Selection and approval still use the normal tool path.
+If Workboard advertises its expanded
+schema, set `mcp_max_schema_bytes = 32768` in `[limits]` to admit it locally.
+Before correction inference, the Harness asks the bound origin for the
+writer's active identity using the existing session endpoint. It also reads
+the same current issue and review from the bound MCP server before allowing
+correction inference. The worker
+can then wait for fresh review of the revised submission. Completion still
+requires independent approval of the current submission and Workboard closure.
+Cancel the live run with the normal interrupt.
+
 ## Resume the same goal
+
+For foreground review goals, a manual restart can use a complete, attributed
+submission receipt already recorded by the configured Workboard writer.
+The receipt anchors the selected issue, worker, and report during a fresh
+Workboard check. A changed assignment, missing receipt, or replaced report
+requires reconciliation. If an interrupted write has an unknown outcome,
+inspect Workboard before retrying. A deliberate cancellation still stops
+the goal, and the existing deadline and cumulative reservations carry over.
+This is the recovery path for an explicit CLI resume.
+
+A rejection observed before its first request reservation can be checked
+again on resume. Once a request is reserved, it stays charged. The status
+asks for reconciliation if provider delivery is unconfirmed, if the exact
+reopen proposal was never attempted, or if Workboard acknowledged the
+reopen and the correction remains in progress. Resume makes no new model
+request or Workboard write in those cases.
+
 
 Use `run --session SESSION "Check the goal"` to recover the same goal.
 Harness checks Workboard first. While review is pending it returns a status
@@ -52,6 +102,27 @@ without another model call. Each session records the verifier identity,
 observed revisions, deadline, and cumulative model and tool allowances. It
 does not replay recorded effects. Unknown effects or an incomplete journal
 block inference instead of silently allowing a new attempt.
+
+After an interruption, an operator or a one-shot launcher can reattach the
+foreground review wait before the reviewer acts:
+
+```sh
+soulsteads-harness run --session SESSION --wait-for-review ''
+```
+
+Use the original Harness config and home. The config must already have
+`[goal] wait_for_review = true`. This invocation holds the original session
+writer lock and requires a recorded Workboard submission receipt. It checks
+the current issue through the viewer and the bound writer while review is
+pending. It uses the original deadline and cumulative allowances and makes
+zero model requests while waiting. An authorized rejection can start the
+usual correction. A lost assignment, revoked permission or unresolved effect
+stops the invocation with the observed reason. A deliberate interrupt,
+including SIGTERM from a service stop, cancels the goal. Inspect the same
+session with `goal-status SESSION` while the owner waits. A service manager can
+invoke the command with the same session ID after an unexpected process loss.
+The service action confirms process state. Use Harness and Workboard to
+confirm the job outcome.
 
 A goal is bound to the first session configured for it. Changes to the
 verifier or numeric budgets require a new goal. Restart checks do not create
@@ -62,10 +133,73 @@ requests and effects cannot bypass the goal's envelope.
 Use `goal-status SESSION` to inspect the saved state without contacting
 Workboard or a model. The last readback time is not a new independent
 verification and does not itself authorize another run.
+An independently approved report verifies Workboard review and closure.
+External effects require separate verification.
+
+## Verify approved artifact bytes
+
+For a foreground goal with a bound Workboard writer and a granted workspace,
+set `artifact_paths` to the exact workspace-relative regular files to verify.
+For example, set `artifact_paths = ["pricing.py"]` in `[goal]`. Before each
+submission, attach a version 1 `artifact` manifest to `issue_submit`. Its
+`files` array contains one `{"path":"pricing.py","sha256":"<lowercase SHA-256>"}`
+entry per configured file. Review in Workboard applies to the exact submission
+and its manifest.
+
+Before completing the goal, Harness checks the approved Workboard submission
+through its viewer and bound writer, and compares only the configured files in
+the granted workspace with that manifest. Missing evidence, an unsupported
+manifest, an unsafe file, or a digest mismatch blocks completion. Reviewers
+can inspect the resulting blocker and submit changed bytes for fresh review.
+Goals without `artifact_paths` keep report-only review.
+
+`goal-status` displays the historical disposition. For an explicit readback
+of a completed goal, Harness requires the original approved Done revision
+and checks the current files again without running the model. A changed
+revision or artifact produces a blocker while preserving the historical
+completion record.
 
 A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
+
+## Recover one foreground owner loss on Linux
+
+To start a new Workboard goal with one automatic recovery attempt, use:
+
+```sh
+soulsteads-harness --config ./agent.toml --home ./agent-state \
+  run --recover-once "Prepare the initial report and wait for independent review"
+```
+
+The command stays in the foreground and prints its session ID. Stop the
+**supervisor** with Ctrl-C, SIGTERM or SIGHUP. A hard kill of its child owner
+counts as process loss, so send a deliberate stop to the supervisor. The
+replacement can start only after the original owner and its descendants
+have exited and the original session has a clean recorded submission and
+review wait. A graceful exit or cancellation ends the invocation. The
+supervisor never relaunches itself. A second owner loss, supervisor exit or
+reboot requires the existing operator recovery procedure.
+
+Use the existing foreground review configuration with one bound stdio
+Workboard server. Set its command to the absolute path to the native
+`soulsteads-workboard` executable and its arguments to
+`["--db", "/absolute/path/to/workboard.sqlite3", "mcp"]`. Pass only
+`WORKBOARD_API_KEY` and allow only `workboard_execute` on that server. The
+database, agent configuration and Harness state must be outside the granted
+workspace. The supported local tools are the scoped file tools. This mode uses
+independent Workboard reviewers and does not require any approval override.
+
+Recovery retains the original absolute deadline, reservations, exact
+submission and grant checks. If the journal or tool effects are uncertain,
+the worker's authority changed, or the current review evidence disagrees,
+inspect the original session with `goal-status SESSION` and reconcile with
+Workboard before trying `/retry`. The replacement uses live Workboard evidence
+and can verify an already-approved report without another model request.
+
+See the [Workboard team example](../examples/workboard-team/README.md) for an
+operator-run workflow that publishes exact small artifacts from separately
+assigned workers and checks their current receipts before independent review.
 
 ## Resume an independent A2A reviewer
 

@@ -1,5 +1,6 @@
 use super::*;
-use crate::goal::{GoalDecision, GoalState, WorkboardGoal};
+use crate::goal::view::Reason;
+use crate::goal::{GoalDecision, GoalState, WorkboardGoal, REVIEW_READ_INTERVAL};
 use crate::provider::ModelResponse;
 
 const INCONCLUSIVE_REPLY: &str =
@@ -90,7 +91,21 @@ impl Engine {
                 reason: INCONCLUSIVE_REPLY.into(),
             }
         } else {
-            match guarded(goal.check(goal_state), cancel, deadline).await {
+            if goal.awaiting_correction_receipt(goal_state) {
+                goal.observe_correction_receipt(goal_state, &self.store.records(&ctx.session_id)?);
+            }
+            let mut decision = match guarded(
+                goal.check(
+                    goal_state,
+                    goal.writer_host(&ctx.registry, &self.policy, self.mcp.as_deref()),
+                    cancel,
+                    false,
+                ),
+                cancel,
+                deadline,
+            )
+            .await
+            {
                 Ok(decision) => {
                     ctx.journal.append(&Record::GoalEvidence {
                         observation: goal_state.clone(),
@@ -98,7 +113,58 @@ impl Engine {
                     decision
                 }
                 Err(stop) => finish!(stop_status(stop), Some(stop_reason(stop)), None),
+            };
+            let mut observation_changed = ctx.observe_goal(goal_state, true);
+            if goal.waits_for_review() {
+                while decision.is_epic_review_pending() {
+                    let new_wait = ctx
+                        .goal_progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.disposition != GoalDisposition::Waiting);
+                    if new_wait {
+                        if let GoalDecision::Pause { reason } = &decision {
+                            ctx.journal.append(&Record::GoalDecision {
+                                run_id: run_id.into(),
+                                decision: "wait".into(),
+                                feedback: Some(reason.clone()),
+                            })?;
+                        }
+                        durable_goal::transition(ctx, GoalDisposition::Waiting)?;
+                    }
+                    if new_wait || observation_changed {
+                        ctx.emit_goal_view(goal, Some(Reason::GoalAwaitingReview), false);
+                    }
+                    if let Err(stop) =
+                        guarded(tokio::time::sleep(REVIEW_READ_INTERVAL), cancel, deadline).await
+                    {
+                        finish!(stop_status(stop), Some(stop_reason(stop)), None);
+                    }
+                    let previous = goal_state.clone();
+                    decision = match guarded(
+                        goal.check(
+                            goal_state,
+                            goal.writer_host(&ctx.registry, &self.policy, self.mcp.as_deref()),
+                            cancel,
+                            false,
+                        ),
+                        cancel,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(decision) => decision,
+                        Err(stop) => finish!(stop_status(stop), Some(stop_reason(stop)), None),
+                    };
+                    let recorded = !goal_state.same_readback(&previous);
+                    if recorded {
+                        ctx.journal.append(&Record::GoalEvidence {
+                            observation: goal_state.clone(),
+                        })?;
+                    }
+                    observation_changed = ctx.observe_goal(goal_state, recorded);
+                }
             }
+            decision
         };
         if let Some(stop) = pre_check(cancel, deadline) {
             finish!(stop_status(stop), Some(stop_reason(stop)), None);
@@ -112,10 +178,11 @@ impl Engine {
                 })?;
                 finish!(
                     RunStatus::Completed,
-                    Some(
-                        "goal_verified_done: Workboard epic has an approved independent review"
-                            .into()
-                    ),
+                    Some(if goal.verifies_artifact() {
+                        "goal_verified_done: Workboard report independently approved and configured files match the approved manifest.".into()
+                    } else {
+                        "goal_verified_done: Workboard epic has an independently approved report. External effects remain unverified.".into()
+                    }),
                     resp.content.clone()
                 );
             }
@@ -123,8 +190,10 @@ impl Engine {
                 ctx.journal.append(&Record::GoalDecision {
                     run_id: run_id.into(),
                     decision: "pause".into(),
-                    feedback: None,
+                    feedback: Some(reason.clone()),
                 })?;
+                let (owner, action) = goal.operator_context(&reason);
+                let reason = format!("{reason}. Configured worker: {owner}. Next action: {action}");
                 finish!(RunStatus::Blocked, Some(reason), resp.content.clone());
             }
             GoalDecision::Continue { next_step } => {
@@ -152,12 +221,14 @@ impl Engine {
                         None
                     );
                 }
+                durable_goal::transition(ctx, GoalDisposition::Runnable)?;
                 let content = format!("[Harness verified goal: not complete]\n{next_step}");
                 ctx.journal.append(&Record::GoalDecision {
                     run_id: run_id.into(),
                     decision: "continue".into(),
                     feedback: Some(content.clone()),
                 })?;
+                ctx.emit_goal_view(goal, None, false);
                 messages.push(Message::User { content });
                 Ok(StopFlow::Continue)
             }
