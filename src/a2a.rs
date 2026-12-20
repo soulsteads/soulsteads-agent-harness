@@ -75,6 +75,8 @@ struct Registry {
     /// task id -> context id for the newest `max_tasks_retained` tasks.
     index: HashMap<String, String>,
     order: VecDeque<String>,
+    /// Number of evicted admissions; keeps sequence keys stable as retention advances.
+    evicted: u128,
 }
 
 struct State {
@@ -92,6 +94,8 @@ struct State {
     /// Marks the sessions this server created: only those are A2A contexts.
     markers: PathBuf,
     reg: Mutex<Registry>,
+    /// Admission sequence keys are only valid within this listener instance.
+    cursor_epoch: uuid::Uuid,
     runs: Mutex<tokio::task::JoinSet<()>>,
     streams: AtomicUsize,
     /// Contexts that exist (markers counted at start) plus fresh ones reserved
@@ -114,6 +118,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -145,8 +152,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -686,6 +693,7 @@ impl State {
         while reg.order.len() > self.cfg.max_tasks_retained {
             if let Some(old) = reg.order.pop_front() {
                 reg.index.remove(&old);
+                reg.evicted += 1;
             }
         }
     }
@@ -1457,9 +1465,8 @@ fn protojson_count(
     }
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` (UTC) into epoch milliseconds.
-fn parse_iso(s: &str) -> Option<u128> {
-    let s = s.strip_suffix('Z')?;
+/// Decode a ProtoJSON timestamp into epoch nanoseconds without losing fraction precision.
+fn parse_iso(s: &str) -> Option<i128> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-');
     let (y, m, dd): (i64, i64, i64) = (
@@ -1467,25 +1474,136 @@ fn parse_iso(s: &str) -> Option<u128> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     );
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = hms.split(':');
-    let (h, mi, se): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-    );
-    let ms: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) || h > 23 || mi > 59 || se > 60 {
+    if date.len() != 10
+        || date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+        || !date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+        || d.next().is_some()
+        || y > 9999
+        || !(1..=12).contains(&m)
+    {
         return None;
     }
-    let y2 = if m <= 2 { y - 1 } else { y };
+    let (clock, offset_seconds) = if let Some(clock) = time.strip_suffix('Z') {
+        (clock, 0_i64)
+    } else {
+        let split = time.char_indices().find(|(_, c)| *c == '+' || *c == '-')?;
+        let (clock, offset) = time.split_at(split.0);
+        let sign = if split.1 == '+' { 1_i64 } else { -1_i64 };
+        let offset = &offset[1..];
+        let (oh, om) = offset.split_once(':')?;
+        if oh.len() != 2
+            || om.len() != 2
+            || !oh.bytes().all(|b| b.is_ascii_digit())
+            || !om.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (oh, om): (i64, i64) = (oh.parse().ok()?, om.parse().ok()?);
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (clock, sign * (oh * 3600 + om * 60))
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (clock, None),
+    };
+    let fraction_nanos: i128 = match fraction {
+        None => 0,
+        Some("") => return None,
+        Some(fraction) => {
+            if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("{fraction:0<9}").parse().ok()?
+        }
+    };
+    let mut t = clock.split(':');
+    let (hs, mis, ses) = (t.next()?, t.next()?, t.next()?);
+    if hs.len() != 2 || mis.len() != 2 || ses.len() != 2 || t.next().is_some() {
+        return None;
+    }
+    let (h, mi, se): (i64, i64, i64) = (hs.parse().ok()?, mis.parse().ok()?, ses.parse().ok()?);
+    if !hs.bytes().all(|b| b.is_ascii_digit())
+        || !mis.bytes().all(|b| b.is_ascii_digit())
+        || !ses.bytes().all(|b| b.is_ascii_digit())
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=59).contains(&se)
+    {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if dd < 1 || dd > month_days[(m - 1) as usize] {
+        return None;
+    }
+    // Gregorian calendar date to days since 1970-01-01.
+    let y2 = y - i64::from(m <= 2);
     let era = y2.div_euclid(400);
     let yoe = y2.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dd - 1;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + dd - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let total = ((days * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms) as i128;
-    u128::try_from(total).ok()
+    let seconds = days * 86_400 + h * 3600 + mi * 60 + se - offset_seconds;
+    // google.protobuf.Timestamp spans 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z
+    // after the offset is applied.
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds) {
+        return None;
+    }
+    Some(i128::from(seconds) * 1_000_000_000 + fraction_nanos)
+}
+
+#[cfg(test)]
+mod list_task_timestamp_tests {
+    use super::parse_iso;
+
+    #[test]
+    fn protojson_offsets_preserve_nanoseconds_and_normalized_utc_limits() {
+        let utc = parse_iso("2026-12-08T03:07:04.123456789Z").unwrap();
+        assert_eq!(parse_iso("2026-12-07T20:07:04.123456789-07:00"), Some(utc));
+        assert_eq!(parse_iso("2026-12-08T08:37:04.123456789+05:30"), Some(utc));
+        assert_eq!(parse_iso("2026-12-08T03:07:04.123456790Z"), Some(utc + 1));
+        assert_eq!(
+            parse_iso("2026-12-08T03:07:04.1Z"),
+            parse_iso("2026-12-08T03:07:04.100000000Z")
+        );
+
+        let first = Some(-62_135_596_800i128 * 1_000_000_000);
+        let last = Some(253_402_300_799i128 * 1_000_000_000 + 999_999_999);
+        assert_eq!(parse_iso("0001-01-01T00:00:00Z"), first);
+        assert_eq!(parse_iso("0000-12-31T23:59:00-00:01"), first);
+        assert_eq!(parse_iso("9999-12-31T23:59:59.999999999Z"), last);
+        for malformed in [
+            "2026-12-08T03:07:04.Z",
+            "2026-12-08T03:07:04+01:+1",
+            "2026-12-08T03:07:04+01:-1",
+            "2026-12-08T03:07:04+1:00",
+            "2026-12-08T03:07:04-+1:00",
+            "0000-12-31T23:59:00Z",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+        ] {
+            assert_eq!(parse_iso(malformed), None, "{malformed}");
+        }
+    }
 }
 
 fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
@@ -1512,12 +1630,11 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             )))
         }
     };
-    let offset = match params.get("pageToken").and_then(Value::as_str) {
-        None | Some("") => 0,
-        Some(t) => t
-            .strip_prefix('p')
-            .and_then(|n| n.parse::<usize>().ok())
-            .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
+    let token = match protojson_field(params, "pageToken", "page_token")? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.is_empty() => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(invalid("pageToken must be a string")),
     };
     let history = history_length(params)?;
     let want_state = match params.get("status") {
@@ -1527,20 +1644,55 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
     let want_ctx = protojson_field(params, "contextId", "context_id")?
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
-    let after = match params.get("statusTimestampAfter").and_then(Value::as_str) {
-        None => None,
-        Some(s) => Some(
+    let after = match protojson_field(params, "statusTimestampAfter", "status_timestamp_after")? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
             parse_iso(s)
-                .ok_or_else(|| invalid("statusTimestampAfter must be an ISO 8601 UTC timestamp"))?,
+                .ok_or_else(|| invalid("statusTimestampAfter must be a ProtoJSON timestamp"))?,
         ),
+        Some(_) => return Err(invalid("statusTimestampAfter must be a timestamp string")),
     };
     let artifacts = protojson_field(params, "includeArtifacts", "include_artifacts")?
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // newest first
-    let ids: Vec<String> = st.reg.lock().unwrap().order.iter().rev().cloned().collect();
+    let scope = json!([want_ctx, want_state, after.map(|a| a.to_string())]);
+    let fingerprint = crate::instructions::sha256_hex(scope.to_string().as_bytes());
+    let cursor: Option<(Option<i128>, u128)> = token
+        .map(|value| {
+            let bad = || invalid("invalid pageToken; restart ListTasks without a token");
+            // Only the token protocol's bounded textual fields are accepted.
+            if value.len() > 192 {
+                return Err(bad());
+            }
+            let mut fields = value.split(':');
+            let epoch = fields.next().ok_or_else(bad)?;
+            let scope = fields.next().ok_or_else(bad)?;
+            let timestamp = fields.next().ok_or_else(bad)?;
+            let sequence = fields.next().ok_or_else(bad)?;
+            if fields.next().is_some()
+                || uuid::Uuid::parse_str(epoch).ok() != Some(st.cursor_epoch)
+                || scope != fingerprint
+            {
+                return Err(bad());
+            }
+            let timestamp = if timestamp == "-" {
+                None
+            } else {
+                Some(timestamp.parse::<i128>().map_err(|_| bad())?)
+            };
+            Ok((timestamp, sequence.parse::<u128>().map_err(|_| bad())?))
+        })
+        .transpose()?;
+    let ids: Vec<_> = {
+        let reg = st.reg.lock().unwrap();
+        reg.order
+            .iter()
+            .enumerate()
+            .map(|(offset, id)| (reg.evicted + offset as u128, id.clone()))
+            .collect()
+    };
     let mut matched = vec![];
-    for id in ids {
+    for (sequence, id) in ids {
         let Some(task) = st.task_json(&id, history, artifacts).map_err(internal)? else {
             continue;
         };
@@ -1550,24 +1702,33 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         if want_state.is_some_and(|s| task["status"]["state"] != s) {
             continue;
         }
-        if let Some(a) = after {
-            let ts = task["status"]["timestamp"]
-                .as_str()
-                .and_then(parse_iso)
-                .unwrap_or(0);
-            if ts < a {
-                continue;
-            }
+        let timestamp = task["status"]["timestamp"].as_str().and_then(parse_iso);
+        if after.is_some_and(|a| timestamp.is_none_or(|ts| ts < a)) {
+            continue;
         }
-        matched.push(task);
+        matched.push(((timestamp, sequence), task));
     }
     let total = matched.len();
-    let page: Vec<Value> = matched.into_iter().skip(offset).take(page_size).collect();
-    let next = if offset + page.len() < total {
-        format!("p{}", offset + page.len())
-    } else {
-        String::new()
+    // Live keyset walk: retain only entries strictly after the original
+    // boundary. Later arrivals or updates ahead of it appear on a fresh walk.
+    if let Some(boundary) = cursor {
+        matched.retain(|(key, _)| *key < boundary);
+    }
+    matched.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+    let mut page_items: Vec<_> = matched.into_iter().take(page_size + 1).collect();
+    let has_more = page_items.len() > page_size;
+    page_items.truncate(page_size);
+    let next = match (has_more, page_items.last()) {
+        (true, Some(((timestamp, sequence), _))) => {
+            let timestamp = timestamp.map_or_else(|| "-".into(), |ts| ts.to_string());
+            format!(
+                "{}:{fingerprint}:{timestamp}:{sequence}",
+                st.cursor_epoch.simple()
+            )
+        }
+        _ => String::new(),
     };
+    let page: Vec<Value> = page_items.into_iter().map(|(_, task)| task).collect();
     Ok(json!({"tasks": page, "nextPageToken": next, "pageSize": page_size, "totalSize": total}))
 }
 
@@ -1616,18 +1777,41 @@ async fn cancel_task(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
 async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
     let req = parse_send(st, params)?;
     let adm = admit(st, &req).await?;
-    if !req.return_immediately {
+    let wait_expired = if req.return_immediately {
+        false
+    } else {
         let mut done = adm.entry.done.subscribe();
-        let _ = tokio::time::timeout(
+        let expired = tokio::time::timeout(
             Duration::from_secs(st.cfg.request_timeout_secs),
             done.wait_for(|d| *d),
         )
-        .await;
-    }
+        .await
+        .is_err();
+        expired
+    };
     let task = st
         .task_json(&adm.task_id, req.history, true)
         .map_err(internal)?
         .ok_or_else(|| rerr(E_INTERNAL, "INTERNAL", "task vanished"))?;
+    // A terminal snapshot may already be durable even if the completion
+    // notification raced the wait deadline. Return that normal result.
+    if wait_expired
+        && !task["status"]["state"].as_str().is_some_and(|state| {
+            is_terminal(state)
+                || matches!(
+                    state,
+                    "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED"
+                )
+        })
+    {
+        return Err(rerr(
+            E_SERVER,
+            BLOCKING_WAIT_TIMEOUT,
+            "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
+        )
+        .meta("taskId", adm.task_id)
+        .meta("contextId", adm.entry.context_id.clone()));
+    }
     Ok(json!({"task": task}))
 }
 
@@ -1777,6 +1961,7 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         store,
         markers,
         reg: Mutex::new(Registry::default()),
+        cursor_epoch: uuid::Uuid::new_v4(),
         runs: Mutex::new(tokio::task::JoinSet::new()),
         streams: AtomicUsize::new(0),
         contexts: AtomicUsize::new(0),

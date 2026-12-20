@@ -95,6 +95,8 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         .unwrap();
     Ctx {
         goal_progress: None,
+        acp_cancellation: None,
+        goal_view: None,
         child: None,
         jobs: None,
         budget: None,

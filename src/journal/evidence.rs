@@ -67,7 +67,7 @@ impl SessionStore {
     /// observation only. Nothing here repairs tails or reconciles effects.
     pub fn freeze_evidence(&self, session_id: &str) -> Result<EvidenceSnapshot, HarnessError> {
         let mut records = Vec::new();
-        let coverage = self.visit_evidence_prefix(session_id, |record, offset, raw| {
+        let coverage = self.visit_evidence_prefix(session_id, |record, _, offset, raw| {
             Ok({
                 let admitted = match record {
                     Record::UserMessage {
@@ -155,7 +155,7 @@ impl SessionStore {
     pub(crate) fn visit_evidence_prefix(
         &self,
         session_id: &str,
-        mut visit: impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
+        mut visit: impl FnMut(Record, u128, usize, &[u8]) -> Result<bool, HarnessError>,
     ) -> Result<Coverage, HarnessError> {
         let path = self.path(session_id)?;
         let file = crate::private::open_read(&self.home, &path)?;
@@ -217,7 +217,7 @@ impl SessionStore {
                         "duplicate evidence session header".into(),
                     ));
                 }
-                if visit(line.record, offset, raw)? {
+                if visit(line.record, line.ts_ms, offset, raw)? {
                     coverage.admitted_records += 1;
                 } else {
                     coverage.excluded_records += 1;

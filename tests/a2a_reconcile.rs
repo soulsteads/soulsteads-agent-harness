@@ -965,7 +965,11 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
         "watch repeats an unchanged snapshot"
     );
     assert_eq!(pending["disposition"], "waiting");
-    assert_eq!(pending["reason"], "reviewer_pending");
+    assert!(pending["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("goal_reviewer_pending"));
+    assert_eq!(pending["disposition_reason"], "reviewer_pending");
     assert_eq!(pending["owner_live"], Value::Null);
     assert_eq!(pending["reviewer"]["state"], "TASK_STATE_WORKING");
     let observed = before
@@ -1000,6 +1004,22 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
     assert_eq!(board.reads.load(Relaxed), 0);
 
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut watch = cli(dir.path(), &cfg)
+        .args(["goal-status", &session, "--human", "--watch-secs", "4"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut watch_rows = BufReader::new(watch.stdout.take().unwrap()).lines();
+    for _ in 0..6 {
+        assert!(tokio::time::timeout(ACK_TIMEOUT, watch_rows.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some());
+    }
+
     // The owner can stop between recording a completed observation and
     // updating the stored goal reason. Seed that exact durable boundary.
     let store = soulsteads_harness::journal::SessionStore::new(&dir.path().join("home"), "tester");
@@ -1020,6 +1040,49 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     let before = std::fs::read_to_string(&journal).unwrap();
     let completed_ms =
         serde_json::from_str::<Value>(before.lines().last().unwrap()).unwrap()["ts_ms"].clone();
+    let changed = tokio::time::timeout(ACK_TIMEOUT, async {
+        let mut rows = Vec::new();
+        for _ in 0..6 {
+            rows.push(watch_rows.next_line().await.unwrap().unwrap());
+        }
+        rows
+    })
+    .await
+    .unwrap();
+    assert!(
+        changed
+            .iter()
+            .any(|row| row.contains(&format!("TASK_STATE_COMPLETED at Unix ms {completed_ms}"))),
+        "{changed:?}"
+    );
+    assert!(
+        changed
+            .iter()
+            .any(|row| row.contains("Waiting. Stored goal reason: waiting on the A2A reviewer.")),
+        "{changed:?}"
+    );
+    let projected = goal_cli(dir.path(), &cfg)
+        .args(["goal-status", &session])
+        .output()
+        .await
+        .unwrap();
+    assert!(projected.status.success(), "{projected:?}");
+    let projected: Value = serde_json::from_slice(&projected.stdout).unwrap();
+    assert_eq!(projected["disposition"], pending["disposition"]);
+    assert_eq!(
+        projected["disposition_reason"],
+        pending["disposition_reason"]
+    );
+    assert_eq!(
+        projected["last_readback_at_ms"],
+        pending["last_readback_at_ms"]
+    );
+    assert_eq!(
+        projected["reviewer"]["attempt_id"],
+        pending["reviewer"]["attempt_id"]
+    );
+    assert_eq!(projected["reviewer"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(projected["reviewer"]["last_observed_at_ms"], completed_ms);
     let after = cli(dir.path(), &cfg)
         .args(["goal-status", &session, "--human"])
         .output()
@@ -1055,6 +1118,23 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     let cancelled: Value = serde_json::from_slice(&cancelled.stdout).unwrap();
     assert_eq!(cancelled["goal_id"], goal);
     assert_eq!(cancelled["disposition"], "cancelled");
+    assert_eq!(cancelled["reason"], "cancelled");
+    let cancelled_journal = std::fs::read_to_string(&journal).unwrap();
+    let repeated = goal_cli(dir.path(), &cfg)
+        .args(["cancel-goal", &session, goal])
+        .output()
+        .await
+        .unwrap();
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&repeated.stdout).unwrap(),
+        cancelled
+    );
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        cancelled_journal
+    );
+    assert!(watch.wait().await.unwrap().success());
     let cancelled_status = cli(dir.path(), &cfg)
         .args(["goal-status", &session, "--human"])
         .output()
@@ -1068,6 +1148,10 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     let (code, resumed) = resume_goal(dir.path(), &cfg, &session, &[]).await;
     assert_eq!(code, 4, "{resumed}");
     assert!(resumed.contains("goal_cancelled"), "{resumed}");
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        cancelled_journal
+    );
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
     assert_eq!(board.reads.load(Relaxed), 0);
     assert_eq!(model.requests.lock().unwrap().len(), 2);
