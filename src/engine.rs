@@ -7,8 +7,11 @@
 //! running (or interrupted, which resume reports as `uncertain`/`failed`).
 
 mod compaction;
+mod context_plan;
+pub use context_plan::ModelWindowEstimate;
 pub mod delegation;
 mod durable_goal;
+pub(crate) use durable_goal::ACP_RETRY_REQUIRED;
 mod goal_boundary;
 pub(crate) mod goal_reviewer;
 use crate::journal::goals::{
@@ -19,21 +22,66 @@ mod tasks;
 
 use crate::error::HarnessError;
 use crate::events::{now_ms, Envelope, Event, EventSink};
+use crate::goal::{GoalState, WorkboardGoal};
 use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
-use crate::journal::{ContextLimit, Journal, Record, SessionIdentity, SessionState, SessionStore};
+use crate::journal::{
+    ContextLimit, Journal, Record, SessionIdentity, SessionLock, SessionState, SessionStore,
+};
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
-use crate::provider::{Message, ModelRequest, Provider, ToolCall};
+use crate::provider::{Message, ModelRequest, ModelResponse, Provider, ToolCall};
 use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+fn response_withheld_reason(response: &ModelResponse) -> String {
+    if response.finish_reason.as_deref() == Some("content_filter") {
+        "finish_reason=content_filter: the provider withheld output".into()
+    } else {
+        "response_refusal: the provider withheld output".into()
+    }
+}
+
+fn failed_usage_record(
+    error: &HarnessError,
+    run_id: &str,
+    ordinal: u32,
+    check_id: Option<&str>,
+) -> Option<Record> {
+    let usage = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts.usage.as_ref()?,
+        _ => return None,
+    };
+    let served_model = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts
+            .served_model
+            .as_deref()
+            .and_then(|m| crate::provider::safe_served_model(m, None)),
+        _ => None,
+    };
+    Some(Record::ModelUsage {
+        run_id: run_id.to_string(),
+        ordinal,
+        check_id: check_id.map(str::to_string),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        details: usage.details,
+        served_model,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +129,16 @@ pub struct RunRequest {
     pub allow_grants_change: bool,
 }
 
+fn empty_review_request(session_id: String) -> RunRequest {
+    RunRequest {
+        task: String::new(),
+        session_id: Some(session_id),
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    }
+}
+
 /// The workspace/tool grants a session is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantsIdentity {
@@ -122,10 +180,69 @@ pub struct RunOutcome {
 #[derive(Default)]
 struct RunInputs {
     images: Vec<crate::image::ImageRef>,
-    /// Framed skill text for working requests in this run only.
-    skill: Option<String>,
+    /// Framed local skill text for working requests in this run only.
+    local_skill: Option<String>,
+    /// Framed remote entry text overlaid only on final provider requests.
+    /// It must never become a history or journal input.
+    remote_skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// Foreground follow-through may resume only this exact waiting goal.
+    waiting_goal: Option<String>,
+    fresh_goal: Option<FreshGoalSession>,
+    review: ReviewRun,
+    recovery: Option<Arc<GoalRecovery>>,
+    acp_cancellation: Option<AcpCancellation>,
+}
+
+/// The exact journal boundary a supervising caller inspected after process loss.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GoalRecoveryPoint {
+    pub goal_id: String,
+    run_id: String,
+    records: usize,
+    journal_sha256: String,
+}
+
+/// An in-memory admission under the existing session writer lock. The caller
+/// keeps it alive through connector shutdown. Sharing the handle keeps the
+/// lock alive but does not grant another recovery attempt.
+pub struct GoalRecovery {
+    pub point: GoalRecoveryPoint,
+    pub deadline_ms: u64,
+    session_id: String,
+    journal: PathBuf,
+    lock: SessionLock,
+    consumed: AtomicBool,
+}
+
+/// A lost ACP socket ends the local run. A known operator cancellation
+/// still ends the durable Workboard goal.
+#[derive(Clone)]
+pub(crate) struct AcpCancellation {
+    pub(crate) disconnected: CancellationToken,
+    pub(crate) explicit: CancellationToken,
+}
+
+impl AcpCancellation {
+    fn transport_lost(&self) -> bool {
+        self.disconnected.is_cancelled() && !self.explicit.is_cancelled()
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ReviewRun {
+    #[default]
+    Ordinary,
+    Reattach,
+    Retry,
+}
+
+/// Proof held by the ACP attachment that created the goal's empty journal.
+#[derive(Clone)]
+pub(crate) struct FreshGoalSession {
+    id: String,
+    journal: std::fs::Metadata,
 }
 
 #[derive(Clone)]
@@ -233,6 +350,8 @@ fn visible_usage(ctx: &Ctx<'_>, limit: u64) -> Option<crate::usage::SessionUsage
 
 struct Ctx<'a> {
     goal_progress: Option<GoalProgress>,
+    acp_cancellation: Option<AcpCancellation>,
+    goal_view: Option<crate::goal::view::Live>,
     child: Option<delegation::ChildHandle>,
     /// This run's background command jobs (never shared across runs).
     jobs: Option<jobs::JobTable>,
@@ -332,6 +451,37 @@ fn progress_count(t: &[Entry]) -> usize {
 }
 
 impl Ctx<'_> {
+    fn observe_goal(&mut self, state: &GoalState, recorded: bool) -> bool {
+        self.goal_view
+            .as_mut()
+            .is_some_and(|view| view.observe(state, recorded))
+    }
+
+    fn emit_goal_view(
+        &mut self,
+        goal: &WorkboardGoal,
+        reason: Option<crate::goal::view::Reason>,
+        terminal: bool,
+    ) {
+        let (Some(view), Some(progress), Some(run_id)) = (
+            self.goal_view.as_mut(),
+            self.goal_progress.as_ref(),
+            self.run_id.as_deref(),
+        ) else {
+            return;
+        };
+        if let Some(snapshot) = view.snapshot(
+            goal.view_config(),
+            progress,
+            &self.session_id,
+            run_id,
+            reason,
+            terminal,
+        ) {
+            self.sink.goal_view(snapshot);
+        }
+    }
+
     fn emit(&mut self, event: Event) {
         self.emit_shared(event);
     }
@@ -534,22 +684,15 @@ pub(crate) fn prepare_request(
     max: usize,
     turn: u32,
     semantic: bool,
-    skill: Option<&str>,
+    local_skill: Option<&str>,
+    remote_skill: Option<&str>,
 ) -> PreparedRequest {
     let mut messages = vec![Message::System {
         content: system_prompt.to_string(),
     }];
     messages.extend(history.iter().cloned());
-    if let Some(skill) = skill {
-        // Put explicitly requested guidance in the user role, separately
-        // framed from the user's task. Only edit the request copy, so neither
-        // replay nor a compaction summary automatically carries the preload.
-        if let Some(Message::User { content } | Message::UserImages { content, .. }) =
-            messages.iter_mut().rfind(|message| is_user(message))
-        {
-            *content = format!("{skill}\n\n{content}");
-        }
-    }
+    overlay_skill(&mut messages, local_skill);
+    overlay_skill(&mut messages, remote_skill);
     let before_bytes = messages.iter().map(msg_bytes).sum();
     let elided = bound_context(&mut messages, if semantic { 0 } else { max });
     let limit = over_context(&messages, max, turn, elided);
@@ -558,6 +701,19 @@ pub(crate) fn prepare_request(
         before_bytes,
         elided,
         limit,
+    }
+}
+
+/// Overlay a run-scoped attachment onto the request copy's newest user input.
+/// Callers select which attachments may participate in canonical history.
+fn overlay_skill(messages: &mut [Message], skill: Option<&str>) {
+    let Some(skill) = skill else {
+        return;
+    };
+    if let Some(Message::User { content } | Message::UserImages { content, .. }) =
+        messages.iter_mut().rfind(|message| is_user(message))
+    {
+        *content = format!("{skill}\n\n{content}");
     }
 }
 
@@ -622,7 +778,7 @@ fn over_context(
 const NOT_REPLAYED: &str = "UNCERTAIN: a previous attempt of this tool call was interrupted and its effect is unknown. It was NOT replayed. Inspect the real state before deciding to retry.";
 
 /// What `context preview` does NOT predict.
-pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Not tokens, tool schemas, wire/JSON bytes, the model's context window, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
+pub const PREVIEW_SCOPE: &str = "Predicts only whether the FIRST model request of the next run fits limits.max_context_bytes, in message-content bytes after validated semantic selection (when recorded) or the harness's byte elision. Any model-window figure is an estimate after byte elision and before a possible checkpoint. Offline preview counts locally available schemas only, not live MCP or provider-added context. Does not predict wire/JSON bytes, model success, later turns, approvals or other policy. Nothing was sent, run, locked or written.";
 
 /// Result of [`Engine::preview_next`] (`context preview` JSON output).
 #[derive(Debug, Clone, Serialize)]
@@ -643,6 +799,8 @@ pub struct ContextPreview {
     pub elided_messages: usize,
     pub elided_bytes: usize,
     pub request_messages: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_window: Option<ModelWindowEstimate>,
     /// Breakdown of `after_bytes` (system, newest user, trailing tool results, other).
     pub protected: Breakdown,
     pub input_bytes: usize,
@@ -777,6 +935,23 @@ impl Engine {
         Ok(id)
     }
 
+    pub(crate) fn create_acp_session(
+        &self,
+    ) -> Result<(String, Option<FreshGoalSession>), HarnessError> {
+        let id = self.create_session()?;
+        let fresh_goal = if self.goal.is_some() {
+            let path = self.store.path(&id)?;
+            let journal = crate::private::open_read(self.store.home(), &path)?.metadata()?;
+            Some(FreshGoalSession {
+                id: id.clone(),
+                journal,
+            })
+        } else {
+            None
+        };
+        Ok((id, fresh_goal))
+    }
+
     /// Fork admitted conversation history under the exact same identity and
     /// grants. Does not connect to a provider, run tools, or change workspace files.
     pub fn fork_session(
@@ -817,7 +992,7 @@ impl Engine {
     /// request preparation the run would apply, without taking the session
     /// lock, repairing or appending anything, building a model client or
     /// calling a tool. A check the run would fail is returned as the same
-    /// error. Predicts message-content admission only.
+    /// error. Only the message-content byte verdict predicts Harness admission.
     pub fn preview_next(&self, req: &RunRequest) -> Result<ContextPreview, HarnessError> {
         let max = self.policy.limits.max_context_bytes;
         let mut history: Vec<Message> = vec![];
@@ -875,6 +1050,7 @@ impl Engine {
             1,
             semantic_compaction.is_some(),
             None,
+            None,
         );
         let after = measure(&p.messages);
         let (elided_messages, elided_bytes) = p.elided.map_or((0, 0), |(n, b, _)| (n, b));
@@ -894,6 +1070,24 @@ impl Engine {
                 if elided_messages > 0 { " after eliding older history in that request only" } else { "" }
             ),
         };
+        let plan = if self
+            .policy
+            .limits
+            .model_context
+            .as_ref()
+            .and_then(|c| c.input_budget(self.provider.model()))
+            .is_some()
+        {
+            let tools = self.registry.defs_for(&self.policy.granted_tools);
+            context_plan::ContextPlan::new(
+                self.policy.limits.model_context.as_ref(),
+                self.provider.model(),
+                &tools,
+            )?
+        } else {
+            None
+        };
+        let model_window = plan.map(|plan| plan.estimate(after.total, p.messages.len()));
         Ok(ContextPreview {
             kind: "context_preview",
             semantic_compaction,
@@ -907,6 +1101,7 @@ impl Engine {
             elided_messages,
             elided_bytes,
             request_messages: p.messages.len(),
+            model_window,
             protected: after,
             input_bytes: req.task.len(),
             new_session: session.is_none(),
@@ -1043,8 +1238,95 @@ impl Engine {
             None,
             RunInputs {
                 images: vec![],
-                skill: Some(skill),
+                local_skill: Some(skill),
+                remote_skill: None,
                 deadline: Some(deadline),
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    /// Run one NEW CLI session with a selected remote Skills-over-MCP entry.
+    /// The entry bytes are digest/frontmatter verified by the opted-in origin,
+    /// framed only into this run's model requests, and never put in history or
+    /// the journal. Resume is intentionally unavailable: this is not a durable
+    /// authorization or activation grant.
+    pub async fn run_with_remote_skill(
+        &self,
+        req: RunRequest,
+        origin: &str,
+        uri: &str,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        if req.session_id.is_some()
+            || !req.ack_interrupted.is_empty()
+            || req.allow_instruction_change
+            || req.allow_grants_change
+        {
+            return Err(HarnessError::Config(
+                "remote skill activation requires a fresh session without resume or change acknowledgements"
+                    .into(),
+            ));
+        }
+        let host = self.mcp.as_ref().ok_or_else(|| {
+            HarnessError::Config(
+                "remote skill activation requires a connected, explicitly opted-in MCP origin"
+                    .into(),
+            )
+        })?;
+        let limits = &self.policy.limits;
+        let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);
+        // The outer guard shares the run deadline. Dropping the MCP read future
+        // on deadline/cancellation asks rmcp to cancel its pending peer request.
+        let stopped_before_run = |stop| RunOutcome {
+            // The skill preflight stopped before any session or run was admitted.
+            session_id: String::new(),
+            run_id: String::new(),
+            status: stop_status(stop),
+            reason: Some(stop_reason(stop)),
+            final_text: None,
+            turns: 0,
+            tool_calls: 0,
+            error: None,
+        };
+        let entry = guarded(
+            host.read_remote_skill(origin, uri, &cancel),
+            &cancel,
+            deadline,
+        )
+        .await;
+        let entry = match pre_check(&cancel, deadline).map_or(entry, Err) {
+            Ok(entry) => entry.map_err(|_| HarnessError::RemoteSkillActivation)?,
+            Err(stop) => return Ok(stopped_before_run(stop)),
+        };
+        let skill = crate::skills::frame_remote_entry(
+            &entry.origin,
+            &entry.uri,
+            &entry.sha256,
+            entry.bytes,
+            entry.text.as_bytes(),
+        )
+        .map_err(|_| HarnessError::RemoteSkillActivation)?;
+        if let Some(stop) = pre_check(&cancel, deadline) {
+            return Ok(stopped_before_run(stop));
+        }
+        if skill.len() > limits.tool_output_max_bytes {
+            return Err(HarnessError::Config(format!(
+                "framed remote skill exceeds limits.tool_output_max_bytes={}",
+                limits.tool_output_max_bytes
+            )));
+        }
+        self.run_owned(
+            req,
+            cancel,
+            None,
+            RunInputs {
+                images: vec![],
+                local_skill: None,
+                remote_skill: Some(skill),
+                deadline: Some(deadline),
+                ..RunInputs::default()
             },
         )
         .await
@@ -1060,6 +1342,139 @@ impl Engine {
         images: Vec<crate::image::ImageRef>,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, HarnessError> {
+        self.run_with_acp_images(req, images, cancel, None, None)
+            .await
+    }
+
+    /// Reattach to an existing receipt-backed foreground review. The owner's
+    /// original session identity, grants, and deadline still govern recovery.
+    pub async fn resume_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.reattach_goal_review(session_id, cancel, ReviewRun::Reattach, None)
+            .await
+    }
+
+    /// An operator's /retry can only reattach to an existing receipt-backed
+    /// review. It never creates a session or takes a replacement task.
+    pub async fn retry_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.retry_goal_review_acp(session_id, cancel, None).await
+    }
+
+    pub(crate) async fn retry_goal_review_acp(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.reattach_goal_review(session_id, cancel, ReviewRun::Retry, acp_cancellation)
+            .await
+    }
+
+    async fn reattach_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+        review: ReviewRun,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
+        if !self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.waits_for_review())
+        {
+            if review == ReviewRun::Retry {
+                return Err(HarnessError::SessionInvalid(
+                    "/retry requires a receipt-backed Workboard goal with [goal] wait_for_review = true. Inspect the interrupted turn and its effects before giving a new instruction.".into(),
+                ));
+            }
+            return Err(HarnessError::Config(
+                "resuming a foreground review requires [goal] wait_for_review = true".into(),
+            ));
+        }
+        self.run_owned(
+            empty_review_request(session_id),
+            cancel,
+            None,
+            RunInputs {
+                review,
+                acp_cancellation,
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    /// Claim a clean, single-run review wait before starting a connector.
+    /// A restarted child supplies the exact point inspected by its parent.
+    pub fn claim_goal_recovery(
+        &self,
+        session_id: &str,
+        expected: Option<&GoalRecoveryPoint>,
+    ) -> Result<GoalRecovery, HarnessError> {
+        let journal = self.store.path(session_id)?;
+        let lock = self.store.lock(session_id)?;
+        let (state, records, journal_sha256) = self.store.recovery_snapshot(session_id, &lock)?;
+        self.check_resume(&state, &empty_review_request(session_id.into()))?;
+        let (point, deadline_ms) =
+            durable_goal::check_supervised_wait(self, &state, &records, journal_sha256)?;
+        if expected.is_some_and(|expected| expected != &point) {
+            return Err(HarnessError::SessionInvalid(
+                "the waiting session changed before recovery admission".into(),
+            ));
+        }
+        Ok(GoalRecovery {
+            point,
+            deadline_ms,
+            session_id: session_id.into(),
+            journal,
+            lock,
+            consumed: AtomicBool::new(false),
+        })
+    }
+
+    /// Use normal strict retry admission with the existing writer lock already
+    /// held. The first call to enter the future permanently consumes the
+    /// claim, including if the attempt fails, is cancelled, or is dropped.
+    pub async fn recover_goal_review(
+        &self,
+        recovery: Arc<GoalRecovery>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // The bit grants one attempt. The Arc separately keeps the writer
+        // lock alive for connector cleanup, even after the attempt returns.
+        if recovery.consumed.swap(true, Ordering::Relaxed) {
+            return Err(HarnessError::SessionInvalid(
+                "the goal recovery claim was already consumed".into(),
+            ));
+        }
+        self.run_owned(
+            empty_review_request(recovery.session_id.clone()),
+            cancel,
+            None,
+            RunInputs {
+                review: ReviewRun::Retry,
+                recovery: Some(recovery),
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_acp_images(
+        &self,
+        req: RunRequest,
+        images: Vec<crate::image::ImageRef>,
+        cancel: CancellationToken,
+        fresh_goal: Option<FreshGoalSession>,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
         self.check_new_images(&images)?;
         self.auto_compact_if_due(&req, &cancel).await;
         self.run_owned(
@@ -1068,6 +1483,8 @@ impl Engine {
             None,
             RunInputs {
                 images,
+                fresh_goal,
+                acp_cancellation,
                 ..RunInputs::default()
             },
         )
@@ -1129,9 +1546,78 @@ impl Engine {
     ) -> Result<RunOutcome, HarnessError> {
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
+        engine.policy.limits.model_context = None;
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    /// A2A admission must emit RunStarted promptly. Its explicit model context
+    /// opt-in is honored only within the owned run, never by preflight inference.
+    pub(crate) async fn run_a2a(
+        &self,
+        req: RunRequest,
+        fresh_session: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        if let Some(session_id) = fresh_session {
+            engine.run_new_session(session_id, req, cancel).await
+        } else {
+            engine
+                .run_owned(req, cancel, None, RunInputs::default())
+                .await
+        }
+    }
+
+    /// The foreground follower admits only these scoped local file tools.
+    pub const FOREGROUND_GOAL_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+    ];
+
+    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Its disposition and identity are checked under the session writer lock.
+    pub async fn follow_waiting_goal(
+        &self,
+        session: String,
+        goal_id: String,
+        task: Option<String>,
+        foreground_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // Engine construction can add effective grants (e.g. skill tools)
+        // outside grants.tools. Refuse instead of changing the pinned grants
+        // or offering those tools during a foreground continuation.
+        if self
+            .policy
+            .granted_tools
+            .iter()
+            .any(|tool| !Self::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(HarnessError::Config(
+                "goal-follow requires only scoped local file tools in the effective tool policy"
+                    .into(),
+            ));
+        }
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: task.unwrap_or_else(|| "The fresh Workboard check below confirmed that the original goal can make progress. Take the next authorized action from the original task for the verified issue below. Do not just restate the task. Keep the existing tool and approval limits.".into()),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs { waiting_goal: Some(goal_id), deadline: Some(foreground_deadline), ..RunInputs::default() },
+        ).await
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1255,8 +1741,14 @@ impl Engine {
         child_of: Option<Record>,
         RunInputs {
             images,
-            skill,
+            local_skill,
+            remote_skill,
             deadline,
+            fresh_goal,
+            review,
+            recovery,
+            acp_cancellation,
+            waiting_goal,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1265,6 +1757,11 @@ impl Engine {
             ));
         }
         let limits = &self.policy.limits;
+        let cancel = if limits.local_run_control {
+            cancel.child_token()
+        } else {
+            cancel
+        };
         let deadline =
             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(limits.deadline_secs));
         let resumed = req.session_id.is_some();
@@ -1273,16 +1770,79 @@ impl Engine {
             .clone()
             .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let lock = self.store.lock(&session_id)?;
+        let acquired;
+        let lock = if let Some(recovery) = &recovery {
+            if recovery.journal != self.store.path(&session_id)? {
+                return Err(HarnessError::SessionInvalid(
+                    "goal recovery belongs to a different session store".into(),
+                ));
+            }
+            &recovery.lock
+        } else {
+            acquired = self.store.lock(&session_id)?;
+            &acquired
+        };
+        let wait_for_review = review != ReviewRun::Ordinary;
+        if review == ReviewRun::Retry {
+            // Inspect under the same writer lock as admission and reject
+            // before ordinary resume can repair tails or settle old effects.
+            if let Some(recovery) = &recovery {
+                let (state, records, journal_sha256) =
+                    self.store.recovery_snapshot(&session_id, lock)?;
+                self.check_resume(&state, &req)?;
+                let (point, _) =
+                    durable_goal::check_supervised_wait(self, &state, &records, journal_sha256)?;
+                if recovery.point != point || cancel.is_cancelled() {
+                    return Err(HarnessError::SessionInvalid(
+                        "the recovery admission changed or was stopped".into(),
+                    ));
+                }
+            } else {
+                let state = self.store.inspect(&session_id)?;
+                self.check_resume(&state, &req)?;
+                let records = self.store.records(&session_id)?;
+                durable_goal::check_retry(self, &state, &records)?;
+            }
+        }
         // Report (never fix) loose pre-existing state; computed before anything
         // is created so only what an earlier build or the operator made shows.
         let loose = self.store.loose_state(Some(&session_id));
+        if limits.local_run_control && !loose.is_empty() {
+            return Err(HarnessError::SessionInvalid(
+                "local cancellation requires private session state".into(),
+            ));
+        }
         let system_sha = sha256_hex(self.system_pin_text.as_bytes());
 
         let mut instr_change: Option<(String, String)> = None;
         let mut grants_change: Option<(Option<String>, Vec<String>)> = None;
+        let mut first_goal_prompt = false;
         let (mut journal, mut state): (Journal, SessionState) = if resumed {
             if let Ok(inspected) = self.store.inspect(&session_id) {
+                if let Some(allocation) = fresh_goal
+                    .as_ref()
+                    .filter(|a| a.id == session_id && inspected.records == 1)
+                {
+                    let path = self.store.path(&session_id)?;
+                    let current =
+                        crate::private::open_read(self.store.home(), &path)?.metadata()?;
+                    let original = &allocation.journal;
+                    // Replacing or repairing the journal changes its file identity
+                    // or change time even if it contains only the header again.
+                    if inspected.torn_tail.is_some()
+                        || inspected.unterminated_tail
+                        || current.dev() != original.dev()
+                        || current.ino() != original.ino()
+                        || current.ctime() != original.ctime()
+                        || current.ctime_nsec() != original.ctime_nsec()
+                    {
+                        return Err(HarnessError::SessionInvalid(
+                            "allocated ACP goal session changed before its first prompt; start a new one"
+                                .into(),
+                        ));
+                    }
+                    first_goal_prompt = true;
+                }
                 if inspected
                     .messages
                     .iter()
@@ -1291,8 +1851,17 @@ impl Engine {
                     self.check_resume(&inspected, &req)?;
                     self.check_history_images(&session_id, &inspected.messages)?;
                 }
+                let records = self.store.records(&session_id)?;
+                if review != ReviewRun::Retry
+                    && self
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.waits_for_review())
+                {
+                    durable_goal::require_retry_after_disconnect(&records)?;
+                }
                 if (self.delegation.is_some()
-                    || self.store.records(&session_id)?.iter().any(|r| {
+                    || records.iter().any(|r| {
                         matches!(
                             r,
                             Record::DelegationEnvelope { .. } | Record::ChildOf { .. }
@@ -1306,7 +1875,14 @@ impl Engine {
             ));
                 }
             }
-            let (mut j, st) = self.store.open_for_run(&session_id, &lock)?;
+            let (mut j, st) = match &recovery {
+                Some(recovery) => self.store.open_for_recovery(
+                    &session_id,
+                    lock,
+                    &recovery.point.journal_sha256,
+                )?,
+                None => self.store.open_for_run(&session_id, lock)?,
+            };
             (instr_change, grants_change) = self.check_resume(&st, &req)?;
             // Inbox files left by a dead owner: injected ones are only deleted,
             // the rest end rejected. Never replayed.
@@ -1327,7 +1903,13 @@ impl Engine {
 
         // Never silently reopen a child independently or remove an existing
         // aggregate allowance by changing config/acknowledging an interruption.
-        let records = self.store.records(&session_id)?;
+        let records = if recovery.is_some() {
+            journal.recovery_records()?
+        } else {
+            self.store.records(&session_id)?
+        };
+        first_goal_prompt &= !state.repaired_tail && records.len() == 1;
+        let resume_goal = resumed && !first_goal_prompt;
         if records.iter().any(|r| matches!(r, Record::ChildOf { .. })) && shared_budget.is_none() {
             return Err(HarnessError::SessionInvalid("owned child cannot be resumed independently; inspect its journal and parent correlation".into()));
         }
@@ -1336,8 +1918,37 @@ impl Engine {
             && !records.iter().any(|f| matches!(f, Record::ChildFinished { task_id: id, .. } if id == task_id)))) {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
-        let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
-        let mut goal_state = records
+        let goal_progress = durable_goal::bind(self, &mut journal, &records, resume_goal)?;
+        if let Some(expected) = waiting_goal.as_deref() {
+            if !goal_progress.as_ref().is_some_and(|goal| {
+                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal identity or waiting disposition changed; no turn admitted"
+                        .into(),
+                ));
+            }
+            if !self.policy.granted_tools.iter().any(|name| {
+                self.registry.get(name).is_some_and(|tool| {
+                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                })
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal has no available allowed tool; no turn admitted".into(),
+                ));
+            }
+        }
+
+        let verification = records.iter().position(|record| {
+            matches!(
+                record,
+                Record::GoalDisposition {
+                    disposition: GoalDisposition::Verified,
+                    ..
+                }
+            )
+        });
+        let mut goal_state = records[..verification.unwrap_or(records.len())]
             .iter()
             .rev()
             .find_map(|record| match record {
@@ -1379,6 +1990,7 @@ impl Engine {
 
         // Per-run registry: never bind a shared Engine to another session.
         let mut last_active_checkpoint_bytes = None;
+        let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
         let mcp_selected = self
             .mcp
@@ -1409,8 +2021,15 @@ impl Engine {
                 new_tools: self.grants.tools.clone(),
             })?;
         }
+        let goal_view = (goal_progress.is_some() && self.sink.wants_goal_view())
+            .then(crate::goal::view::Live::default);
+        if goal_view.is_some() {
+            goal_state.enable_view();
+        }
         let mut ctx = Ctx {
             goal_progress,
+            acp_cancellation,
+            goal_view,
             child: None,
             jobs: None,
             budget,
@@ -1435,7 +2054,7 @@ impl Engine {
         ctx.emit(Event::SessionStarted {
             agent_id: self.store_agent(),
             model: self.provider.model().to_string(),
-            resumed,
+            resumed: resume_goal,
             repaired_tail: state.repaired_tail,
         });
         for (path, m) in loose {
@@ -1519,7 +2138,10 @@ impl Engine {
                     "run interrupted with an owned background command job of unknown outcome",
                 )
             } else if state.dangling.is_empty() {
-                ("failed", "run interrupted before completion; no tool attempt with unknown effect recorded")
+                (
+                    "failed",
+                    durable_goal::INTERRUPTED_RUN_WITHOUT_UNKNOWN_EFFECT,
+                )
             } else {
                 (
                     "uncertain",
@@ -1536,6 +2158,7 @@ impl Engine {
             state.open_run = None;
         }
         if !unacked.is_empty() {
+            durable_goal::block_unknown_effect(self, &mut ctx)?;
             return Err(HarnessError::InterruptedEffect(unacked));
         }
         jobs::reconcile_open_jobs(&mut ctx.journal, &mut state)?;
@@ -1563,18 +2186,52 @@ impl Engine {
             )?;
         }
 
-        if resumed {
-            if let Some(waiting) = durable_goal::preflight(
+        if resume_goal {
+            if let (Some(verifier), Some(_)) = (
+                &self.goal,
+                ctx.goal_progress
+                    .as_ref()
+                    .filter(|goal| !goal.disposition.terminal()),
+            ) {
+                verifier.restore_review(&mut goal_state, &records);
+            }
+            let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
+            let preflight = durable_goal::preflight(
                 self,
                 &mut ctx,
                 &state,
+                &records,
                 &mut goal_state,
                 &mut req.task,
                 &cancel,
                 deadline,
+                wait_for_review,
+                recovery.is_some(),
+                foreground_task_len.is_some(),
             )
-            .await?
-            {
+            .await?;
+            let preflight = match (preflight, foreground_task_len) {
+                (None, Some(len)) => {
+                    // Frame the validated scope before the operator's pre-armed
+                    // instruction. This is still one admitted, budgeted request.
+                    let verified_scope = req.task.split_off(len);
+                    req.task = format!(
+                        "{}\n\n[Operator continuation within the verified scope]\n{}",
+                        verified_scope.trim(),
+                        req.task
+                    );
+                    // Until admission, a signal or deadline stops only the follow.
+                    pre_check(&cancel, deadline).map(|stop| {
+                        durable_goal::not_admitted(
+                            &session_id,
+                            stop_status(stop),
+                            stop_reason(stop),
+                        )
+                    })
+                }
+                (outcome, _) => outcome,
+            };
+            if let Some(waiting) = preflight {
                 if let Some(goal) = &ctx.goal_progress {
                     ctx.emit(Event::GoalStatus {
                         goal_id: goal.binding.goal_id.clone(),
@@ -1597,11 +2254,19 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if waiting_goal.is_some() {
+            durable_goal::transition(&mut ctx, GoalDisposition::Runnable, None)?;
+        }
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
             images: images.clone(),
         })?;
+        if limits.local_run_control {
+            ctx.journal.append(&Record::RunControlEnabled {
+                run_id: run_id.clone(),
+            })?;
+        }
         ctx.journal.append(&Record::RunStarted {
             run_id: run_id.clone(),
             system_sha256: system_sha.clone(),
@@ -1627,9 +2292,22 @@ impl Engine {
                 images,
             }
         });
+        let _control = if limits.local_run_control {
+            Some(crate::journal::cancel_control::watch(
+                &self.store,
+                &session_id,
+                &run_id,
+                cancel.clone(),
+            )?)
+        } else {
+            None
+        };
         ctx.emit(Event::RunStarted {
             system_sha256: system_sha,
         });
+        if let Some(goal) = &self.goal {
+            ctx.emit_goal_view(goal, None, false);
+        }
         if let Some(h) = &self.before_stop {
             let c = &h.cfg;
             ctx.journal.append(&Record::HookConfigured {
@@ -1663,15 +2341,28 @@ impl Engine {
             .filter(|n| ctx.registry.get(n).is_some())
             .cloned()
             .collect();
-        let tool_defs = ctx.registry.callback_defs_for(&granted);
+        let model_context = limits
+            .model_context
+            .as_ref()
+            .filter(|cfg| cfg.input_budget(self.provider.model()).is_some());
+        let model_input_budget =
+            model_context.and_then(|cfg| cfg.input_budget(self.provider.model()));
+        let offered_tool_defs = |registry: &ToolRegistry| {
+            let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
+            registry.defs_for_selection(&granted, &selected)
+        };
         let mut turns = 0u32;
         let mut used = 0u32;
+        let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
         // A failed stream can consume unreported tokens. Do not retry it in
         // sessions with a token ceiling or in a shared delegation budget.
         let stream_recovery = limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
             && self.provider.capabilities().streaming
+            // Do not replay a possibly billed reasoning request or spend
+            // the same adaptive escalation twice on interrupted transport.
+            && self.provider.reasoning_policy().is_none()
             && self.provider.allows_interrupted_stream_retry();
         let mut stream_retry_available = stream_recovery;
 
@@ -1679,7 +2370,7 @@ impl Engine {
         // Dispatch only callbacks initiated by Strands. The journaled round is
         // retained for exact call IDs and skipped-result accounting, not to
         // schedule model calls or execute tools.
-        let outcome = crate::provider::strands::drive(tool_defs.clone(), async |mut driver| {
+        let outcome = crate::provider::strands::drive(&granted, async |mut driver| {
             let mut pending = None;
             // Admission is pinned to the exact outbound definition subset per
             // request, not whichever selectors have run since its response.
@@ -1753,7 +2444,8 @@ impl Engine {
                             working_run.message_budget(limits.max_context_bytes),
                             turns,
                             semantic_compaction.is_some(),
-                            skill.as_deref(),
+                            local_skill.as_deref(),
+                            remote_skill.as_deref(),
                         );
                         // Admission: after every permitted elision the request must fit.
                         // What still exceeds it is protected material (system prompt,
@@ -1804,7 +2496,24 @@ impl Engine {
                             ).await?;
                         }
                         if let Some(selection) = &semantic_compaction {
-                            let history = messages[1..].to_vec();
+                            // Only the wire request may carry a remote entry. Rebuild
+                            // canonical history with the same local instructions and
+                            // image hydration before recording the selected context.
+                            let history = if remote_skill.is_some() {
+                                let mut canonical = prepare_request(
+                                    &self.system_prompt,
+                                    &state.messages,
+                                    limits.max_context_bytes,
+                                    turns,
+                                    true,
+                                    local_skill.as_deref(),
+                                    None,
+                                ).messages;
+                                self.store.load_images(&session_id, &mut canonical)?;
+                                canonical[1..].to_vec()
+                            } else {
+                                messages[1..].to_vec()
+                            };
                             ctx.journal.append(&Record::CompactionUsed {
                                 run_id: run_id.clone(),
                                 turn: turns,
@@ -1817,13 +2526,17 @@ impl Engine {
                                 messages: history,
                             })?;
                         }
-                        let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
-                        let offered_defs: Vec<_> = tool_defs.iter()
-                            .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
-                            .cloned().collect();
+                        let offered_defs = offered_tool_defs(&ctx.registry);
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
+                        let requested_reasoning = reasoning.take_request();
                         let mreq = ModelRequest {
-                            max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
+                            reasoning_effort: requested_reasoning.map(|(effort, _)| effort),
+                            max_output_tokens: match (ctx.budget.as_ref(), model_context) {
+                                (Some(b), Some(cfg)) => Some(b.max_output_tokens.min(cfg.reserve_output_tokens)),
+                                (Some(b), None) => Some(b.max_output_tokens),
+                                (None, Some(cfg)) => Some(cfg.reserve_output_tokens),
+                                (None, None) => None,
+                            },
                             messages,
                             tools: offered_defs,
                             require_tool_call: false,
@@ -1862,6 +2575,8 @@ impl Engine {
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
+                                requested_reasoning_effort: mreq.reasoning_effort,
+                                reasoning_effort_reason: requested_reasoning.map(|(_, reason)| reason),
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
@@ -1944,12 +2659,66 @@ impl Engine {
                                             }
                                         }
                                     }
+                                if let Some(usage_record) = failed_usage_record(&e, &run_id, ordinal, None) {
+                                    if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                                        if owned_child {
+                                            let response = Event::ModelResponse {
+                                                turn: turns,
+                                                content_bytes: 0,
+                                                tool_calls: 0,
+                                                finish_reason: None,
+                                                served_model: match &usage_record {
+                                                    Record::ModelUsage { served_model, .. } => served_model.clone(),
+                                                    _ => None,
+                                                },
+                                                prompt_tokens: match &usage_record {
+                                                    Record::ModelUsage { prompt_tokens, .. } => *prompt_tokens,
+                                                    _ => None,
+                                                },
+                                                completion_tokens: match &usage_record {
+                                                    Record::ModelUsage { completion_tokens, .. } => *completion_tokens,
+                                                    _ => None,
+                                                },
+                                            };
+                                            budget.append_response(slot, &Record::ChildModelResponse {
+                                                session_id: ctx.session_id.clone(),
+                                                response: serde_json::to_value(&response)
+                                                    .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                            })?;
+                                            ctx.journal.append(&usage_record)?;
+                                        } else {
+                                            budget.append_response(slot, &usage_record)?;
+                                        }
+                                    } else {
+                                        ctx.journal.append(&usage_record)?;
+                                    }
+                                    if let Record::ModelUsage { prompt_tokens, completion_tokens, served_model, .. } = &usage_record {
+                                        ctx.emit(Event::ModelResponse {
+                                            turn: turns, content_bytes: 0, tool_calls: 0,
+                                            finish_reason: Some(if e.to_string().contains("finish_reason=content_filter") { "content_filter" } else { "refusal" }.into()),
+                                            served_model: served_model.clone(),
+                                            prompt_tokens: *prompt_tokens,
+                                            completion_tokens: *completion_tokens,
+                                        });
+                                    }
+                                    ctx.usage.record_response(&usage_record);
+                                }
                                     drop(slot);
                                     ctx.emit(Event::Error {
                                         code: e.code().into(),
                                         message: e.to_string(),
                                     });
                                     self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                                    if self.goal.is_some() && matches!(
+                                        &e,
+                                        HarnessError::Provider {
+                                            kind: "response_refusal", facts: Some(facts), ..
+                                        } if facts.stage == "response_validation"
+                                    ) {
+                                        break 'run self.finish_withheld_goal(
+                                            &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                        ).await?;
+                                    }
                                     break 'run self.finish(
                                         &mut ctx,
                                         &run_id,
@@ -1963,7 +2732,7 @@ impl Engine {
                                 }
                                 Ok(Ok(r)) => {
                                     let text = buffered_text.into_inner().unwrap();
-                                    if !text.is_empty() {
+                                    if !text.is_empty() && !matches!(r.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
                                         ctx.emit(Event::AssistantDelta { text });
                                     }
                                     break (r, ordinal);
@@ -2008,6 +2777,16 @@ impl Engine {
                         }
                         drop(slot);
                         ctx.usage.record_response(&usage_record);
+                        if matches!(resp.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
+                            if self.goal.is_some() {
+                                break 'run self.finish_withheld_goal(
+                                    &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                ).await?;
+                            }
+                            let reason = response_withheld_reason(&resp);
+                            break 'run self.finish(&mut ctx, &run_id, RunStatus::Failed,
+                                Some(reason), None, turns, used, None).await?;
+                        }
                         let mut seen = BTreeSet::new();
                         if let Some(pos) = resp
                             .tool_calls
@@ -2097,9 +2876,6 @@ impl Engine {
                                 Some("length") => {
                                     Some("finish_reason=length: output may be truncated".to_string())
                                 }
-                                Some("content_filter") => {
-                                    Some("finish_reason=content_filter: the provider withheld output".into())
-                                }
                                 _ => None,
                             };
                             if let Some(goal) = &self.goal {
@@ -2153,6 +2929,13 @@ impl Engine {
                                     break 'run o;
                                 }
                                 StopFlow::Continue => {
+                                    // A checker can misread a denial as unfinished work.
+                                    // Never increase effort to push past an authorization boundary.
+                                    if !ctx.transcript.iter().chain(&ctx.check_transcript).any(|entry| {
+                                        matches!(entry, Entry::Result { status, .. } if status == "denied")
+                                    }) {
+                                        reasoning.continue_after_check();
+                                    }
                                     driver.continue_after_stop(resp)?;
                                     continue 'run;
                                 }
@@ -2251,16 +3034,37 @@ impl Engine {
                             limits.max_context_bytes,
                             last_active_checkpoint_bytes,
                         );
-                        let before_bytes = prepare_request(
+                        let before = prepare_request(
                             &self.system_prompt,
                             &state.messages,
                             limits.max_context_bytes,
                             turns.saturating_add(1),
                             semantic_compaction.is_some(),
-                            skill.as_deref(),
-                        )
-                        .before_bytes;
+                            local_skill.as_deref(),
+                            remote_skill.as_deref(),
+                        );
+                        let before_bytes = before.before_bytes;
+                        let context_plan = if model_input_budget.is_some() {
+                            context_plan::ContextPlan::new(
+                                model_context, self.provider.model(), &offered_tool_defs(&ctx.registry),
+                            )?
+                        } else {
+                            None
+                        };
+                        let estimated_overhead = context_plan.map_or(0, |plan| {
+                            plan.overhead(state.messages.len().saturating_add(2))
+                        });
+                        let threshold = compaction::active_combined_trigger(
+                            threshold,
+                            limits.max_context_bytes,
+                            model_input_budget,
+                            estimated_overhead,
+                            last_active_checkpoint_estimate,
+                        );
                         if threshold > 0
+                            // Responses continuations bind the exact tool history until
+                            // the adapter accepts a terminal no-tool reply.
+                            && !working_run.requires_tool_history()
                             // Delegation's shared budget is the authoritative admission
                             // boundary for these sessions; active compaction has no
                             // delegation charge, so it is not admitted here.
@@ -2277,6 +3081,7 @@ impl Engine {
                             && before_bytes > threshold
                             && !limits.turn_limit_reached(turns)
                             && ctx.uncertain.is_empty()
+                            && (model_input_budget.is_none() || !state.effects_unknown())
                             && pre_check(&cancel, deadline).is_none()
                         {
                             let compaction = self
@@ -2299,14 +3104,19 @@ impl Engine {
                             match compaction {
                                 Ok((selected, selection)) => {
                                     state.messages = selected;
-                                    last_active_checkpoint_bytes = Some(prepare_request(
+                                    let checkpoint_request = prepare_request(
                                         &self.system_prompt,
                                         &state.messages,
                                         limits.max_context_bytes,
                                         turns.saturating_add(1),
                                         true,
-                                        skill.as_deref(),
-                                    ).before_bytes);
+                                        local_skill.as_deref(),
+                                        remote_skill.as_deref(),
+                                    );
+                                    last_active_checkpoint_bytes = Some(checkpoint_request.before_bytes);
+                                    last_active_checkpoint_estimate = context_plan.map(|plan| plan.estimate(
+                                        checkpoint_request.before_bytes, state.messages.len().saturating_add(2),
+                                    ).estimated_input_tokens);
                                     semantic_compaction = Some(selection.clone());
                                     ctx.emit(Event::InRunAutoCompaction {
                                         status: "completed".into(),
@@ -3081,6 +3891,7 @@ impl Engine {
                 }
             }
             let mreq = ModelRequest {
+                reasoning_effort: None,
                 max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                 messages,
                 tools: if answer_only { vec![] } else { defs.clone() },
@@ -3149,8 +3960,18 @@ impl Engine {
             {
                 Err(s) => return Ok(Investigated::Stopped(s)),
                 Ok(Err(e)) => {
-                    let check = ctx.check_id.clone();
-                    self.record_provider_failure_req(ctx, &e, ordinal, check.as_deref(), false);
+                    let check = Some(check_id);
+                    if let Some(usage_record) =
+                        failed_usage_record(&e, run_id, ordinal, Some(check_id))
+                    {
+                        if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                            budget.append_response(slot, &usage_record)?;
+                        } else {
+                            ctx.journal.append(&usage_record)?;
+                        }
+                        ctx.usage.record_response(&usage_record);
+                    }
+                    self.record_provider_failure_req(ctx, &e, ordinal, check, false);
                     return Ok(Investigated::ModelError(e));
                 }
                 Ok(Ok(r)) => r,
@@ -3173,6 +3994,12 @@ impl Engine {
             }
             drop(slot);
             ctx.usage.record_response(&usage_record);
+            if matches!(
+                resp.finish_reason.as_deref(),
+                Some("content_filter" | "refusal")
+            ) {
+                return Ok(Investigated::Refused(response_withheld_reason(&resp)));
+            }
             if require_tool_call && resp.tool_calls.is_empty() {
                 return Ok(Investigated::Refused(
                     "require_checker_evidence: provider/model returned no tool call despite tool_choice=required; no current checker evidence; failing closed".into(),
@@ -3384,6 +4211,24 @@ impl Engine {
         } else {
             (status, reason)
         };
+        let transport_lost = status == RunStatus::Cancelled
+            && ctx
+                .goal_progress
+                .as_ref()
+                .is_some_and(|goal| !goal.disposition.terminal())
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.waits_for_review())
+            && ctx
+                .acp_cancellation
+                .as_ref()
+                .is_some_and(AcpCancellation::transport_lost);
+        let reason = if transport_lost {
+            Some(durable_goal::ACP_DISCONNECTED.into())
+        } else {
+            reason
+        };
         // Only a FAILED run carries the diagnostic of the request that failed
         // it; a stop that won the race (cancel/deadline) does not.
         let diag = ctx
@@ -3412,7 +4257,9 @@ impl Engine {
             provider_failure: diag,
             context_limit: context_limit.clone(),
         })?;
-        if ctx.goal_progress.is_some() {
+        if transport_lost {
+            durable_goal::note_transport_interruption(ctx)?;
+        } else if ctx.goal_progress.is_some() {
             let next = match status {
                 RunStatus::Completed => GoalDisposition::Verified,
                 RunStatus::Cancelled => GoalDisposition::Cancelled,
@@ -3427,7 +4274,23 @@ impl Engine {
                 }
                 _ => GoalDisposition::Blocked,
             };
-            durable_goal::transition(ctx, next)?;
+            let code = match status {
+                RunStatus::Completed => Some(crate::journal::goals::Reason::Verified),
+                RunStatus::Cancelled => Some(crate::journal::goals::Reason::Cancelled),
+                RunStatus::Uncertain => Some(crate::journal::goals::Reason::UnknownEffect),
+                RunStatus::LimitExceeded => Some(crate::journal::goals::Reason::CumulativeLimit),
+                _ => reason
+                    .as_deref()
+                    .map(crate::journal::goals::Reason::classify),
+            };
+            durable_goal::transition(ctx, next, code)?;
+        }
+        if let (Some(goal), Some(view)) = (&self.goal, &mut ctx.goal_view) {
+            let reason = crate::goal::view::Reason::finished(status, reason.as_deref());
+            if !reason.keeps_observation() {
+                view.mark_historical();
+            }
+            ctx.emit_goal_view(goal, Some(reason), true);
         }
         ctx.emit(Event::RunFinished {
             status: status.as_str().into(),
@@ -3609,19 +4472,30 @@ impl Engine {
                 return Ok(Some((RunStatus::LimitExceeded, "shared_tool_limit".into())));
             }
         }
+        if let Some(reason) = self
+            .mcp
+            .as_ref()
+            .and_then(|host| host.unavailable_tool_reason(&call.name))
+            .filter(|_| {
+                self.policy.effective_approval(&call.name, Effect::Unknown) != ApprovalMode::Deny
+            })
+        {
+            self.append_result(ctx, messages, &cr, "not_executed", &reason, false)?;
+            return Ok(None);
+        }
         if ctx.registry.is_deferred(&call.name)
             && !offered.is_some_and(|names| names.contains(&call.name))
         {
-            let reason = "deferred MCP tool was not offered with its schema on this request";
+            let reason = "deferred MCP tool was not offered with its schema on this request; use MCP discovery to select it first";
             ctx.emit(Event::ToolDenied {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
                 reason: reason.into(),
             });
-            self.append_result(ctx, messages, &cr, "denied", reason, false)?;
+            self.append_result(ctx, messages, &cr, "not_executed", reason, false)?;
             return Ok(None);
         }
-        if ctx.check_id.is_some() && call.name.starts_with("mcp_discover__") {
+        if ctx.check_id.is_some() && crate::mcp::is_discovery_tool(&call.name) {
             self.append_result(
                 ctx,
                 messages,

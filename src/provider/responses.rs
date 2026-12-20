@@ -51,6 +51,11 @@ pub(super) fn base_url(cfg: &ProviderConfig) -> Result<reqwest::Url, HarnessErro
 
 impl Responses {
     pub(super) fn from_config(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
+        if cfg.reasoning.is_some() {
+            return Err(HarnessError::Unsupported(
+                "Responses reasoning-item replay is not implemented".into(),
+            ));
+        }
         let model = cfg.resolve_model()?;
         let mut url = base_url(cfg)?;
         let key = cfg.resolve_api_key()?.ok_or_else(|| {
@@ -100,6 +105,11 @@ fn request_body_inner(
     req: &ModelRequest,
     replay: Option<&replay::State>,
 ) -> Result<Value, HarnessError> {
+    if req.reasoning_effort.is_some() {
+        return Err(HarnessError::Unsupported(
+            "Responses reasoning-item replay is not implemented".into(),
+        ));
+    }
     check_images(vision, req)?;
     if let Some(state) = replay {
         state.validate_length(req.messages.len())?;
@@ -630,6 +640,7 @@ mod tests {
         )
         .unwrap();
         let request = |image| ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: None,
             messages: vec![Message::UserImages {
                 content: String::new(),
@@ -664,6 +675,7 @@ mod tests {
     #[test]
     fn request_honors_the_narrower_output_cap_and_required_tool_choice() {
         let mut req = ModelRequest {
+            reasoning_effort: None,
             max_output_tokens: Some(64),
             messages: vec![Message::User {
                 content: "Inspect".into(),

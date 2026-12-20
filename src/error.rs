@@ -69,6 +69,8 @@ pub enum HarnessError {
     /// session write or model request; never dropped or described instead.
     #[error("unsupported media: {0}")]
     UnsupportedMedia(String),
+    #[error("the selected remote skill could not be read or verified")]
+    RemoteSkillActivation,
     /// An attached image failed validation (size, content type, encoding, count).
     #[error("invalid image: {0}")]
     InvalidImage(String),
@@ -155,6 +157,7 @@ impl HarnessError {
             Self::MissingCredential(_) => "missing_credential",
             Self::Unsupported(_) => "unsupported",
             Self::UnsupportedMedia(_) => "unsupported_media",
+            Self::RemoteSkillActivation => "remote_skill_activation_failed",
             Self::InvalidImage(_) => "invalid_image",
             Self::SandboxUnavailable(_) => "sandbox_unavailable",
             Self::A2aDisabled => "a2a_disabled",
@@ -274,6 +277,14 @@ impl HarnessError {
         }
         self
     }
+
+    /// Preserve provider-reported token counts on a typed non-success.
+    pub fn with_usage(mut self, usage: crate::provider::Usage) -> Self {
+        if let Self::Provider { facts, .. } = &mut self {
+            facts.get_or_insert_with(Default::default).usage = Some(usage);
+        }
+        self
+    }
 }
 
 /// Typed facts about where/how a provider request failed (see
@@ -288,6 +299,8 @@ pub struct ProviderFacts {
     pub served_model: Option<String>,
     pub router_request_id: Option<String>,
     pub router_error_category: Option<RouterErrorCategory>,
+    /// Usage returned with a provider response that could not be decoded as a completion.
+    pub usage: Option<crate::provider::Usage>,
 }
 
 impl From<std::io::Error> for HarnessError {

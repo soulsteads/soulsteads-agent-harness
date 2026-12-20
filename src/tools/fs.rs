@@ -39,6 +39,10 @@ impl Workspace {
         &self.root
     }
 
+    pub(crate) fn open_regular(&self, path: &str) -> Result<fs::File, ToolError> {
+        open_regular_beneath(&self.base, &self.relative(path)?)
+    }
+
     pub(super) fn base(&self) -> &Dir {
         &self.base
     }

@@ -155,7 +155,7 @@ fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, Harness
     let mut sends = HashMap::<String, Send>::new();
     let mut grants = Vec::new();
     let mut endings = HashMap::new();
-    let coverage = store.visit_evidence_prefix(session_id, |record, offset, raw| {
+    let coverage = store.visit_evidence_prefix(session_id, |record, _, offset, raw| {
         let event_id = match &record {
             Record::ApprovalDecision { attempt_id, .. }
             | Record::ToolAttempt { attempt_id, .. }

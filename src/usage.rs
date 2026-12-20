@@ -80,10 +80,14 @@ pub struct CompactionCoverage {
 
 fn compaction_response_tokens(result: &Completion) -> Option<(Option<u64>, Option<u64>)> {
     let tokens = (result.prompt_tokens, result.completion_tokens);
-    // Keep the accounting rule for recorded finishes without a decoded
-    // response. A rejected summary can still come from a decoded response.
+    // A typed response-validation refusal is decoded even when neither token
+    // count was reported. Keep missing usage distinct from a transport failure.
+    let decoded_refusal = result
+        .diagnostic
+        .as_ref()
+        .is_some_and(|d| d.stage == "response_validation" && d.kind == "response_refusal");
     let no_response = tokens == (None, None)
-        && (result.diagnostic.is_some()
+        && ((result.diagnostic.is_some() && !decoded_refusal)
             || matches!(result.status.as_str(), "cancelled" | "deadline_exceeded"));
     (!no_response).then_some(tokens)
 }

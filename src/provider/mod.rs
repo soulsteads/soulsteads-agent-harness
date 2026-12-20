@@ -74,6 +74,8 @@ pub struct ToolDef {
 
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
+    /// Requested reasoning effort; an adapter must map the level or reject.
+    pub reasoning_effort: Option<crate::reasoning::ReasoningEffort>,
     /// Explicit per-request output cap; adapters must enforce it or refuse.
     pub max_output_tokens: Option<u32>,
     pub messages: Vec<Message>,
@@ -106,7 +108,7 @@ impl UsageDetails {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -155,6 +157,10 @@ impl WorkingRun {
         }
     }
 
+    pub(crate) fn requires_tool_history(&self) -> bool {
+        self.responses.bytes() != 0
+    }
+
     pub(crate) fn message_budget(&self, max: usize) -> usize {
         if max == 0 {
             0
@@ -168,6 +174,10 @@ impl WorkingRun {
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
+    /// Operator-declared policy for the working model, if supported.
+    fn reasoning_policy(&self) -> Option<&crate::reasoning::ReasoningPolicy> {
+        None
+    }
     /// Stable identity of the endpoint as a hex SHA-256 of a normalised base
     /// URL. Never includes credentials (userinfo, query and fragment are
     /// stripped before hashing). Recorded in the journal and compared on resume.

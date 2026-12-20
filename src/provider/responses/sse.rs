@@ -53,7 +53,7 @@ pub(super) async fn read(
 struct Stream<'a> {
     expected_model: Option<&'a str>,
     reasoning: Option<replay::Item>,
-    reasoning_done: Option<[u8; 32]>,
+    reasoning_progress: replay::Progress,
     line: Vec<u8>,
     after_cr: bool,
     seen_line: bool,
@@ -135,7 +135,7 @@ impl Stream<'_> {
                         key,
                         self.expected_model,
                         &mut self.reasoning,
-                        &mut self.reasoning_done,
+                        &mut self.reasoning_progress,
                     )?;
                 }
             }
@@ -167,7 +167,7 @@ fn handle_event(
     key: &str,
     expected_model: Option<&str>,
     reasoning: &mut Option<replay::Item>,
-    reasoning_done: &mut Option<[u8; 32]>,
+    reasoning_progress: &mut replay::Progress,
 ) -> Result<Option<ModelResponse>, HarnessError> {
     let event: Value = if expected_model.is_some() {
         super::wire_json::parse(data.as_bytes())
@@ -205,19 +205,9 @@ fn handle_event(
             if kind == "response.completed" {
                 let result = decode_with_replay(response, key, true, expected_model, reasoning)
                     .map_err(|error| error.with_stage("stream_completed"))?;
-                if let Some(announced) = reasoning_done {
-                    if reasoning
-                        .as_ref()
-                        .map(replay::Item::fingerprint)
-                        .transpose()?
-                        .as_ref()
-                        != Some(&*announced)
-                    {
-                        return Err(malformed(
-                            "Responses reasoning item changed before the terminal snapshot",
-                        ));
-                    }
-                }
+                reasoning_progress
+                    .validate_terminal(reasoning.as_ref())
+                    .map_err(|error| error.with_stage("stream_completed"))?;
                 return Ok(Some(result));
             }
             let Some(output) = response["output"].as_array() else {
@@ -232,9 +222,20 @@ fn handle_event(
             if response["object"] != "response" || !lifecycle_status {
                 return Err(malformed("invalid Responses lifecycle snapshot"));
             }
-            for item in output {
-                if !valid_item(item, key, encrypted, false)? {
-                    return Err(malformed("invalid Responses lifecycle output item"));
+            for (index, item) in output.iter().enumerate() {
+                if encrypted && item["type"] == "reasoning" {
+                    reasoning_progress
+                        .observe(index as u64, item, key, kind)
+                        .map_err(|error| error.with_stage("stream_parse"))?;
+                } else {
+                    if !valid_item(item)? {
+                        return Err(malformed("invalid Responses lifecycle output item"));
+                    }
+                    if encrypted {
+                        reasoning_progress
+                            .other(index as u64, &item["id"])
+                            .map_err(|error| error.with_stage("stream_parse"))?;
+                    }
                 }
             }
             response_id.get_or_insert_with(|| id.to_owned());
@@ -254,27 +255,38 @@ fn handle_event(
             ));
         }
         _ => {
-            validate_progress(kind, &event, key, encrypted)?;
             if encrypted
-                && kind == "response.output_item.done"
+                && matches!(
+                    kind,
+                    "response.output_item.added" | "response.output_item.done"
+                )
                 && event["item"]["type"] == "reasoning"
             {
-                if reasoning_done.is_some() || event["output_index"].as_u64() != Some(0) {
-                    return Err(malformed("unexpected Responses reasoning item position"));
+                let index = event["output_index"]
+                    .as_u64()
+                    .ok_or_else(|| malformed("invalid Responses progress payload"))?;
+                reasoning_progress
+                    .observe(index, &event["item"], key, kind)
+                    .map_err(|error| error.with_stage("stream_parse"))?;
+            } else {
+                let index = validate_progress(kind, &event)?;
+                if encrypted {
+                    let id = if kind.starts_with("response.output_item.") {
+                        &event["item"]["id"]
+                    } else {
+                        &event["item_id"]
+                    };
+                    reasoning_progress
+                        .other(index, id)
+                        .map_err(|error| error.with_stage("stream_parse"))?;
                 }
-                *reasoning_done = Some(replay::parse(&event["item"], key)?.fingerprint()?);
             }
         }
     }
     Ok(None)
 }
 
-fn validate_progress(
-    kind: &str,
-    event: &Value,
-    key: &str,
-    encrypted: bool,
-) -> Result<(), HarnessError> {
+fn validate_progress(kind: &str, event: &Value) -> Result<u64, HarnessError> {
     let located = nonempty_string(&event["item_id"]);
     let content_index = event["content_index"].as_u64().is_some();
     let valid = match kind {
@@ -289,25 +301,23 @@ fn validate_progress(
         }
         "response.function_call_arguments.delta" => located && event["delta"].is_string(),
         "response.function_call_arguments.done" => located && event["arguments"].is_string(),
-        "response.output_item.added" => valid_item(&event["item"], key, encrypted, false)?,
+        "response.output_item.added" => valid_item(&event["item"])?,
         "response.output_item.done" => {
-            valid_item(&event["item"], key, encrypted, true)?
-                && event["item"]["status"] != "in_progress"
+            valid_item(&event["item"])? && event["item"]["status"] != "in_progress"
         }
         "response.content_part.added" | "response.content_part.done" => {
             located && content_index && valid_text_part(&event["part"])?
         }
         _ => return Err(unsupported_progress()),
     };
-    if !valid || event["output_index"].as_u64().is_none() {
-        return Err(malformed("invalid Responses progress payload"));
-    }
-    Ok(())
+    event["output_index"]
+        .as_u64()
+        .filter(|_| valid)
+        .ok_or_else(|| malformed("invalid Responses progress payload"))
 }
 
-fn valid_item(item: &Value, key: &str, encrypted: bool, done: bool) -> Result<bool, HarnessError> {
+fn valid_item(item: &Value) -> Result<bool, HarnessError> {
     let valid = match item["type"].as_str() {
-        Some("reasoning") if encrypted => replay::progress(item, key, done),
         Some("message") => {
             let Some(parts) = item["content"].as_array() else {
                 return Ok(false);

@@ -308,6 +308,97 @@ async fn no_turn_cap_preserves_active_compaction_and_its_recent_tool_results() {
     .await;
 }
 
+#[tokio::test]
+async fn fixed_system_overhead_does_not_repeat_model_only_checkpoints() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"path":"short.txt"}"#;
+    let long = r#"{"path":"long.txt"}"#;
+    let mut steps: Vec<_> = [("r1", long), ("r2", long), ("r3", args), ("r4", args)]
+        .into_iter()
+        .map(|(id, read_args)| ok(calls_body(&[(id, "read_file", read_args)])))
+        .collect();
+    steps.push(ok(text_body("Retain the exact fixture result.")));
+    steps.extend(
+        ["r5", "r6", "r7"]
+            .into_iter()
+            .map(|id| ok(calls_body(&[(id, "read_file", args)]))),
+    );
+    steps.push(ok(text_body("Checked the requested file.")));
+    let srv = start(steps).await;
+    let fixed_system = "Fixed instructions. ".repeat(350);
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.instructions = &fixed_system;
+    s.limits = r#"
+[limits.model_context]
+model = "fake-model"
+window_tokens = 5120
+reserve_output_tokens = 1024
+"#;
+    // Give the first covered prefix material that actually reduces when
+    // summarized. Only the tool rounds after the checkpoint are small.
+    std::fs::write(
+        s.workspace().join("long.txt"),
+        "older evidence\n".repeat(200),
+    )
+    .unwrap();
+    std::fs::write(s.workspace().join("short.txt"), "fixed fixture").unwrap();
+    let (engine, sink) = s.engine();
+    let out = engine
+        .run(
+            request(None, "Read the fixture without changing it."),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sid = out.session_id;
+    let wire = srv.requests.lock().unwrap();
+    assert_eq!(
+        out.status,
+        RunStatus::Completed,
+        "events={:?}",
+        sink.events()
+    );
+    assert_eq!(wire.len(), 9);
+    let bodies: Vec<serde_json::Value> = wire
+        .iter()
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| body.get("tools").is_none())
+            .count(),
+        1
+    );
+    assert!(bodies[4].get("tools").is_none());
+    let last = wire.last().unwrap();
+    assert!(last.contains("Retain the exact fixture result."));
+    assert!(last.contains("Read the fixture without changing it."));
+    assert!(last.contains("fixed fixture"));
+    assert!(bodies[8]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["tool_call_id"] == "r7"));
+    let records = SessionStore::new(&s.home(), "tester")
+        .records(&sid)
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::CompactionStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::ToolAttempt { .. }))
+            .count(),
+        7
+    );
+}
+
 async fn assert_compacts_between_rounds(limits: &str) {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

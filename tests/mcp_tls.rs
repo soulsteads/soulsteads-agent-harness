@@ -208,7 +208,7 @@ async fn serve_tls(certs: &Certs) -> (String, Arc<Seen>, CancellationToken) {
 
 fn entry(url: &str, ca: Option<&Path>) -> String {
     let mut s = format!(
-        "\n[[mcp_servers]]\nname=\"tls\"\ntransport=\"http\"\nurl=\"{url}\"\ndefault_approval=\"allow\"\nheader_value_env=\"MCPT_TLS_AUTH\"\n"
+        "\n[[mcp_servers]]\nname=\"tls\"\ntransport=\"http\"\nurl=\"{url}\"\ndefault_approval=\"allow\"\ndefer_tools=false\nheader_value_env=\"MCPT_TLS_AUTH\"\n"
     );
     if let Some(c) = ca {
         s.push_str(&format!("ca_file=\"{}\"\n", c.display()));
