@@ -28,6 +28,13 @@ pub enum GoalConfig {
 }
 
 impl GoalConfig {
+    pub(crate) fn independent_reviewer(&self) -> Option<&str> {
+        match self {
+            Self::Workboard(config) => config.independent_reviewer.as_deref(),
+            Self::LocalArtifact(_) => None,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), HarnessError> {
         match self {
             Self::Workboard(config) => config.validate(),
@@ -106,6 +113,8 @@ pub struct WorkboardGoalConfig {
     pub epic: String,
     pub created_at: i64,
     pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_reviewer: Option<String>,
 }
 
 fn safe_id(s: &str) -> bool {

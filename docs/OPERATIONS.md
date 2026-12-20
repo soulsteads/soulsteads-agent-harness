@@ -479,3 +479,150 @@ type more, it warns you and ignores the extra lines rather than blocking
 Cancellation does not undo completed effects. An interrupted tool may still
 have an unknown result; inspect it before acknowledging or retrying it.
 ACP clients can continue to use the existing `session/cancel` notification.
+
+## Check a pinned MCP server's OAuth metadata
+
+Use `soulsteads-harness mcp-oauth-qualify --pins ./mcp-oauth-pins.toml` to
+check whether a server advertises OAuth endpoints that match URLs you already
+trust. The default check does not sign in, acquire or revoke tokens, check an
+account, or enable tools. Existing stdio and static-header authentication are unchanged.
+
+Fill in the exact URLs supplied by your server operator, not values copied
+blindly from an HTTP redirect or returned by an unknown server:
+
+```toml
+resource = "https://mcp.example.com/mcp"
+resource_metadata = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+issuer = "https://login.example.com/"
+issuer_metadata = "https://login.example.com/.well-known/oauth-authorization-server"
+authorization_endpoint = "https://login.example.com/authorize"
+token_endpoint = "https://login.example.com/token"
+revocation_endpoint = "https://login.example.com/revoke"
+scopes = ["files:read"]
+```
+
+The check uses HTTPS GET for the two pinned metadata URLs only. It verifies
+the exact resource, issuer, and explicitly advertised scopes, and requires authorization code with
+S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
+and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
+for both origins. This is a narrow operator preflight, not general MCP OAuth
+discovery or conformance. Credential handling below is explicitly opt-in and
+does not change authentication for ordinary model sessions.
+
+### Check the binding of an already-issued token
+
+For issuers that let your client use a dedicated OAuth token introspection
+credential, the same preflight can verify one existing access token. Add pins
+for the exact issuer endpoint, OAuth client ID, and the account's stable
+issuer-assigned subject (not a username):
+
+```toml
+[introspection]
+endpoint = "https://login.example.com/introspect"
+client_id = "your-pre-registered-client-id"
+subject = "the-issuer-assigned-account-subject"
+```
+
+Pass `--access-token-file ./access-token --introspection-bearer-file ./checker-token`
+along with `--pins`. Use separate owner-only files containing one raw token
+each; do not put credential values in the TOML or on the command line. The
+only request in this mode that carries credentials is a POST to the exact introspection
+endpoint already advertised by the pinned issuer. It refuses redirects and
+requires an active Bearer token with exact issuer, single audience, client,
+account subject, scope set, and a valid expiry. The report contains booleans,
+not claims or token values. It checks current binding only, does not store
+credentials or enable any MCP tools, and cannot sign in, exchange authorization
+codes, refresh, or revoke credentials.
+
+### Qualify one operator-authorized public-client exchange
+
+With the same pins and a dedicated introspection credential, run
+`mcp-oauth-qualify --pins ./mcp-oauth-pins.toml --authorize --introspection-bearer-file ./checker-token`.
+Open the pinned issuer link shown by the command yourself. The issuer must
+support pre-registered public clients, a [loopback redirect](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)
+with a dynamic port and path `/oauth/callback`, and [issuer identification](https://www.rfc-editor.org/rfc/rfc9207.html)
+in the callback.
+Do not share screenshots or logs of the in-progress authorization link.
+
+The command reserves a local IPv4 loopback port for one callback. It requires
+the exact callback host, path, state and issuer, sends an S256 authorization
+code exchange to the pinned HTTPS token endpoint without redirects, and
+introspects the result for the exact pinned account, client, resource and
+scopes. Result JSON reports only verification flags; it does not print the
+authorization code or any access or refresh token. The tokens are not saved
+or installed into MCP. This remains a one-shot qualification; normal MCP
+connections still use the existing credentials and grant model.
+
+### Use one encrypted credential slot
+
+The operator CLI can explicitly enroll, refresh, revoke, or check one pinned
+MCP resource. It does not install OAuth into model sessions, start automatic
+refresh, or change which tools normal runs can use.
+
+- Create a separate owner-only file containing 32 raw random bytes, for example
+  `(umask 077; set -C; openssl rand 32 > ./vault.key)`. Keep the key separate from
+  the Harness home. Losing it means the slot cannot be decrypted.
+- Add an optional top-level `probe_tool = "fixture_read"` next to `resource`
+  only if you intentionally grant this exact empty-input tool for a probe.
+  The server must annotate it as read-only and closed-world. The annotation
+  is a claim by the server, not a sandbox; use only a trusted fixture.
+- Pass the same `--pins`, `--ca-file`, `--introspection-bearer-file`,
+  `--credential-slot NAME` and `--vault-key-file ./vault.key` on each invocation.
+  Use `--credential-action enroll` for one manually mediated sign-in, then
+  `refresh`, `revoke`, or `probe --probe-tool fixture_read` as needed.
+
+The slot is authenticated and encrypted under the Harness home. Its binding
+includes the exact pins and CA bundle bytes and the slot name. An encrypted
+record never appears in session history or exports. Treat the key, separate
+issuer credential, and authorized user account as sensitive; processes with
+your privileges are not isolated by the vault. The probe rechecks attestation
+after tool discovery and before sending an empty-argument call, does not
+record tool output, and is never retried automatically.
+
+Refresh and revocation remove the local active slot before sending a request.
+An uncertain response, failed verification, or interruption does not restore
+the previous credential; review issuer account state and re-enroll if needed.
+Successful refresh requires both tokens to rotate and verifies the new access
+token's complete binding. Revocation requests both token revocations and
+reports success only if the pinned endpoint accepts both. If the key or local
+state is lost, use the issuer's own controls to revoke credentials.
+
+### Use the pinned read-only tool in a normal agent session
+
+A standalone agent can opt into one OAuth-backed MCP server; this does not
+turn OAuth credentials into permission to use tools. Independently list the
+one pinned tool with `allow` or `ask`, and leave the default as `deny`:
+
+```toml
+[[mcp_servers]]
+name = "protected"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+ca_file = "./service-ca.pem"
+default_approval = "deny"
+tools = { fixture_read = "ask" }
+
+[mcp_servers.oauth_slot]
+home = "./harness-home"
+pins = "./mcp-oauth-pins.toml"
+key_file = "./vault.key"
+issuer_credential = "./checker-token"
+slot = "test"
+tool = "fixture_read"
+```
+
+This narrow mode permits one operator server and no local workspace, file or
+shell tools, client-supplied MCP servers, or skills. The resource and tool must
+match the encrypted pins. The tool must declare a closed-world, read-only
+schema that allows no arguments. Before dispatch, Harness rechecks the exact
+tool schema and re-attests the same token under the slot lock. The SDK
+transport sends credentials only while that authorization is live. It does
+not open an authenticated background stream or send remote session teardown.
+
+After a refresh, reconnect to resume. The existing session pins issuer,
+resource, client, account, scopes, and trust rather than the token, so
+ordinary rotation preserves the grant. Re-enrolling the same slot under a
+different authority is a grant change, not ordinary rotation. Authorization
+never widens tool grants. Credential values
+are not added to prompts or tool arguments; a direct credential reflection in
+the server response is refused rather than replayed to the model.

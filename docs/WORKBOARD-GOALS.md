@@ -68,3 +68,22 @@ instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
 
 For goals without Workboard, see [Verify one local artifact](LOCAL-GOALS.md).
+
+## Resume an independent A2A reviewer
+
+To enable one independent reviewer for a new goal, add
+`independent_reviewer = "reviewer"` under `[goal]` and configure that alias as
+described in [A2A](PROTOCOLS.md#independent-a2a-peers). Keep `a2a_send` and
+`a2a_get_task` granted, with task reads allowed. The original send still
+requires approval and must request `return_immediately = true`. The goal
+cannot send to another peer or replace an already-dispatched review.
+
+An explicit goal resume uses the original approved attempt and receipt to
+read the exact reviewer task once, within the existing deadline and durable
+tool budget. It does not resend a lost acknowledgement. If the reviewer is
+still working, the goal waits; another explicit resume may check again.
+A peer claiming it completed its task is not Workboard proof and adds no
+instructions to the model. Only a live Workboard read of the independently
+approved epic can complete the goal. `goal-status` shows reviewer metadata
+without the peer's message. This does not restart or reattach parent-owned
+child processes.
