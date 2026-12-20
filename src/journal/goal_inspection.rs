@@ -54,6 +54,7 @@ impl SessionStore {
         config: Option<&WorkboardGoalConfig>,
     ) -> Result<Inspection, HarnessError> {
         let mut matched = None;
+        let mut team = false;
         let mut envelope = Vec::new();
         let mut all_entries = 0;
         let mut entries = VecDeque::new();
@@ -66,7 +67,8 @@ impl SessionStore {
         let mut children = BTreeMap::new();
         let coverage = self.visit_evidence_prefix(session, |record, at_ms, _, _| {
             let entry = match &record {
-                Record::GoalBound { binding } => {
+                Record::GoalBound { binding } | Record::GoalTeamBound { binding, .. } => {
+                    team = matches!(record, Record::GoalTeamBound { .. });
                     matched = config.filter(|config| {
                         sha256_hex(config.identity().as_bytes()) == binding.verifier_sha256
                     });
@@ -257,9 +259,15 @@ impl SessionStore {
             if matches!(
                 record,
                 Record::GoalBound { .. }
+                    | Record::GoalTeamBound { .. }
                     | Record::GoalReserved { .. }
                     | Record::GoalDisposition { .. }
-            ) {
+            ) || (team
+                && matches!(
+                    record,
+                    Record::DelegationCharge { .. } | Record::DelegationEnvelope { .. }
+                ))
+            {
                 envelope.push(record);
             }
             Ok(kept)
@@ -330,6 +338,11 @@ impl SessionStore {
                     "Owning configuration required to interpret the recorded state.",
                     "Operator",
                     "Use the original goal configuration to see the bound Workboard issue.",
+                ),
+                _ if team && (finished || live != Some(true)) => (
+                    "This one-admission team has no automatic retry.",
+                    "Operator",
+                    "Inspect the original group, reservations and Workboard receipts before authorizing other work.",
                 ),
                 _ if run.is_some() && !finished && live != Some(true) => (
                     "Owner recovery required before retrying.",
@@ -512,6 +525,14 @@ fn recorded_reason(raw: &str) -> Option<Reason> {
         "goal_artifact_evidence_unavailable" => (
             "goal_artifact_evidence_unavailable",
             "Artifact evidence was unavailable.",
+        ),
+        "goal_team_evidence_missing" => (
+            "goal_team_evidence_missing",
+            "Required native team receipts were missing or incomplete.",
+        ),
+        "goal_team_evidence_unconfirmed" => (
+            "goal_team_evidence_unconfirmed",
+            "A native team effect could not be confirmed.",
         ),
         "goal_terminal_evidence_changed" => (
             "goal_terminal_evidence_changed",

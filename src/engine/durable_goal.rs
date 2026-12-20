@@ -21,6 +21,7 @@ pub(super) fn bind(
     journal: &mut Journal,
     records: &[Record],
     resumed: bool,
+    deadline: Instant,
 ) -> Result<Option<Progress>, HarnessError> {
     let existing = goals::progress(records)?;
     let Some(goal) = &engine.goal else {
@@ -32,6 +33,32 @@ pub(super) fn bind(
         return Ok(None);
     };
     let limits = &engine.policy.limits;
+    if goal.delegates_group() {
+        if existing.is_some() || resumed {
+            return Err(invalid(crate::goal::team::NO_RETRY));
+        }
+        let group = engine
+            .delegation
+            .as_ref()
+            .ok_or_else(|| invalid("goal team requires the configured native group"))?;
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(std::time::Duration::from_secs(group.deadline_secs));
+        let binding = Binding {
+            version: 2,
+            goal_id: uuid::Uuid::new_v4().to_string(),
+            verifier_sha256: sha256_hex(goal.identity().as_bytes()),
+            deadline_ms: (crate::events::now_ms() as u64)
+                .saturating_add(remaining.as_millis() as u64),
+            max_requests: group.max_requests,
+            max_tools: group.max_tool_calls,
+        };
+        journal.append(&Record::GoalTeamBound {
+            binding: binding.clone(),
+            delegation_sha256: group.identity(),
+        })?;
+        return Ok(Some(Progress::new(binding)));
+    }
     if limits.max_turns == 0 || engine.delegation.is_some() || engine.jobs.is_some() {
         return Err(invalid(
             "durable goals require a positive max_turns and do not admit delegation or background command jobs",
@@ -185,6 +212,10 @@ pub(super) fn reserve(ctx: &mut Ctx<'_>, resource: Resource) -> Result<bool, Har
     let Some(goal) = ctx.goal_progress.as_mut() else {
         return Ok(true);
     };
+    if goal.binding.version == 2 {
+        // The existing shared ledger charges both parent and child resources.
+        return Ok(goal.disposition == Disposition::Runnable && ctx.budget.is_some());
+    }
     let Some(ordinal) = goal.next_reservation(resource) else {
         return Ok(false);
     };
@@ -342,6 +373,7 @@ pub(super) fn check_retry(
     state: &SessionState,
     records: &[Record],
 ) -> Result<(), HarnessError> {
+    crate::goal::team::refuse_resume(records)?;
     let Some(progress) = goals::progress(records)? else {
         return Err(invalid(
             "/retry found no durable goal in this session. Inspect the interrupted turn and its effects before giving a new instruction.",

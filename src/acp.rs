@@ -194,7 +194,12 @@ fn inventory_digest(scope: &Sha256, anchor: &str) -> [u8; INVENTORY_DIGEST_BYTES
 pub fn map_harness(e: &HarnessError) -> acp::Error {
     let data = json!({"code": e.code(), "detail": e.to_string()});
     match e {
-        HarnessError::SessionInvalid(reason) if reason == crate::engine::ACP_RETRY_REQUIRED => {
+        HarnessError::SessionInvalid(reason)
+            if matches!(
+                reason.as_str(),
+                crate::engine::ACP_RETRY_REQUIRED | crate::goal::team::NO_RETRY
+            ) =>
+        {
             rpc(acp::Error::invalid_request(), reason.clone(), data)
         }
         HarnessError::SessionNotFound(_)
@@ -1352,7 +1357,7 @@ impl Shared {
             .goal
             .as_ref()
             .and_then(crate::goal::GoalConfig::workboard)
-            .is_some_and(|goal| goal.wait_for_review)
+            .is_some_and(|goal| goal.wait_for_review && !goal.delegate_group)
     }
 
     fn advertise_retry(&self, cx: &Conn, sid: s::SessionId) -> Result<(), acp::Error> {
@@ -1393,6 +1398,18 @@ impl Shared {
         let vision = self.loaded.config.provider.vision.unwrap_or(false);
         let input = match req.prompt.as_slice() {
             [s::ContentBlock::Text(text)] if text.text == "/retry" => {
+                if self
+                    .loaded
+                    .config
+                    .goal
+                    .as_ref()
+                    .and_then(crate::goal::GoalConfig::workboard)
+                    .is_some_and(|goal| goal.delegate_group)
+                {
+                    return Err(map_harness(&HarnessError::SessionInvalid(
+                        crate::goal::team::NO_RETRY.into(),
+                    )));
+                }
                 if !self.supports_retry() {
                     return Err(invalid_params(
                         "/retry requires a receipt-backed Workboard goal with [goal] wait_for_review = true. Inspect the interrupted turn and its effects before giving a new instruction.",
@@ -1465,6 +1482,24 @@ impl Shared {
         } = turn;
         if self.remote.is_some() {
             self.workspace(&session.workspace)?;
+        }
+        if self
+            .loaded
+            .config
+            .goal
+            .as_ref()
+            .and_then(crate::goal::GoalConfig::workboard)
+            .is_some_and(|goal| goal.delegate_group)
+        {
+            let store = SessionStore::new(&self.home, &self.loaded.config.agent.id);
+            let fresh = session.fresh_goal.is_some()
+                && matches!(&input, PromptInput::Task(_, images) if images.is_empty())
+                && store.inspect(&sid).is_ok_and(|state| state.records == 1);
+            if !fresh {
+                return Err(map_harness(&HarnessError::SessionInvalid(
+                    crate::goal::team::NO_RETRY.into(),
+                )));
+            }
         }
         let sink = Arc::new(AcpSink {
             cx: cx.clone(),

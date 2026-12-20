@@ -77,6 +77,58 @@ can then wait for fresh review of the revised submission. Completion still
 requires independent approval of the current submission and Workboard closure.
 Cancel the live run with the normal interrupt.
 
+## One native team in one ACP prompt
+
+To admit one native `delegate_group` within a foreground Workboard goal,
+configure both grants explicitly. Start the agent through ACP and send one
+text prompt to a newly allocated session. The bound epic must already be in
+progress, assigned to the configured worker, and have no lease or prior
+submission. Keep the normal independent Workboard review and closure.
+
+Add `delegate_group = true` to the existing `[goal]` settings alongside
+`wait_for_review = true`, `writer_mcp_server`, `writer_origin` and the exact
+`artifact_paths`. Add `delegate_group` to the existing `[grants].tools` list
+and configure one native group using the [delegation policy](DELEGATION.md).
+Choose the two contributions in the prompt or operator instructions. Only
+the scoped file tools from the parent grant are available to each worker.
+The advisory reviewer has an empty tool set. A complete, nonblank advisory
+reply is required before submitting. An incomplete reply stops the team
+for operator reconciliation and retains the worker snapshots and charges.
+Advisory dissent can accompany a submission for independent review.
+Start with a positive parent turn limit. The group limits must fit within the parent limits and cover both
+workers, the advisory reviewer and the lead's correction.
+
+Configure one operator-owned stdio MCP server with the absolute path to the
+native `soulsteads-workboard` executable, arguments `["--db", "/absolute/path/to/board.sqlite3", "mcp"]`,
+and `env_pass = ["WORKBOARD_API_KEY"]`. Allow `workboard_execute` on that server
+and keep its default approval at `deny`. The project's workspace, child root,
+and the control files and state must be disjoint. ACP client-supplied MCP,
+steering, model overrides, command tools, skills, and peer tools are disabled
+for this mode. Use the separately authenticated dashboard viewer and worker
+specified by the goal.
+
+The lead can read only the selected epic, submit from the initial assigned
+revision, reopen only its independently rejected submission, and submit one
+replacement. Include `key`, `expected_revision`, `summary`, and `evidence: []`
+in an `issue_submit` proposal. Harness captures the configured file hashes and
+attaches the two native group receipts to both submissions. Each receipt
+references `harness-group:<group UUID>/<role>` and contains the child session
+and SHA-256 of its ordered JSON array of `[path, sha256]` pairs. The parent
+journal preserves those pairs and the corresponding bounded snapshot bytes.
+Inspect them with the existing `children` command and check the lead's exact
+bytes as the independent Workboard reviewer before approving. A native
+advisory review has no Workboard authority.
+
+The lead and all three native roles share one cumulative deadline and one
+request/tool ledger. Each attempt remains charged, including cancellation or
+an unconfirmed effect. A browser may close while its owning ACP connection
+continues. If that connection or the process is lost, inspect the original
+goal and Workboard records. `/retry`, another prompt on that session, and
+`--recover-once` are unavailable for this mode. Start other work only after
+the operator reconciles the original effects. Earlier Harness releases refuse
+the combined journal record. Existing single-worker goals and standalone
+groups retain their original configuration and records.
+
 ## Resume the same goal
 
 For foreground review goals, a manual restart can use a complete, attributed

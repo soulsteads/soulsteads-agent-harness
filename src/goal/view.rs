@@ -167,6 +167,13 @@ pub(crate) enum Reason {
 }
 
 impl Reason {
+    pub(crate) fn finished_for_goal(status: RunStatus, reason: Option<&str>, team: bool) -> Self {
+        if team && reason.is_some_and(|reason| reason.starts_with("goal_team_evidence_missing:")) {
+            return Self::GoalArtifactEvidenceUnavailable;
+        }
+        Self::finished(status, reason)
+    }
+
     pub(crate) fn finished(status: RunStatus, reason: Option<&str>) -> Self {
         use Reason::*;
         match reason.and_then(|reason| reason.split(':').next()) {
@@ -372,6 +379,11 @@ impl Live {
             }
         };
         let (next_actor, next_action) = match reason {
+            Some(
+                Reason::GoalCancelled
+                | Reason::GoalLimits
+                | Reason::GoalArtifactEvidenceUnavailable,
+            ) if config.delegate_group && terminal => (Actor::Operator, Action::ReconcileEffects),
             Some(reason) => reason.next(review),
             None if matches!(review, Some(Review::ChangesRequested)) => {
                 (Actor::Worker, Action::CorrectSubmission)
@@ -410,5 +422,77 @@ impl Live {
             },
             terminal,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn team_terminal_projection_distinguishes_stops_missing_receipts_and_unknown_effects() {
+        let config: WorkboardGoalConfig = serde_json::from_value(json!({
+            "url":"http://127.0.0.1:1", "viewer_key_env":"FIXTURE",
+            "project":"DEMO", "epic":"DEMO-1", "created_at":42,
+            "worker":"worker", "wait_for_review":true, "delegate_group":true,
+            "artifact_paths":["report.txt"]
+        }))
+        .unwrap();
+        let id = || uuid::Uuid::new_v4().to_string();
+        for (status, cause, disposition, expected) in [
+            (
+                RunStatus::Cancelled,
+                "cancelled",
+                Disposition::Cancelled,
+                "goal_cancelled",
+            ),
+            (
+                RunStatus::TimedOut,
+                "deadline_exceeded",
+                Disposition::Blocked,
+                "goal_limits",
+            ),
+            (
+                RunStatus::Uncertain,
+                "goal_team_evidence_unconfirmed: unresolved",
+                Disposition::Blocked,
+                "goal_uncertain",
+            ),
+            (
+                RunStatus::Blocked,
+                "goal_team_evidence_missing: missing receipt",
+                Disposition::Blocked,
+                "goal_artifact_evidence_unavailable",
+            ),
+        ] {
+            let mut progress = Progress::new(crate::journal::goals::Binding {
+                version: 2,
+                goal_id: id(),
+                verifier_sha256: "a".repeat(64),
+                deadline_ms: 10_000,
+                max_requests: 24,
+                max_tools: 18,
+            });
+            progress.disposition = disposition;
+            progress.requests_reserved = 3;
+            progress.tools_reserved = 2;
+            let terminal = Live::default()
+                .snapshot(
+                    &config,
+                    &progress,
+                    &id(),
+                    &id(),
+                    Some(Reason::finished_for_goal(status, Some(cause), true)),
+                    true,
+                )
+                .unwrap();
+            let wire = serde_json::to_value(terminal).unwrap();
+            assert_eq!(wire["reason"], expected);
+            assert_eq!(wire["nextActor"], "operator");
+            assert_eq!(wire["nextAction"], "reconcile_effects");
+            assert_eq!(wire["budget"]["requestsReserved"], 3);
+            assert_eq!(wire["budget"]["toolsReserved"], 2);
+        }
     }
 }

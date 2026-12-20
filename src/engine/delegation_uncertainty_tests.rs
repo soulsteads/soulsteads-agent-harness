@@ -94,6 +94,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         )
         .unwrap();
     Ctx {
+        goal_team: None,
         goal_progress: None,
         acp_cancellation: None,
         goal_view: None,
@@ -251,7 +252,7 @@ async fn retained_uncertainty(
     let mut ctx = context(&parent, "parent-session");
     let policy: DelegationConfig = serde_json::from_value(json!({"enabled":true,"children_root":root.join("children"),
         "instructions":"derived diagnostic only","tools":[],"max_requests":1,"max_tool_calls":12,"deadline_secs":30,"max_output_tokens":128})).unwrap();
-    ctx.budget = Budget::open(Some(&policy), &[], &ctx.journal, false).unwrap();
+    ctx.budget = Budget::open(Some(&policy), &[], &ctx.journal, false, None).unwrap();
     admit(&mut ctx);
     ctx.journal
         .append(&Record::ChildStarted {

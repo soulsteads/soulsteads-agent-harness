@@ -39,6 +39,7 @@ impl Fixture {
             created_at: 42,
             worker: "fixture-worker".into(),
             wait_for_review: false,
+            delegate_group: false,
             writer_mcp_server: None,
             writer_origin: None,
             artifact_paths: vec![],

@@ -102,6 +102,12 @@ pub enum Record {
     GoalBound {
         binding: goals::Binding,
     },
+    /// Unknown to older readers, which reject this complete record before
+    /// they can open a legacy runner or report a misleading allowance.
+    GoalTeamBound {
+        binding: goals::Binding,
+        delegation_sha256: String,
+    },
     GoalReviewerDispatchReserved {
         dispatch: goals::ReviewerDispatch,
     },
@@ -1754,6 +1760,7 @@ fn apply(
     }
     match r {
         Record::GoalBound { .. }
+        | Record::GoalTeamBound { .. }
         | Record::GoalReviewerDispatchReserved { .. }
         | Record::GoalReviewerReceipt { .. }
         | Record::GoalReviewerReadReserved { .. }

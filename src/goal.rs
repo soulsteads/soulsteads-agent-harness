@@ -1,6 +1,7 @@
 //! Goal mode verifies operator-selected evidence without granting tools.
 mod artifact;
 mod local;
+pub(crate) mod team;
 #[doc(hidden)]
 pub mod view;
 pub use artifact::{verify_local_artifacts, LocalArtifactVerification};
@@ -127,6 +128,14 @@ impl GoalVerifier {
             .is_some_and(WorkboardGoal::waits_for_review)
     }
 
+    pub(crate) fn workboard_team(&self) -> Option<&WorkboardGoal> {
+        self.workboard().filter(|goal| goal.delegates_group())
+    }
+
+    pub(crate) fn delegates_group(&self) -> bool {
+        self.workboard_team().is_some()
+    }
+
     pub(crate) fn completion_reason(&self) -> &'static str {
         match self {
             Self::Workboard(goal) if goal.verifies_artifact() => {
@@ -186,6 +195,9 @@ pub struct WorkboardGoalConfig {
     pub worker: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub wait_for_review: bool,
+    /// One isolated native group within this foreground ACP goal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delegate_group: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_mcp_server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,7 +274,21 @@ impl WorkboardGoalConfig {
     }
 
     pub fn operator_context(&self, reason: &str) -> (&str, &'static str) {
-        let action = match reason.split(':').next().unwrap_or("") {
+        let code = reason.split(':').next().unwrap_or("");
+        if self.delegate_group {
+            let action = match code {
+                "cancelled" | "goal_cancelled" => Some("Review the recorded cancellation, group and Workboard before authorizing other work."),
+                "deadline_exceeded" | "goal_limits" => Some("Review the expired allowance, group and Workboard before authorizing other work."),
+                "goal_team_evidence_missing" => Some("Inspect the original group for missing contribution receipts and reconcile the current Workboard state before authorizing other work."),
+                "goal_uncertain" | "acp_transport_disconnected" => Some("Inspect the original group receipts, reserved allowance and Workboard effects. Authorize other work only after reconciliation."),
+                _ if code.starts_with("goal_team_") => Some("Inspect the original group receipts, reserved allowance and Workboard effects. Authorize other work only after reconciliation."),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return (&self.worker, action);
+            }
+        }
+        let action = match code {
             "goal_awaiting_review" => {
                 "An independent Workboard reviewer can review the current submission or close it after approval."
             }
@@ -350,6 +376,8 @@ pub struct GoalState {
     #[serde(skip)]
     corrected_submission: Option<Submission>,
     #[serde(skip)]
+    team_submission: Option<Submission>,
+    #[serde(skip)]
     restored_rejection: Option<i64>,
     #[serde(skip)]
     track_view: bool,
@@ -415,6 +443,8 @@ struct Submission {
     actor: String,
     revision: Option<i64>,
     artifact: Option<serde_json::Value>,
+    #[serde(default)]
+    evidence: Vec<team::Evidence>,
 }
 
 struct SubmissionAttempt<'a> {
@@ -500,6 +530,29 @@ impl WorkboardGoal {
 
     pub(crate) fn waits_for_review(&self) -> bool {
         self.config.wait_for_review
+    }
+
+    pub(crate) fn delegates_group(&self) -> bool {
+        self.config.delegate_group
+    }
+
+    pub(crate) fn bind_team_submission(&self, state: &mut GoalState, team: &team::Run) {
+        state.team_submission = team.submission();
+    }
+
+    pub(crate) fn select_team_correction(
+        &self,
+        state: &GoalState,
+        team: &mut team::Run,
+    ) -> Result<(), &'static str> {
+        if let (Some((revision, _, Some(review))), Some((key, selected))) =
+            (&state.foreground_submission, &state.last_step)
+        {
+            if !review.approved && revision == selected && key == &self.config.epic {
+                return team.selected_correction(*selected);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn verifies_artifact(&self) -> bool {
@@ -839,14 +892,10 @@ impl WorkboardGoal {
         corroborate_pending: bool,
     ) -> GoalDecision {
         state.view_observation = None;
-        let Ok(key) = std::env::var(&self.config.viewer_key_env) else {
-            return pause("goal_permission_required: Workboard dashboard viewer key is unset");
+        let key = match self.viewer_key() {
+            Ok(key) => key,
+            Err(reason) => return pause(reason),
         };
-        if !key.starts_with("wbv_") || key.len() < 5 {
-            return pause(
-                "goal_permission_required: configure a Workboard dashboard viewer key, not a worker or admin key",
-            );
-        }
         let writer = match writer {
             Ok(writer) => writer,
             Err(reason) => return GoalDecision::Pause { reason },
@@ -861,6 +910,15 @@ impl WorkboardGoal {
             Ok(Err(reason)) => pause(reason),
             Err(_) => pause("goal_evidence_unavailable: Workboard read timed out"),
         }
+    }
+
+    fn viewer_key(&self) -> Result<String, &'static str> {
+        let key = std::env::var(&self.config.viewer_key_env)
+            .map_err(|_| "goal_permission_required: Workboard dashboard viewer key is unset")?;
+        if !key.starts_with("wbv_") || key.len() < 5 {
+            return Err("goal_permission_required: configure a Workboard dashboard viewer key, not a worker or admin key");
+        }
+        Ok(key)
     }
 
     async fn corroborate_issue(
@@ -1016,6 +1074,12 @@ impl WorkboardGoal {
             );
         }
         state.verify(&issue)?;
+        if self.delegates_group()
+            && matches!(issue.state, IssueState::InReview | IssueState::Done)
+            && (state.team_submission.is_none() || issue.submission != state.team_submission)
+        {
+            return Err("goal_team_evidence_missing: current submission does not match the exact parent receipt and the two native contributions");
+        }
         if self.waits_for_review()
             && (state.resumed_review
                 || state.foreground_submission.is_some()
@@ -1390,14 +1454,19 @@ fn issue_receipt(
             {
                 return None;
             }
-            #[derive(Deserialize)]
-            struct Receipt {
-                result: Issue,
-            }
-            let (_, structured) = content.rsplit_once("\n[structuredContent] ")?;
-            let receipt: Receipt = serde_json::from_str(structured).ok()?;
-            Some((index, receipt.result))
+            Some((index, issue_output(content)?))
         })
+}
+
+fn issue_output(content: &str) -> Option<Issue> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        result: Issue,
+    }
+    let (_, structured) = content.rsplit_once("\n[structuredContent] ")?;
+    serde_json::from_str::<Receipt>(structured)
+        .ok()
+        .map(|receipt| receipt.result)
 }
 
 #[cfg(test)]
@@ -1415,6 +1484,7 @@ mod tests {
                 created_at: 42,
                 worker: "worker".into(),
                 wait_for_review: true,
+                delegate_group: false,
                 writer_mcp_server: None,
                 writer_origin: None,
                 artifact_paths: vec![],

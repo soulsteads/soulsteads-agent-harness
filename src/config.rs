@@ -1461,6 +1461,9 @@ impl Config {
                 ));
             }
 
+            if let Some(board) = goal.workboard().filter(|board| board.delegate_group) {
+                crate::goal::team::validate(self, board)?;
+            }
             if let Some(alias) = goal.independent_reviewer() {
                 if !self.a2a_peers.contains_key(alias)
                     || !self.grants_a2a_send()

@@ -191,6 +191,8 @@ struct RunInputs {
     waiting_goal: Option<String>,
     worker: Option<crate::goal_worker::Pin>,
     fresh_goal: Option<FreshGoalSession>,
+    /// A Workboard group's tool-less advisory role requires a complete reply.
+    require_complete_advisory: bool,
     review: ReviewRun,
     recovery: Option<Arc<GoalRecovery>>,
     acp_cancellation: Option<AcpCancellation>,
@@ -353,6 +355,7 @@ fn visible_usage(ctx: &Ctx<'_>, limit: u64) -> Option<crate::usage::SessionUsage
 
 struct Ctx<'a> {
     goal_progress: Option<GoalProgress>,
+    goal_team: Option<crate::goal::team::Run>,
     acp_cancellation: Option<AcpCancellation>,
     goal_view: Option<crate::goal::view::Live>,
     child: Option<delegation::ChildHandle>,
@@ -466,6 +469,15 @@ impl Ctx<'_> {
         reason: Option<crate::goal::view::Reason>,
         terminal: bool,
     ) {
+        if let Some((progress, budget)) = self.goal_progress.as_mut().zip(self.budget.as_ref()) {
+            if progress.binding.version == 2 {
+                let Ok((requests, tools)) = budget.counts() else {
+                    return;
+                };
+                progress.requests_reserved = requests;
+                progress.tools_reserved = tools;
+            }
+        }
         let (Some(view), Some(progress), Some(run_id)) = (
             self.goal_view.as_mut(),
             self.goal_progress.as_ref(),
@@ -1791,6 +1803,7 @@ impl Engine {
             remote_skill,
             deadline,
             fresh_goal,
+            require_complete_advisory,
             review,
             recovery,
             acp_cancellation,
@@ -1862,6 +1875,19 @@ impl Engine {
             }
         }
         let wait_for_review = review != ReviewRun::Ordinary;
+        let goal_team = self.goal.as_ref().and_then(GoalVerifier::workboard_team);
+        if goal_team.is_some()
+            && (!resumed
+                || fresh_goal.is_none()
+                || review != ReviewRun::Ordinary
+                || !images.is_empty()
+                || local_skill.is_some()
+                || remote_skill.is_some())
+        {
+            return Err(HarnessError::SessionInvalid(
+                crate::goal::team::NO_RETRY.into(),
+            ));
+        }
         if review == ReviewRun::Retry {
             // Inspect under the same writer lock as admission and reject
             // before ordinary resume can repair tails or settle old effects.
@@ -1931,6 +1957,7 @@ impl Engine {
                     self.check_history_images(&session_id, &inspected.messages)?;
                 }
                 let records = self.store.records(&session_id)?;
+                crate::goal::team::refuse_resume(&records)?;
                 if review != ReviewRun::Retry
                     && self
                         .goal
@@ -1997,7 +2024,8 @@ impl Engine {
             && !records.iter().any(|f| matches!(f, Record::ChildFinished { task_id: id, .. } if id == task_id)))) {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
-        let goal_progress = durable_goal::bind(self, &mut journal, &records, resume_goal)?;
+        let goal_progress =
+            durable_goal::bind(self, &mut journal, &records, resume_goal, deadline)?;
         if let Some(expected) = waiting_goal.as_deref() {
             if !goal_progress.as_ref().is_some_and(|goal| {
                 goal.binding.goal_id == expected
@@ -2046,6 +2074,9 @@ impl Engine {
                 &records,
                 &journal,
                 state.repaired_tail,
+                goal_team
+                    .and(goal_progress.as_ref())
+                    .map(|progress| &progress.binding),
             )?
         };
         let deadline = budget
@@ -2109,6 +2140,7 @@ impl Engine {
         }
         let mut ctx = Ctx {
             goal_progress,
+            goal_team: None,
             acp_cancellation,
             goal_view,
             child: None,
@@ -2416,6 +2448,27 @@ impl Engine {
         ctx.emit(Event::RunStarted {
             system_sha256: system_sha,
         });
+        if let Some(goal) = goal_team {
+            let writer = goal.writer_host(&ctx.registry, &self.policy, self.mcp.as_deref());
+            let start = match writer {
+                Ok(writer) => {
+                    match guarded(goal.admit_team(writer, &cancel), &cancel, deadline).await {
+                        Ok(Ok(team)) => Ok(team),
+                        Ok(Err(reason)) => Err((RunStatus::Blocked, reason.into())),
+                        Err(stop) => Err((stop_status(stop), stop_reason(stop))),
+                    }
+                }
+                Err(reason) => Err((RunStatus::Blocked, reason)),
+            };
+            match start {
+                Ok(team) => ctx.goal_team = Some(team),
+                Err((status, reason)) => {
+                    return self
+                        .finish(&mut ctx, &run_id, status, Some(reason), None, 0, 0, None)
+                        .await
+                }
+            }
+        }
         if let Some(goal) = &self.goal {
             ctx.emit_goal_view(goal, None, false);
         }
@@ -2954,6 +3007,19 @@ impl Engine {
                             ).await?;
                         }
                         ctx.emit(response_event);
+                        if require_complete_advisory
+                            && (resp.finish_reason.as_deref() != Some("stop")
+                                || !resp.tool_calls.is_empty()
+                                || resp.content.as_deref().is_none_or(|text| text.trim().is_empty()))
+                        {
+                            let (status, reason) = pre_check(&cancel, deadline).map_or_else(
+                                || (RunStatus::Blocked, crate::goal::team::ADVISORY_INCOMPLETE.into()),
+                                |stop| (stop_status(stop), stop_reason(stop)),
+                            );
+                            break 'run self.finish(
+                                &mut ctx, &run_id, status, Some(reason), None, turns, used, None,
+                            ).await?;
+                        }
                         // Harness-unique ids; the provider's call ids may repeat across turns.
                         let attempt_ids: Vec<String> = resp
                             .tool_calls
@@ -4426,7 +4492,11 @@ impl Engine {
             durable_goal::transition(ctx, next, code)?;
         }
         if let (Some(goal), Some(view)) = (&self.goal, &mut ctx.goal_view) {
-            let reason = crate::goal::view::Reason::finished(status, reason.as_deref());
+            let reason = crate::goal::view::Reason::finished_for_goal(
+                status,
+                reason.as_deref(),
+                goal.delegates_group(),
+            );
             if !reason.keeps_observation() {
                 view.mark_historical();
             }
@@ -4694,7 +4764,7 @@ impl Engine {
             )?;
             return Ok(None);
         };
-        let args: Value = match serde_json::from_str(&call.arguments) {
+        let mut args: Value = match serde_json::from_str(&call.arguments) {
             Ok(v @ Value::Object(_)) => v,
             Ok(_) => {
                 self.append_result(
@@ -4862,13 +4932,72 @@ impl Engine {
                 _ => {}
             }
         }
+        // The existing approval only authorizes access to this connector.
+        // The goal scope owns every operation and the normalized arguments.
+        let mut team_mutation = None;
+        let team_group = ctx.goal_team.is_some() && call.name == "delegate_group";
+        if let Some((team, goal)) = ctx
+            .goal_team
+            .as_ref()
+            .zip(self.goal.as_ref().and_then(GoalVerifier::workboard_team))
+        {
+            let team_writer = goal.writer_tool() == Some(call.name.as_str());
+            if team_group || team_writer {
+                let writer = goal.writer_host(&ctx.registry, &self.policy, self.mcp.as_deref());
+                let allowed = guarded(
+                    async {
+                        let writer = writer?;
+                        if team_group {
+                            team.permit_group(goal, writer, cancel)
+                                .await
+                                .map_err(str::to_owned)?;
+                            Ok(None)
+                        } else {
+                            team.prepare(goal, writer, &mut args, cancel)
+                                .await
+                                .map_err(str::to_owned)
+                        }
+                    },
+                    cancel,
+                    deadline,
+                )
+                .await;
+                match allowed {
+                    Ok(Ok(mutation)) => team_mutation = mutation,
+                    Ok(Err(reason)) => {
+                        ctx.emit(Event::ToolDenied {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            reason: reason.clone(),
+                        });
+                        self.append_result(ctx, messages, &cr, "denied", &reason, false)?;
+                        return Ok(Some((RunStatus::Blocked, reason)));
+                    }
+                    Err(stop) => {
+                        self.append_result(
+                            ctx,
+                            messages,
+                            &cr,
+                            "not_executed",
+                            "goal team admission stopped before dispatch",
+                            false,
+                        )?;
+                        return Ok(Some((stop_status(stop), stop_reason(stop))));
+                    }
+                }
+            }
+        }
         // Durable BEFORE the effect.
         ctx.journal.append(&Record::ToolAttempt {
             run_id: run_id.into(),
             attempt_id: attempt_id.into(),
             call_id: call.id.clone(),
             name: call.name.clone(),
-            arguments: call.arguments.clone(),
+            arguments: if team_mutation.is_some() {
+                args.to_string()
+            } else {
+                call.arguments.clone()
+            },
             effect: effect.into(),
             check_id: chk.clone(),
         })?;
@@ -4975,7 +5104,7 @@ impl Engine {
         } else {
             guarded(tool.call(&args, cancel), cancel, deadline).await
         };
-        let result = match finished {
+        let mut result = match finished {
             Ok(r) => r,
             Err(s) => {
                 let why = stop_reason(s);
@@ -5005,12 +5134,85 @@ impl Engine {
                     )?;
                     return Ok(Some((stop_status(s), why)));
                 }
+                if ctx.goal_team.is_some() {
+                    return Ok(Some((
+                        RunStatus::Uncertain,
+                        format!("goal_uncertain: {why}; tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id})", call.name),
+                    )));
+                }
                 return Ok(Some((
                     stop_status(s),
                     format!("{why}: tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id})", call.name),
                 )));
             }
         };
+        if let Some((team, goal)) = ctx
+            .goal_team
+            .as_mut()
+            .zip(self.goal.as_ref().and_then(GoalVerifier::workboard_team))
+        {
+            if let Some(mutation) = team_mutation {
+                let confirmed = result
+                    .as_ref()
+                    .ok()
+                    .filter(|out| out.text.len() <= self.policy.limits.tool_output_max_bytes)
+                    .is_some_and(|out| team.confirm(goal, mutation, &out.text).is_ok());
+                if !confirmed {
+                    result = Err(ToolError::Interrupted("goal_team_write_unconfirmed: reconcile the exact Workboard effect before any other work".into()));
+                }
+            } else if team_group {
+                match result {
+                    Ok(out) => {
+                        // The group has joined all admitted roles. A normal
+                        // return proves their effects were accounted for,
+                        // even when cancellation made the evidence partial.
+                        if let Some(stop) = pre_check(cancel, deadline) {
+                            let reason = stop_reason(stop);
+                            let (text, truncated) =
+                                truncate_utf8(&out.text, self.policy.limits.tool_output_max_bytes);
+                            self.append_result(ctx, messages, &cr, "cancelled", &text, truncated)?;
+                            return Ok(Some((stop_status(stop), reason)));
+                        }
+                        if let Err(reason) = team.accept_group(
+                            &ctx.session_id,
+                            attempt_id,
+                            &out.text,
+                            &self.delegation.as_ref().expect("active team").artifacts,
+                        ) {
+                            self.append_result(ctx, messages, &cr, "error", reason, false)?;
+                            return Ok(Some((RunStatus::Blocked, reason.into())));
+                        }
+                        result = Ok(out);
+                    }
+                    Err(ToolError::Uncertain(detail)) => {
+                        // Preserve the explicit receipt that an effect is
+                        // unknown. A stop cannot clear this evidence.
+                        let mut reason = "goal_team_evidence_unconfirmed: reconcile the original group before any other work".to_owned();
+                        if let Some(stop) = pre_check(cancel, deadline) {
+                            reason.push_str(&format!("; recorded stop: {}", stop_reason(stop)));
+                        }
+                        let (detail, truncated) =
+                            truncate_utf8(&detail, self.policy.limits.tool_output_max_bytes);
+                        self.append_result(ctx, messages, &cr, "uncertain", &detail, truncated)?;
+                        return Ok(Some((RunStatus::Uncertain, reason)));
+                    }
+                    Err(ToolError::Denied(detail)) => {
+                        // This denial occurred before any child was admitted.
+                        // Keep the attempt recorded with a definite result.
+                        let stop = pre_check(cancel, deadline);
+                        let (status, reason) = stop.map_or((RunStatus::Blocked, detail), |stop| {
+                            (stop_status(stop), stop_reason(stop))
+                        });
+                        self.append_result(ctx, messages, &cr, "denied", &reason, false)?;
+                        return Ok(Some((status, reason)));
+                    }
+                    Err(error @ ToolError::Interrupted(_)) => result = Err(error),
+                    Err(ToolError::Failed(_)) => {
+                        result = Err(ToolError::Interrupted("goal_team_evidence_unconfirmed: reconcile the original group before any other work".into()));
+                    }
+                }
+            }
+        }
         if let Err(ToolError::Interrupted(why)) = &result {
             // Connection lost / timeout / cancelled mid-call: effect UNKNOWN.
             // No result is journaled; the attempt stays dangling.
@@ -5020,13 +5222,11 @@ impl Engine {
                 name: call.name.clone(),
                 reason: why.clone(),
             });
-            return Ok(Some((
-                RunStatus::Uncertain,
-                format!(
-                    "tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id}): {why}",
-                    call.name
-                ),
-            )));
+            let detail = format!(
+                "tool `{}` interrupted mid-flight, effect unknown (attempt {attempt_id}): {why}",
+                call.name
+            );
+            return Ok(Some((RunStatus::Uncertain, detail)));
         }
         let (status, text) = match result {
             Ok(out) => ("ok", out.text),

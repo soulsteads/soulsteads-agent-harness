@@ -91,11 +91,16 @@ impl Engine {
                 reason: INCONCLUSIVE_REPLY.into(),
             }
         } else {
-            if let Some(board) = goal
-                .workboard()
-                .filter(|board| board.awaiting_correction_receipt(goal_state))
-            {
-                board.observe_correction_receipt(goal_state, &self.store.records(&ctx.session_id)?);
+            if let Some(board) = goal.workboard() {
+                if let Some(team) = &ctx.goal_team {
+                    board.bind_team_submission(goal_state, team);
+                }
+                if board.awaiting_correction_receipt(goal_state) {
+                    board.observe_correction_receipt(
+                        goal_state,
+                        &self.store.records(&ctx.session_id)?,
+                    );
+                }
             }
             let mut decision = match guarded(
                 goal.check(
@@ -204,6 +209,15 @@ impl Engine {
                 finish!(RunStatus::Blocked, Some(reason), resp.content.clone());
             }
             GoalDecision::Continue { next_step } => {
+                if let Some((team, board)) = ctx.goal_team.as_mut().zip(goal.workboard_team()) {
+                    if let Err(reason) = board.select_team_correction(goal_state, team) {
+                        finish!(
+                            RunStatus::Blocked,
+                            Some(reason.into()),
+                            resp.content.clone()
+                        );
+                    }
+                }
                 if !self.policy.granted_tools.iter().any(|name| {
                     ctx.registry.get(name).is_some_and(|tool| {
                         self.policy.effective_approval(name, tool.effect()) != ApprovalMode::Deny

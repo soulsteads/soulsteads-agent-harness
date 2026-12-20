@@ -138,7 +138,15 @@ pub fn validate_config(c: &Config) -> Result<(), HarnessError> {
             "tool_output_max_bytes must be at least 8192 for bounded correlation metadata",
         ));
     }
-    if !c.mcp_servers.is_empty() || !c.skills.roots.is_empty() || c.grants_commands() {
+    let goal_team = c
+        .goal
+        .as_ref()
+        .and_then(crate::goal::GoalConfig::workboard)
+        .is_some_and(|goal| goal.delegate_group);
+    if (!c.mcp_servers.is_empty() && !goal_team)
+        || !c.skills.roots.is_empty()
+        || c.grants_commands()
+    {
         return Err(bad(
             "first surface admits file/evidence tools only; commands, MCP and skills unsupported",
         ));
@@ -232,6 +240,7 @@ impl Budget {
         records: &[Record],
         journal: &Journal,
         repaired: bool,
+        goal_team: Option<&crate::journal::goals::Binding>,
     ) -> Result<Option<Arc<Self>>, HarnessError> {
         let previous = records.iter().find_map(|r| match r {
             Record::DelegationEnvelope {
@@ -256,7 +265,16 @@ impl Budget {
             ));
         }
         let mut writer = journal.duplicate()?;
-        let deadline_ms = if let Some((pin, requests, tools, deadline)) = previous {
+        let deadline_ms = if let Some(team) = goal_team {
+            // The versioned goal binding is the single durable envelope.
+            if previous.is_some()
+                || team.max_requests != d.max_requests
+                || team.max_tools != d.max_tool_calls
+            {
+                return Err(bad("goal team has conflicting shared limits"));
+            }
+            team.deadline_ms
+        } else if let Some((pin, requests, tools, deadline)) = previous {
             if *pin != d.identity() || requests != d.max_requests || tools != d.max_tool_calls {
                 return Err(bad(
                     "existing shared envelope cannot be changed/reset on resume",
@@ -407,6 +425,17 @@ impl Budget {
             return Err(e);
         }
         Ok(true)
+    }
+
+    pub(super) fn counts(&self) -> Result<(u32, u32), HarnessError> {
+        let counts = self
+            .counts
+            .lock()
+            .map_err(|_| bad("shared budget poisoned"))?;
+        if counts.persistence_failed {
+            return Err(bad("resource persistence failed"));
+        }
+        Ok((counts.requests, counts.tools))
     }
 }
 
@@ -648,18 +677,27 @@ impl Engine {
             };
             // Box breaks the recursive Engine future type; this remains awaited
             // in the same task, not detached or automatically restarted.
-            Box::pin(child.run_inner(
-                req,
-                cancel.child_token(),
-                Some(child_session.clone()),
-                Some(budget.clone()),
-                Some(Record::ChildOf {
-                    parent_session: ctx.session_id.clone(),
-                    parent_attempt: attempt.into(),
-                    task_id: task_id.clone(),
-                }),
-                super::RunInputs::default(),
-            ))
+            Box::pin(
+                child.run_inner(
+                    req,
+                    cancel.child_token(),
+                    Some(child_session.clone()),
+                    Some(budget.clone()),
+                    Some(Record::ChildOf {
+                        parent_session: ctx.session_id.clone(),
+                        parent_attempt: attempt.into(),
+                        task_id: task_id.clone(),
+                    }),
+                    super::RunInputs {
+                        require_complete_advisory: reviewer
+                            && self
+                                .goal
+                                .as_ref()
+                                .is_some_and(|goal| goal.delegates_group()),
+                        ..super::RunInputs::default()
+                    },
+                ),
+            )
             .await
         }
         .await;
@@ -951,11 +989,10 @@ impl Engine {
         } else {
             json!({"role":"reviewer","child_status":"not_started","reason":"worker evidence incomplete/failed/uncertain, cancellation or deadline"})
         };
-        let uncertain = workers
-            .iter()
-            .chain([&reviewer])
-            .any(|w| w["effects_unknown"] == true)
-            || budget.counts.lock().map_or(true, |c| c.persistence_failed);
+        let uncertain = workers.iter().chain([&reviewer]).any(|w| {
+            w["effects_unknown"] == true
+                || (ctx.goal_team.is_some() && w["child_status"] == "uncertain")
+        }) || budget.counts.lock().map_or(true, |c| c.persistence_failed);
         let status = if uncertain {
             "uncertain"
         } else if eligible && reviewer["child_status"] == "completed" {

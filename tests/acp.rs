@@ -1983,6 +1983,130 @@ async fn retry_discovery_does_not_admit_work_on_an_empty_goal_session() {
 }
 
 #[tokio::test]
+async fn one_admission_team_hides_retry_and_explains_reconciliation_on_every_attachment() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let children = directory.path().join("children");
+    std::fs::create_dir(&children).unwrap();
+    let board = directory.path().join("soulsteads-workboard");
+    let db = directory.path().join("fixture.sqlite3");
+    // This binary cannot serve Workboard. The early refusal must precede
+    // connector startup, so running it would make the wire test fail.
+    std::fs::copy(BIN, &board).unwrap();
+    std::fs::File::create(&db).unwrap();
+    let team = format!(
+        r#"{GOAL_WITHOUT_VIEWER}
+wait_for_review = true
+delegate_group = true
+writer_mcp_server = "board"
+writer_origin = "http://127.0.0.1:1"
+artifact_paths = ["report.txt"]
+[delegation]
+enabled = true
+children_root = {children:?}
+instructions = "Write one bounded fixture contribution."
+tools = ["write_file"]
+max_requests = 8
+max_tool_calls = 6
+deadline_secs = 30
+max_output_tokens = 500
+artifacts = ["draft.txt"]
+max_nesting = 0
+[delegation.group]
+reviewer_instructions = "Read the contributions."
+max_active_children = 2
+max_starts = 3
+provider_concurrency = 1
+snapshot_max_bytes = 2048
+[[mcp_servers]]
+name = "board"
+transport = "stdio"
+command = {board:?}
+args = ["--db", {db:?}, "mcp"]
+env_pass = ["WORKBOARD_API_KEY"]
+tools = {{workboard_execute = "allow"}}
+"#
+    );
+    let goal = format!("{GOAL_WITHOUT_VIEWER}\nwait_for_review = true\n");
+    for combined in [true, false] {
+        let case = directory
+            .path()
+            .join(if combined { "team" } else { "solo" });
+        std::fs::create_dir(&case).unwrap();
+        let mut setup = Setup::new(&case, &provider.url);
+        if combined {
+            setup.tools = &["delegate_group", "write_file"];
+            setup.limits = "max_turns = 10\nmax_tool_calls = 10\ndeadline_secs = 60\ntool_output_max_bytes = 32768";
+        }
+        setup.extra_toml = if combined { &team } else { &goal };
+        let mut session = None;
+        for method in ["session/new", "session/load", "session/resume"] {
+            let mut peer = Raw::spawn(&setup);
+            peer.call(1, "initialize", json!({"protocolVersion": 1}))
+                .await;
+            let mut params = json!({"cwd": setup.workspace(), "mcpServers": []});
+            if let Some(sid) = &session {
+                params["sessionId"] = json!(sid);
+            }
+            let attached = peer.call(2, method, params).await;
+            assert!(attached["result"].is_object(), "{method}: {attached}");
+            let sid = session.get_or_insert_with(|| {
+                attached["result"]["sessionId"].as_str().unwrap().to_owned()
+            });
+            let journal = setup.session_path(sid);
+            let before = std::fs::read(&journal).unwrap();
+            peer.send(
+                &json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{
+                    "sessionId":sid, "prompt":[{"type":"text","text":"/retry"}]
+                }})
+                .to_string(),
+            )
+            .await;
+            let mut advertised = false;
+            let reply = loop {
+                let frame = peer.recv().await;
+                if frame["id"] == json!(3) {
+                    break frame;
+                }
+                if let Some(commands) = frame["params"]["update"]["availableCommands"].as_array() {
+                    advertised |= commands.iter().any(|command| command["name"] == "retry");
+                }
+            };
+            assert_eq!(advertised, !combined, "{method} discovery");
+            assert_eq!(
+                reply["error"]["code"],
+                acp::Error::invalid_request().code.value(),
+                "{reply}"
+            );
+            assert_eq!(reply["error"]["data"]["code"], "session_invalid");
+            let message = reply["error"]["message"].as_str().unwrap();
+            if combined {
+                assert!(
+                    message.starts_with("goal_team_reconciliation_required:"),
+                    "{reply}"
+                );
+                assert!(
+                    message.contains("Inspect the original group, charges, and Workboard receipts")
+                );
+            } else {
+                assert!(message.contains("no durable goal"), "{reply}");
+            }
+            assert_eq!(std::fs::read(journal).unwrap(), before);
+            assert!(provider.requests.lock().unwrap().is_empty());
+            assert!(std::fs::read_dir(&children).unwrap().next().is_none());
+            peer.stdin.take();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer.child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn goal_view_requires_exact_initial_opt_in_and_precedes_terminal_reply() {
     const CAPABILITY: &str = "soulsteads/goal-status";
     const NOTIFICATION: &str = "_soulsteads/goal-status";

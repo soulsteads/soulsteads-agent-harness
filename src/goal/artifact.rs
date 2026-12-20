@@ -1,7 +1,7 @@
 use crate::beneath::Dir;
 use crate::error::HarnessError;
 use crate::tools::{open_regular_beneath, Workspace};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -16,14 +16,14 @@ const UNREADABLE: &str =
 const CHANGED: &str = "goal_artifact_changed: the configured artifact bytes differ from the approved Workboard submission";
 const MAX_LOCAL_MANIFEST_BYTES: u64 = 64 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
     files: Vec<ArtifactFile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ArtifactFile {
     path: String,
@@ -56,6 +56,25 @@ pub(super) async fn verify(
 ) -> Result<(), &'static str> {
     let manifest: Manifest = serde_json::from_value(manifest.clone()).map_err(|_| MISSING)?;
     verify_manifest(workspace, paths, manifest, cancel).await
+}
+
+pub(super) async fn capture(
+    workspace: Arc<Workspace>,
+    paths: Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, &'static str> {
+    let cancel = cancel.child_token();
+    let _cancel_on_exit = cancel.clone().drop_guard();
+    let files = tokio::task::spawn_blocking(move || {
+        hash_files(
+            &workspace,
+            paths.into_iter().map(|path| (path, None)),
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|_| UNREADABLE)??;
+    serde_json::to_value(Manifest { version: 1, files }).map_err(|_| UNREADABLE)
 }
 
 pub enum LocalArtifactVerification {
@@ -180,11 +199,27 @@ fn verify_files(
     files: Vec<(String, String)>,
     cancel: &CancellationToken,
 ) -> Result<(), &'static str> {
-    let mut checked = Vec::with_capacity(files.len());
+    hash_files(
+        workspace,
+        files.into_iter().map(|(path, digest)| (path, Some(digest))),
+        cancel,
+    )
+    .map(|_| ())
+}
+
+fn hash_files(
+    workspace: &Workspace,
+    paths: impl Iterator<Item = (String, Option<String>)>,
+    cancel: &CancellationToken,
+) -> Result<Vec<ArtifactFile>, &'static str> {
+    let mut checked = Vec::with_capacity(paths.size_hint().0);
     let mut buf = [0; 8192];
-    for (path, expected) in files {
+    for (path, expected) in paths {
         let mut file = workspace.open_regular(&path).map_err(|_| UNREADABLE)?;
         let before = file.metadata().map_err(|_| UNREADABLE)?;
+        if expected.is_none() && before.nlink() != 1 {
+            return Err(UNREADABLE);
+        }
         let mut digest = Sha256::new();
         loop {
             if cancel.is_cancelled() {
@@ -196,13 +231,16 @@ fn verify_files(
             }
             digest.update(&buf[..count]);
         }
-        if format!("{:x}", digest.finalize()) != expected {
+        let sha256 = format!("{:x}", digest.finalize());
+        if expected.is_some_and(|expected| expected != sha256) {
             return Err(CHANGED);
         }
-        checked.push((path, before));
+        checked.push((ArtifactFile { path, sha256 }, before));
     }
-    for (path, before) in checked {
-        let file = workspace.open_regular(&path).map_err(|_| UNREADABLE)?;
+    for (artifact, before) in &checked {
+        let file = workspace
+            .open_regular(&artifact.path)
+            .map_err(|_| UNREADABLE)?;
         let after = file.metadata().map_err(|_| UNREADABLE)?;
         if (
             before.dev(),
@@ -214,7 +252,7 @@ fn verify_files(
             return Err(CHANGED);
         }
     }
-    Ok(())
+    Ok(checked.into_iter().map(|(artifact, _)| artifact).collect())
 }
 
 #[cfg(test)]

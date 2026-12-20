@@ -337,10 +337,18 @@ fn build_engine_from(
     };
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         engine::delegation::validate_paths(d, ws_path.as_deref(), home, &loaded.config_file)?;
-        if !opts.client_mcp.is_empty() || opts.mcp.is_some() {
+        let goal_team = cfg
+            .goal
+            .as_ref()
+            .and_then(goal::GoalConfig::workboard)
+            .filter(|goal| goal.delegate_group);
+        if !opts.client_mcp.is_empty() || (opts.mcp.is_some() && goal_team.is_none()) {
             return Err(error::HarnessError::Config(
                 "delegation does not admit MCP tools in this increment".into(),
             ));
+        }
+        if let Some(goal) = goal_team {
+            goal::team::validate_paths(loaded, goal, ws_path.as_deref(), home)?;
         }
     }
     // Skills: discovered from this agent's explicit roots only.
@@ -522,7 +530,18 @@ fn build_engine_from(
     if cfg.grants_a2a_wait() {
         registry.register_a2a_read(a2a::TaskTool::new(cfg, true));
     }
-    let system_pin_text = instructions::compose_system_prompt(&sources);
+    let mut system_pin_text = instructions::compose_system_prompt(&sources);
+    if let Some(goal) = cfg
+        .goal
+        .as_ref()
+        .and_then(goal::GoalConfig::workboard)
+        .filter(|goal| goal.delegate_group)
+    {
+        system_pin_text.push_str(&format!(
+            "\n\n[Harness Workboard team] Use delegate_group once for two independent scoped contributions before submitting. Only issue_get and the exact assigned epic's submission and reviewed reopen are available. For issue_submit provide key, expected_revision, summary and evidence: []; Harness attaches both native receipt digests and hashes the configured files {}. After submitting, reply so Harness can wait for the independent Workboard reviewer. Correct the existing report after a verified rejection without another group. Do not review or close your own work.\n",
+            serde_json::to_string(&goal.artifact_paths).expect("artifact paths serialize"),
+        ));
+    }
     let mut system_prompt = system_pin_text.clone();
     if let Some(set) = &skill_set {
         if !set.skills.is_empty() {
