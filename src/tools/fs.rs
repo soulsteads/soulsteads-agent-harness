@@ -35,11 +35,21 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn directory_identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.base.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    pub(crate) fn base(&self) -> &Dir {
+    pub(crate) fn open_regular(&self, path: &str) -> Result<fs::File, ToolError> {
+        open_regular_beneath(&self.base, &self.relative(path)?)
+    }
+
+    pub(super) fn base(&self) -> &Dir {
         &self.base
     }
 

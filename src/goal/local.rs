@@ -79,9 +79,9 @@ impl LocalArtifact {
     }
 
     fn inspect(&self) -> (GoalDecision, Option<String>) {
-        let path = Path::new(&self.config.artifact);
+        let path = &self.config.artifact;
         let outcome = (|| {
-            let file = crate::tools::open_regular_beneath(self.workspace.base(), path).ok()?;
+            let file = self.workspace.open_regular(path).ok()?;
             let before = file.metadata().ok()?;
             if before.nlink() != 1 || before.len() > MAX_BYTES {
                 return None;
@@ -92,7 +92,7 @@ impl LocalArtifact {
             {
                 return None;
             }
-            let current = crate::tools::open_regular_beneath(self.workspace.base(), path).ok()?;
+            let current = self.workspace.open_regular(path).ok()?;
             if !same_snapshot(&before, &current.metadata().ok()?) {
                 return None;
             }

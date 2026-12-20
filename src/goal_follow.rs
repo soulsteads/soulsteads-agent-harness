@@ -59,7 +59,7 @@ fn load_unchanged(
     Ok(loaded)
 }
 
-fn waiting_reason(status: RunStatus, reason: Option<&str>) -> bool {
+pub(super) fn waiting_reason(status: RunStatus, reason: Option<&str>) -> bool {
     status == RunStatus::Blocked
         && reason.is_some_and(|reason| {
             reason.starts_with("goal_awaiting_review:")

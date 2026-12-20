@@ -366,3 +366,47 @@ async fn can_correct_after_a_pre_write_crash_but_cannot_replace_the_reference_di
         CORRECT
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_artifact_goal_cannot_enroll_a_background_workboard_worker() {
+    let server = start(vec![ok(text_body("Checked the exact local artifact."))]).await;
+    let root = tempfile::tempdir().unwrap();
+    let (setup, config) = fixture(root.path(), &server);
+    std::fs::write(setup.workspace().join(ARTIFACT), CORRECT).unwrap();
+    let complete = invoke(&setup, &config)
+        .arg("Verify the exact local artifact.")
+        .output()
+        .await
+        .unwrap();
+    assert!(complete.status.success(), "{complete:?}");
+    let sid = String::from_utf8_lossy(&complete.stdout)
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()?
+                .get("session_id")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let path = setup.session_path(&sid);
+    let before = std::fs::read(&path).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--home",
+            setup.home().to_str().unwrap(),
+        ])
+        .args(["goal-worker", "enroll", &sid])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("requires a Workboard goal"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
