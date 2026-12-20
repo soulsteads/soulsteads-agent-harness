@@ -27,6 +27,12 @@ Give a lead agent a small patch. It can send the change to an implementer, then 
 - **Keep the important context.** Supported sessions can checkpoint the goal, changed files, verified results, and next step while keeping the original record. [See how checkpoints work](docs/OPERATIONS.md#context-checkpoints-and-usage).
 - **Decide what counts as done.** In the optional [Workboard goal workflow](docs/OPERATIONS.md#inspect-a-durable-goal), a goal can wait for independent review. On explicit resume, Harness checks the recorded result instead of taking an agent’s “done” at face value.
 
+### See a recorded goal in the browser
+
+![Desktop view of a verified Harness goal, with review evidence, remaining budget, and activity history](assets/goal-inspection-desktop.webp)
+
+This [read-only report](docs/OPERATIONS.md#inspect-a-durable-goal) shows what Harness recorded for a demo goal. Export a new snapshot to see later activity.
+
 **Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
 
 <a name="what-you-can-do"></a>
