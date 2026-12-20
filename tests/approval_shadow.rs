@@ -88,6 +88,34 @@ async fn opt_in_replays_one_eligible_denial_without_changing_approval_or_state()
     let disabled = evaluate(&s, &out.session_id, run_id).await;
     assert!(!disabled.status.success());
     assert!(decider.requests.lock().unwrap().is_empty());
+    let colliding = cfg.replace(&decider.url, &worker.url);
+    s.extra_toml = &colliding;
+    let same_port = evaluate(&s, &out.session_id, run_id).await;
+    assert!(!same_port.status.success(), "{same_port:?}");
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&same_port.stdout),
+        String::from_utf8_lossy(&same_port.stderr)
+    );
+    assert!(diagnostic.contains("separate destination"), "{diagnostic}");
+
+    // Moving the configured working provider does not let the judge reuse
+    // the original session's recorded endpoint.
+    let mut moved = Setup::new(dir.path(), &decider.url);
+    moved.extra_toml = &colliding;
+    moved.grants_extra = s.grants_extra;
+    let same_recorded = evaluate(&moved, &out.session_id, run_id).await;
+    assert!(!same_recorded.status.success(), "{same_recorded:?}");
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&same_recorded.stdout),
+        String::from_utf8_lossy(&same_recorded.stderr)
+    );
+    assert!(diagnostic.contains("separate destination"), "{diagnostic}");
+    assert_eq!(worker.requests.lock().unwrap().len(), 2);
+    assert!(decider.requests.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
     s.extra_toml = &cfg;
     let shadow = evaluate(&s, &out.session_id, run_id).await;
     assert!(

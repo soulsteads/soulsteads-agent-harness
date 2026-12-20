@@ -54,7 +54,12 @@ tool results, attachments, or conversation history. Runs with images or
 injected follow-ups are not supported. Use only a trusted local model endpoint
 that does not relay private inputs. The evaluator requires a numeric loopback
 HTTP address and does not use proxies, redirects, or the working model as a
-fallback.
+fallback. Use a separate local judge service on its own port. The evaluator
+rejects the configured working provider's loopback port (including localhost
+aliases) and an exact match to the provider endpoint recorded in the session.
+These checks do not identify network aliases, shared processes, or the
+judge's upstream behavior. The operator is responsible for using a separate
+trusted local service that will not relay or retain private input.
 
 The JSON report contains the original approval source and decision alongside
 `would_approve`, `uncertain`, `high_risk`, or a bounded skip/failure status.
@@ -354,8 +359,9 @@ stream succeeds, so incomplete attempts are not shown as part of the answer.
 An additional request can incur provider charges even when the failed stream
 reported no usage. Recovery is off by default and does not apply to shared
 delegation budgets, runs with `max_session_tokens`, completion checks, HTTP
-status failures, or malformed stream frames. The JSONL `provider_stream_retry`
-event names the failed request ordinal and stage.
+status failures, malformed stream frames, or refusals already reported by the
+provider. The JSONL `provider_stream_retry` event names the failed request
+ordinal and stage.
 
 `provider.max_tokens` requests a per-response generation limit from the
 provider. Actual usage and spend depend on the provider. The local threshold

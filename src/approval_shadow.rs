@@ -39,19 +39,17 @@ pub struct ShadowConfig {
 }
 
 impl ShadowConfig {
+    fn destination(&self) -> Option<SocketAddr> {
+        let address = self.base_url.strip_prefix("http://")?.strip_suffix("/v1")?;
+        let socket = address.parse::<SocketAddr>().ok()?;
+        (socket.ip().is_loopback() && socket.port() != 0 && address == socket.to_string())
+            .then_some(socket)
+    }
+
     fn validate(&self) -> Result<(), HarnessError> {
         let invalid = |msg: &str| HarnessError::Config(format!("hooks.approval_shadow: {msg}"));
         let Mode::Shadow = self.mode;
-        let address = self
-            .base_url
-            .strip_prefix("http://")
-            .and_then(|v| v.strip_suffix("/v1"));
-        if !address
-            .and_then(|v| v.parse::<SocketAddr>().ok())
-            .is_some_and(|a| {
-                a.ip().is_loopback() && a.port() != 0 && address == Some(a.to_string().as_str())
-            })
-        {
+        if self.destination().is_none() {
             return Err(invalid(
                 "base_url must be http://<numeric loopback address>:<port>/v1",
             ));
@@ -355,12 +353,45 @@ pub async fn evaluate(
     let task = task
         .filter(|_| started && finished)
         .ok_or_else(|| invalid_run("no finished run with that ID and recorded task"))?;
+    let judge = cfg
+        .destination()
+        .expect("validated numeric judge destination");
+    let working_url = config
+        .provider
+        .resolve_base_url()
+        .ok()
+        .and_then(|value| reqwest::Url::parse(&value).ok())
+        .ok_or_else(|| {
+            HarnessError::Config(
+                "approval shadow cannot determine the working provider destination".into(),
+            )
+        })?;
+    let working_loopback = working_url.host_str().is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_loopback(),
+                std::net::IpAddr::V6(ip) => {
+                    ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            })
+    });
+    if working_loopback && working_url.port_or_known_default() == Some(judge.port()) {
+        return Err(working_destination());
+    }
     let provider = OpenAiCompat::direct(&ProviderConfig {
         base_url: Some(cfg.base_url.clone()),
         model: Some(cfg.model.clone()),
         temperature: Some(0.0),
         ..Default::default()
     })?;
+    if matches!(
+        records.first(),
+        Some(Record::SessionStarted { endpoint_sha256, .. })
+            if endpoint_sha256 == &provider.endpoint_id()
+    ) {
+        return Err(working_destination());
+    }
     let eligible = samples.len();
     let mut results = Vec::new();
     for (attempt_id, call, decision, source) in samples.into_iter().take(MAX_SAMPLES) {
@@ -388,6 +419,12 @@ pub async fn evaluate(
     })
 }
 
+fn working_destination() -> HarnessError {
+    HarnessError::Config(
+        "approval shadow requires a separate destination from the working provider".into(),
+    )
+}
+
 async fn recommend(
     provider: &OpenAiCompat,
     policy: &str,
@@ -396,6 +433,7 @@ async fn recommend(
     path: &str,
 ) -> Outcome {
     let request = ModelRequest {
+        reasoning_effort: None,
         messages: vec![
             Message::System {
                 content: format!("{INSTRUCTIONS}\nOperator policy:\n{policy}"),

@@ -23,7 +23,7 @@ use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
 use crate::journal::{ContextLimit, Journal, Record, SessionIdentity, SessionState, SessionStore};
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
-use crate::provider::{Message, ModelRequest, Provider, ToolCall};
+use crate::provider::{Message, ModelRequest, ModelResponse, Provider, ToolCall};
 use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
 use serde::Serialize;
 use serde_json::Value;
@@ -34,6 +34,46 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+fn response_withheld_reason(response: &ModelResponse) -> String {
+    if response.finish_reason.as_deref() == Some("content_filter") {
+        "finish_reason=content_filter: the provider withheld output".into()
+    } else {
+        "response_refusal: the provider withheld output".into()
+    }
+}
+
+fn failed_usage_record(
+    error: &HarnessError,
+    run_id: &str,
+    ordinal: u32,
+    check_id: Option<&str>,
+) -> Option<Record> {
+    let usage = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts.usage.as_ref()?,
+        _ => return None,
+    };
+    let served_model = match error {
+        HarnessError::Provider {
+            facts: Some(facts), ..
+        } => facts
+            .served_model
+            .as_deref()
+            .and_then(|m| crate::provider::safe_served_model(m, None)),
+        _ => None,
+    };
+    Some(Record::ModelUsage {
+        run_id: run_id.to_string(),
+        ordinal,
+        check_id: check_id.map(str::to_string),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        details: usage.details,
+        served_model,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,6 +166,8 @@ struct RunInputs {
     skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// Foreground follow-through may resume only this exact waiting goal.
+    waiting_goal: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1045,6 +1087,7 @@ impl Engine {
                 images: vec![],
                 skill: Some(skill),
                 deadline: Some(deadline),
+                ..RunInputs::default()
             },
         )
         .await
@@ -1132,6 +1175,55 @@ impl Engine {
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    /// The foreground follower admits only these scoped local file tools.
+    pub const FOREGROUND_GOAL_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+    ];
+
+    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Its disposition and identity are checked under the session writer lock.
+    pub async fn follow_waiting_goal(
+        &self,
+        session: String,
+        goal_id: String,
+        task: Option<String>,
+        foreground_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // Engine construction can add effective grants (e.g. skill tools)
+        // outside grants.tools. Refuse instead of changing the pinned grants
+        // or offering those tools during a foreground continuation.
+        if self
+            .policy
+            .granted_tools
+            .iter()
+            .any(|tool| !Self::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(HarnessError::Config(
+                "goal-follow requires only scoped local file tools in the effective tool policy"
+                    .into(),
+            ));
+        }
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: task.unwrap_or_else(|| "The fresh Workboard check below confirmed that the original goal can make progress. Take the next authorized action from the original task for the verified issue below. Do not just restate the task. Keep the existing tool and approval limits.".into()),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs { waiting_goal: Some(goal_id), deadline: Some(foreground_deadline), ..RunInputs::default() },
+        ).await
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1257,6 +1349,7 @@ impl Engine {
             images,
             skill,
             deadline,
+            waiting_goal,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1337,6 +1430,26 @@ impl Engine {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
         let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
+        if let Some(expected) = waiting_goal.as_deref() {
+            if !goal_progress.as_ref().is_some_and(|goal| {
+                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal identity or waiting disposition changed; no turn admitted"
+                        .into(),
+                ));
+            }
+            if !self.policy.granted_tools.iter().any(|name| {
+                self.registry.get(name).is_some_and(|tool| {
+                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                })
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal has no available allowed tool; no turn admitted".into(),
+                ));
+            }
+        }
+
         let mut goal_state = records
             .iter()
             .rev()
@@ -1564,17 +1677,42 @@ impl Engine {
         }
 
         if resumed {
-            if let Some(waiting) = durable_goal::preflight(
+            let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
+            let preflight = durable_goal::preflight(
                 self,
                 &mut ctx,
                 &state,
                 &mut goal_state,
                 &mut req.task,
-                &cancel,
-                deadline,
+                durable_goal::PreflightControl {
+                    cancel: &cancel,
+                    deadline,
+                    foreground_follow: foreground_task_len.is_some(),
+                },
             )
-            .await?
-            {
+            .await?;
+            let preflight = match (preflight, foreground_task_len) {
+                (None, Some(len)) => {
+                    // Frame the validated scope before the operator's pre-armed
+                    // instruction. This is still one admitted, budgeted request.
+                    let verified_scope = req.task.split_off(len);
+                    req.task = format!(
+                        "{}\n\n[Operator continuation within the verified scope]\n{}",
+                        verified_scope.trim(),
+                        req.task
+                    );
+                    // Until admission, a signal or deadline stops only the follow.
+                    pre_check(&cancel, deadline).map(|stop| {
+                        durable_goal::not_admitted(
+                            &session_id,
+                            stop_status(stop),
+                            stop_reason(stop),
+                        )
+                    })
+                }
+                (outcome, _) => outcome,
+            };
+            if let Some(waiting) = preflight {
                 if let Some(goal) = &ctx.goal_progress {
                     ctx.emit(Event::GoalStatus {
                         goal_id: goal.binding.goal_id.clone(),
@@ -1597,6 +1735,9 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if waiting_goal.is_some() {
+            durable_goal::transition(&mut ctx, GoalDisposition::Runnable)?;
+        }
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
@@ -1666,12 +1807,16 @@ impl Engine {
         let tool_defs = ctx.registry.callback_defs_for(&granted);
         let mut turns = 0u32;
         let mut used = 0u32;
+        let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
         // A failed stream can consume unreported tokens. Do not retry it in
         // sessions with a token ceiling or in a shared delegation budget.
         let stream_recovery = limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
-            && self.provider.capabilities().streaming;
+            && self.provider.capabilities().streaming
+            // Do not replay a possibly billed reasoning request or spend
+            // the same adaptive escalation twice on interrupted transport.
+            && self.provider.reasoning_policy().is_none();
         let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
@@ -1820,7 +1965,9 @@ impl Engine {
                             .filter(|def| !ctx.registry.is_deferred(&def.name) || selected.contains(&def.name))
                             .cloned().collect();
                         offered = offered_defs.iter().map(|def| def.name.clone()).collect();
+                        let requested_reasoning = reasoning.take_request();
                         let mreq = ModelRequest {
+                            reasoning_effort: requested_reasoning.map(|(effort, _)| effort),
                             max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                             messages,
                             tools: offered_defs,
@@ -1860,6 +2007,8 @@ impl Engine {
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
+                                requested_reasoning_effort: mreq.reasoning_effort,
+                                reasoning_effort_reason: requested_reasoning.map(|(_, reason)| reason),
                                 messages: mreq.messages.len(),
                                 tools: mreq.tools.len(),
                             });
@@ -1942,12 +2091,66 @@ impl Engine {
                                             }
                                         }
                                     }
+                                if let Some(usage_record) = failed_usage_record(&e, &run_id, ordinal, None) {
+                                    if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                                        if owned_child {
+                                            let response = Event::ModelResponse {
+                                                turn: turns,
+                                                content_bytes: 0,
+                                                tool_calls: 0,
+                                                finish_reason: None,
+                                                served_model: match &usage_record {
+                                                    Record::ModelUsage { served_model, .. } => served_model.clone(),
+                                                    _ => None,
+                                                },
+                                                prompt_tokens: match &usage_record {
+                                                    Record::ModelUsage { prompt_tokens, .. } => *prompt_tokens,
+                                                    _ => None,
+                                                },
+                                                completion_tokens: match &usage_record {
+                                                    Record::ModelUsage { completion_tokens, .. } => *completion_tokens,
+                                                    _ => None,
+                                                },
+                                            };
+                                            budget.append_response(slot, &Record::ChildModelResponse {
+                                                session_id: ctx.session_id.clone(),
+                                                response: serde_json::to_value(&response)
+                                                    .map_err(|e| HarnessError::Journal(e.to_string()))?,
+                                            })?;
+                                            ctx.journal.append(&usage_record)?;
+                                        } else {
+                                            budget.append_response(slot, &usage_record)?;
+                                        }
+                                    } else {
+                                        ctx.journal.append(&usage_record)?;
+                                    }
+                                    if let Record::ModelUsage { prompt_tokens, completion_tokens, served_model, .. } = &usage_record {
+                                        ctx.emit(Event::ModelResponse {
+                                            turn: turns, content_bytes: 0, tool_calls: 0,
+                                            finish_reason: Some(if e.to_string().contains("finish_reason=content_filter") { "content_filter" } else { "refusal" }.into()),
+                                            served_model: served_model.clone(),
+                                            prompt_tokens: *prompt_tokens,
+                                            completion_tokens: *completion_tokens,
+                                        });
+                                    }
+                                    ctx.usage.record_response(&usage_record);
+                                }
                                     drop(slot);
                                     ctx.emit(Event::Error {
                                         code: e.code().into(),
                                         message: e.to_string(),
                                     });
                                     self.record_provider_failure(&mut ctx, &e, ordinal, None);
+                                    if self.goal.is_some() && matches!(
+                                        &e,
+                                        HarnessError::Provider {
+                                            kind: "response_refusal", facts: Some(facts), ..
+                                        } if facts.stage == "response_validation"
+                                    ) {
+                                        break 'run self.finish_withheld_goal(
+                                            &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                        ).await?;
+                                    }
                                     break 'run self.finish(
                                         &mut ctx,
                                         &run_id,
@@ -1961,7 +2164,7 @@ impl Engine {
                                 }
                                 Ok(Ok(r)) => {
                                     let text = buffered_text.into_inner().unwrap();
-                                    if !text.is_empty() {
+                                    if !text.is_empty() && !matches!(r.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
                                         ctx.emit(Event::AssistantDelta { text });
                                     }
                                     break (r, ordinal);
@@ -2006,6 +2209,16 @@ impl Engine {
                         }
                         drop(slot);
                         ctx.usage.record_response(&usage_record);
+                        if matches!(resp.finish_reason.as_deref(), Some("content_filter" | "refusal")) {
+                            if self.goal.is_some() {
+                                break 'run self.finish_withheld_goal(
+                                    &mut ctx, &run_id, turns, used, &cancel, deadline,
+                                ).await?;
+                            }
+                            let reason = response_withheld_reason(&resp);
+                            break 'run self.finish(&mut ctx, &run_id, RunStatus::Failed,
+                                Some(reason), None, turns, used, None).await?;
+                        }
                         let mut seen = BTreeSet::new();
                         if let Some(pos) = resp
                             .tool_calls
@@ -2095,9 +2308,6 @@ impl Engine {
                                 Some("length") => {
                                     Some("finish_reason=length: output may be truncated".to_string())
                                 }
-                                Some("content_filter") => {
-                                    Some("finish_reason=content_filter: the provider withheld output".into())
-                                }
                                 _ => None,
                             };
                             if let Some(goal) = &self.goal {
@@ -2151,6 +2361,13 @@ impl Engine {
                                     break 'run o;
                                 }
                                 StopFlow::Continue => {
+                                    // A checker can misread a denial as unfinished work.
+                                    // Never increase effort to push past an authorization boundary.
+                                    if !ctx.transcript.iter().chain(&ctx.check_transcript).any(|entry| {
+                                        matches!(entry, Entry::Result { status, .. } if status == "denied")
+                                    }) {
+                                        reasoning.continue_after_check();
+                                    }
                                     driver.continue_after_stop(resp)?;
                                     continue 'run;
                                 }
@@ -3079,6 +3296,7 @@ impl Engine {
                 }
             }
             let mreq = ModelRequest {
+                reasoning_effort: None,
                 max_output_tokens: ctx.budget.as_ref().map(|b| b.max_output_tokens),
                 messages,
                 tools: if answer_only { vec![] } else { defs.clone() },
@@ -3147,8 +3365,18 @@ impl Engine {
             {
                 Err(s) => return Ok(Investigated::Stopped(s)),
                 Ok(Err(e)) => {
-                    let check = ctx.check_id.clone();
-                    self.record_provider_failure_req(ctx, &e, ordinal, check.as_deref(), false);
+                    let check = Some(check_id);
+                    if let Some(usage_record) =
+                        failed_usage_record(&e, run_id, ordinal, Some(check_id))
+                    {
+                        if let (Some(budget), Some(slot)) = (&budget, &mut slot) {
+                            budget.append_response(slot, &usage_record)?;
+                        } else {
+                            ctx.journal.append(&usage_record)?;
+                        }
+                        ctx.usage.record_response(&usage_record);
+                    }
+                    self.record_provider_failure_req(ctx, &e, ordinal, check, false);
                     return Ok(Investigated::ModelError(e));
                 }
                 Ok(Ok(r)) => r,
@@ -3171,6 +3399,12 @@ impl Engine {
             }
             drop(slot);
             ctx.usage.record_response(&usage_record);
+            if matches!(
+                resp.finish_reason.as_deref(),
+                Some("content_filter" | "refusal")
+            ) {
+                return Ok(Investigated::Refused(response_withheld_reason(&resp)));
+            }
             if require_tool_call && resp.tool_calls.is_empty() {
                 return Ok(Investigated::Refused(
                     "require_checker_evidence: provider/model returned no tool call despite tool_choice=required; no current checker evidence; failing closed".into(),
