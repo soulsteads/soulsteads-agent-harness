@@ -16,11 +16,15 @@
 mod client;
 mod receipts;
 mod reconcile;
+pub(crate) use client::reconcile_configured_task;
+pub(crate) use client::valid_task_state;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{
     SendTool, TaskTool, GET_TOOL, MIN_SEND_OUTPUT, MIN_TASK_OUTPUT, SEND_TOOL, WAIT_TOOL,
 };
 pub use receipts::inspect as inspect_send_receipts;
+pub(crate) use receipts::reconciliation as select_reconciliation;
+pub(crate) use reconcile::authorize as authorize_reconciliation;
 pub use reconcile::{reconcile_peer_task, ReconciledTask};
 
 use crate::config::Loaded;

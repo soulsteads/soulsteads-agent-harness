@@ -770,6 +770,19 @@ fn deny_mode() -> crate::policy::ApprovalMode {
     crate::policy::ApprovalMode::Deny
 }
 
+/// An operator-selected encrypted OAuth slot. This type contains paths and
+/// names only; credential values are never TOML inputs.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthSlotConfig {
+    pub home: PathBuf,
+    pub pins: PathBuf,
+    pub key_file: PathBuf,
+    pub issuer_credential: PathBuf,
+    pub slot: String,
+    pub tool: String,
+}
+
 /// One operator-configured (or ACP-client-supplied) MCP server.
 ///
 /// A stdio server is an arbitrary subprocess run with the operator's OS
@@ -805,6 +818,7 @@ pub struct McpServerConfig {
     /// trusted for this server (the platform roots are not consulted). There is
     /// no option to accept invalid certificates.
     pub ca_file: Option<PathBuf>,
+    pub oauth_slot: Option<McpOAuthSlotConfig>,
     /// Mode for server tools not listed in `tools`. Default `deny` (fail
     /// closed): such tools are not even shown to the model.
     #[serde(default = "deny_mode")]
@@ -842,6 +856,24 @@ impl McpServerConfig {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             return Err(bad("name must be 1-24 chars of [a-z0-9-]".into()));
+        }
+        if let Some(oauth) = &self.oauth_slot {
+            use crate::policy::ApprovalMode;
+            if self.source != McpSource::Operator
+                || self.transport != McpTransport::Http
+                || self.ca_file.is_none()
+                || self.header_name.is_some()
+                || self.header_value_env.is_some()
+                || self.skills
+                || self.default_approval != ApprovalMode::Deny
+                || self.tools.len() != 1
+                || !matches!(
+                    self.tools.get(&oauth.tool),
+                    Some(ApprovalMode::Ask | ApprovalMode::Allow)
+                )
+            {
+                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
+            }
         }
         match self.transport {
             McpTransport::Stdio => {
@@ -949,6 +981,9 @@ impl McpServerConfig {
         // The path (not the file's contents) is what is pinned.
         if let Some(ca) = &self.ca_file {
             canon["ca_file"] = serde_json::json!(ca);
+        }
+        if let Some(oauth) = &self.oauth_slot {
+            canon["oauth_slot"] = serde_json::json!(oauth);
         }
         let h = Sha256::digest(canon.to_string().as_bytes());
         let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
@@ -1321,6 +1356,23 @@ impl Config {
                 config.mcp_servers.push(crate::plugins::resolve(home, pin)?);
             }
         }
+        if config
+            .mcp_servers
+            .iter()
+            .any(|mcp| mcp.oauth_slot.is_some())
+        {
+            if config.mcp_servers.len() != 1
+                || config.grants.workspace.is_some()
+                || !config.grants.tools.is_empty()
+                || !config.skills.roots.is_empty()
+                || config.trusted_launch.is_some()
+                || config.a2a.enabled
+                || !config.a2a_peers.is_empty()
+                || config.delegation.is_some()
+            {
+                return Err(HarnessError::Config("OAuth session qualification requires one operator server and no workspace, local tools, skills or trusted launch".into()));
+            }
+        }
         config.validate()?;
         Ok(Loaded {
             config,
@@ -1344,6 +1396,14 @@ impl Config {
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
+            if let Some(alias) = &goal.independent_reviewer {
+                if !self.a2a_peers.contains_key(alias)
+                    || !self.grants_a2a_send()
+                    || !self.grants_a2a_get()
+                {
+                    return Err(HarnessError::Config("goal.independent_reviewer must name a configured A2A peer with a2a_send and a2a_get_task granted".into()));
+                }
+            }
             if self
                 .hooks
                 .before_stop

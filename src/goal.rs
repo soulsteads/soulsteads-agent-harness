@@ -25,6 +25,8 @@ pub struct WorkboardGoalConfig {
     pub epic: String,
     pub created_at: i64,
     pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_reviewer: Option<String>,
 }
 
 fn safe_id(s: &str) -> bool {

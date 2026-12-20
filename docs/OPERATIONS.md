@@ -234,6 +234,46 @@ request, tool and time limits. Start with this file:
 See the [recorded qualification results](QUALIFICATION.md) for installed
 local-model runs and their limits.
 
+### Checkpoint local file contents
+
+Use a checkpoint before a turn when you want the option to restore a few
+specific files afterward. This is separate from conversation history. It does
+not start an agent, change Git history, or undo remote effects such as a pushed
+commit, an API call, or a sent message.
+
+```bash
+soulsteads-harness workspace-checkpoint create --workspace ./project --path src/main.rs
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID --apply-plan PLAN_TOKEN
+```
+
+The first command prints a checkpoint ID. The second is a read-only preview that
+lists exactly which files would change, with before/after sizes and SHA-256
+digests. Apply only after reviewing that plan. The token is tied to the
+checkpoint and the current workspace state. The command is not exposed as a
+Harness agent tool or provider operation. The plan token guards against stale
+previews; it does not isolate processes that already run with your OS access.
+
+The workspace must be separate from the Harness home and quiet during preview
+and apply: stop agents, editors that autosave, and other writers first. The
+checkpoint covers up to 32 existing, singly linked regular files (4 MiB total).
+It does not create or delete workspace files, follow symlinks within the
+workspace, snapshot Git metadata, change modes, or rewind any other effects.
+It refuses workspace replacement or unrelated file/directory changes after
+capture. Dirty files outside the selected paths may already exist at capture
+and will not be touched. Workspaces with symlinks, special files, cross-filesystem mounts, or
+more than 8,192 inspected entries are refused. Do not use a workspace with
+same-filesystem bind mounts; those are not detected by this version.
+
+Checkpoint contents and pre-restore bytes are private files under
+`$SOULSTEADS_HARNESS_HOME/workspace-checkpoints/` (or the default Harness home).
+Treat them as sensitive. An interrupted or failed restore is not automatically
+rolled back. Its `restore-*.json` file lists every affected path and holds the
+pre-restore bytes (arrays of byte values); compare each current hash to the
+listed hashes before recovering anything. A separate outcome file marks a
+completed or failed/possibly partial apply; its absence means the outcome is
+unknown. Multiple file writes are not one atomic filesystem transaction.
+
 ## Context, checkpoints and usage
 
 `limits.max_turns = 0` opts out of the per-run model turn ceiling; the
@@ -480,42 +520,149 @@ Cancellation does not undo completed effects. An interrupted tool may still
 have an unknown result; inspect it before acknowledging or retrying it.
 ACP clients can continue to use the existing `session/cancel` notification.
 
-## Checkpoint local file contents
+## Check a pinned MCP server's OAuth metadata
 
-Use a checkpoint before a turn when you want the option to restore a few
-specific files afterward. This is separate from conversation history. It does
-not start an agent, change Git history, or undo remote effects such as a pushed
-commit, an API call, or a sent message.
+Use `soulsteads-harness mcp-oauth-qualify --pins ./mcp-oauth-pins.toml` to
+check whether a server advertises OAuth endpoints that match URLs you already
+trust. The default check does not sign in, acquire or revoke tokens, check an
+account, or enable tools. Existing stdio and static-header authentication are unchanged.
 
-```bash
-soulsteads-harness workspace-checkpoint create --workspace ./project --path src/main.rs
-soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID
-soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID --apply-plan PLAN_TOKEN
+Fill in the exact URLs supplied by your server operator, not values copied
+blindly from an HTTP redirect or returned by an unknown server:
+
+```toml
+resource = "https://mcp.example.com/mcp"
+resource_metadata = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+issuer = "https://login.example.com/"
+issuer_metadata = "https://login.example.com/.well-known/oauth-authorization-server"
+authorization_endpoint = "https://login.example.com/authorize"
+token_endpoint = "https://login.example.com/token"
+revocation_endpoint = "https://login.example.com/revoke"
+scopes = ["files:read"]
 ```
 
-The first command prints a checkpoint ID. The second is a read-only preview that
-lists exactly which files would change, with before/after sizes and SHA-256
-digests. Apply only after reviewing that plan. The token is tied to the
-checkpoint and the current workspace state. The command is not exposed as a
-Harness agent tool or provider operation. The plan token guards against stale
-previews; it does not isolate processes that already run with your OS access.
+The check uses HTTPS GET for the two pinned metadata URLs only. It verifies
+the exact resource, issuer, and explicitly advertised scopes, and requires authorization code with
+S256 PKCE and refresh, and refuses changed origins or endpoints, redirects,
+and invalid TLS. For an internal CA, pass `--ca-file` with the CA PEM trusted
+for both origins. This is a narrow operator preflight, not general MCP OAuth
+discovery or conformance. Credential handling below is explicitly opt-in and
+does not change authentication for ordinary model sessions.
 
-The workspace must be separate from the Harness home and quiet during preview
-and apply: stop agents, editors that autosave, and other writers first. The
-checkpoint covers up to 32 existing, singly linked regular files (4 MiB total).
-It does not create or delete workspace files, follow symlinks within the
-workspace, snapshot Git metadata, change modes, or rewind any other effects.
-It refuses workspace replacement or unrelated file/directory changes after
-capture. Dirty files outside the selected paths may already exist at capture
-and will not be touched. Workspaces with symlinks, special files, cross-filesystem mounts, or
-more than 8,192 inspected entries are refused. Do not use a workspace with
-same-filesystem bind mounts; those are not detected by this version.
+### Check the binding of an already-issued token
 
-Checkpoint contents and pre-restore bytes are private files under
-`$SOULSTEADS_HARNESS_HOME/workspace-checkpoints/` (or the default Harness home).
-Treat them as sensitive. An interrupted or failed restore is not automatically
-rolled back. Its `restore-*.json` file lists every affected path and holds the
-pre-restore bytes (arrays of byte values); compare each current hash to the
-listed hashes before recovering anything. A separate outcome file marks a
-completed or failed/possibly partial apply; its absence means the outcome is
-unknown. Multiple file writes are not one atomic filesystem transaction.
+For issuers that let your client use a dedicated OAuth token introspection
+credential, the same preflight can verify one existing access token. Add pins
+for the exact issuer endpoint, OAuth client ID, and the account's stable
+issuer-assigned subject (not a username):
+
+```toml
+[introspection]
+endpoint = "https://login.example.com/introspect"
+client_id = "your-pre-registered-client-id"
+subject = "the-issuer-assigned-account-subject"
+```
+
+Pass `--access-token-file ./access-token --introspection-bearer-file ./checker-token`
+along with `--pins`. Use separate owner-only files containing one raw token
+each; do not put credential values in the TOML or on the command line. The
+only request in this mode that carries credentials is a POST to the exact introspection
+endpoint already advertised by the pinned issuer. It refuses redirects and
+requires an active Bearer token with exact issuer, single audience, client,
+account subject, scope set, and a valid expiry. The report contains booleans,
+not claims or token values. It checks current binding only, does not store
+credentials or enable any MCP tools, and cannot sign in, exchange authorization
+codes, refresh, or revoke credentials.
+
+### Qualify one operator-authorized public-client exchange
+
+With the same pins and a dedicated introspection credential, run
+`mcp-oauth-qualify --pins ./mcp-oauth-pins.toml --authorize --introspection-bearer-file ./checker-token`.
+Open the pinned issuer link shown by the command yourself. The issuer must
+support pre-registered public clients, a [loopback redirect](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)
+with a dynamic port and path `/oauth/callback`, and [issuer identification](https://www.rfc-editor.org/rfc/rfc9207.html)
+in the callback.
+Do not share screenshots or logs of the in-progress authorization link.
+
+The command reserves a local IPv4 loopback port for one callback. It requires
+the exact callback host, path, state and issuer, sends an S256 authorization
+code exchange to the pinned HTTPS token endpoint without redirects, and
+introspects the result for the exact pinned account, client, resource and
+scopes. Result JSON reports only verification flags; it does not print the
+authorization code or any access or refresh token. The tokens are not saved
+or installed into MCP. This remains a one-shot qualification; normal MCP
+connections still use the existing credentials and grant model.
+
+### Use one encrypted credential slot
+
+The operator CLI can explicitly enroll, refresh, revoke, or check one pinned
+MCP resource. It does not install OAuth into model sessions, start automatic
+refresh, or change which tools normal runs can use.
+
+- Create a separate owner-only file containing 32 raw random bytes, for example
+  `(umask 077; set -C; openssl rand 32 > ./vault.key)`. Keep the key separate from
+  the Harness home. Losing it means the slot cannot be decrypted.
+- Add an optional top-level `probe_tool = "fixture_read"` next to `resource`
+  only if you intentionally grant this exact empty-input tool for a probe.
+  The server must annotate it as read-only and closed-world. The annotation
+  is a claim by the server, not a sandbox; use only a trusted fixture.
+- Pass the same `--pins`, `--ca-file`, `--introspection-bearer-file`,
+  `--credential-slot NAME` and `--vault-key-file ./vault.key` on each invocation.
+  Use `--credential-action enroll` for one manually mediated sign-in, then
+  `refresh`, `revoke`, or `probe --probe-tool fixture_read` as needed.
+
+The slot is authenticated and encrypted under the Harness home. Its binding
+includes the exact pins and CA bundle bytes and the slot name. An encrypted
+record never appears in session history or exports. Treat the key, separate
+issuer credential, and authorized user account as sensitive; processes with
+your privileges are not isolated by the vault. The probe rechecks attestation
+after tool discovery and before sending an empty-argument call, does not
+record tool output, and is never retried automatically.
+
+Refresh and revocation remove the local active slot before sending a request.
+An uncertain response, failed verification, or interruption does not restore
+the previous credential; review issuer account state and re-enroll if needed.
+Successful refresh requires both tokens to rotate and verifies the new access
+token's complete binding. Revocation requests both token revocations and
+reports success only if the pinned endpoint accepts both. If the key or local
+state is lost, use the issuer's own controls to revoke credentials.
+
+### Use the pinned read-only tool in a normal agent session
+
+A standalone agent can opt into one OAuth-backed MCP server; this does not
+turn OAuth credentials into permission to use tools. Independently list the
+one pinned tool with `allow` or `ask`, and leave the default as `deny`:
+
+```toml
+[[mcp_servers]]
+name = "protected"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+ca_file = "./service-ca.pem"
+default_approval = "deny"
+tools = { fixture_read = "ask" }
+
+[mcp_servers.oauth_slot]
+home = "./harness-home"
+pins = "./mcp-oauth-pins.toml"
+key_file = "./vault.key"
+issuer_credential = "./checker-token"
+slot = "test"
+tool = "fixture_read"
+```
+
+This narrow mode permits one operator server and no local workspace, file or
+shell tools, client-supplied MCP servers, or skills. The resource and tool must
+match the encrypted pins. The tool must declare a closed-world, read-only
+schema that allows no arguments. Before dispatch, Harness rechecks the exact
+tool schema and re-attests the same token under the slot lock. The SDK
+transport sends credentials only while that authorization is live. It does
+not open an authenticated background stream or send remote session teardown.
+
+After a refresh, reconnect to resume. The existing session pins issuer,
+resource, client, account, scopes, and trust rather than the token, so
+ordinary rotation preserves the grant. Re-enrolling the same slot under a
+different authority is a grant change, not ordinary rotation. Authorization
+never widens tool grants. Credential values
+are not added to prompts or tool arguments; a direct credential reflection in
+the server response is refused rather than replayed to the model.

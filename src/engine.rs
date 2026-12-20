@@ -10,6 +10,7 @@ mod compaction;
 pub mod delegation;
 mod durable_goal;
 mod goal_boundary;
+pub(crate) mod goal_reviewer;
 use crate::journal::goals::{
     Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
 };
@@ -163,6 +164,7 @@ pub struct Engine {
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
     pub goal: Option<crate::goal::WorkboardGoal>,
+    pub(crate) goal_reviewer: Option<goal_reviewer::Reviewer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3416,6 +3418,7 @@ impl Engine {
                     if reason.as_deref().is_some_and(|s| {
                         s.starts_with("goal_awaiting_review")
                             || s.starts_with("goal_no_actionable_work")
+                            || s.starts_with("goal_reviewer_pending")
                     }) =>
                 {
                     GoalDisposition::Waiting
@@ -3732,6 +3735,15 @@ impl Engine {
             self.append_result(ctx, messages, &cr, status, &text, false)?;
             return Ok(None);
         }
+        if let Some(reason) = goal_reviewer::send_denial(self, ctx, &call.name, &args) {
+            ctx.emit(Event::ToolDenied {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                reason: reason.clone(),
+            });
+            self.append_result(ctx, messages, &cr, "denied", &reason, false)?;
+            return Ok(None);
+        }
         // ---- approval: decided and journaled BEFORE the attempt/effect ----
         if mode != ApprovalMode::Allow {
             let (decision, source, reason): (&str, String, Option<String>) = match mode {
@@ -3844,6 +3856,7 @@ impl Engine {
             effect: effect.into(),
             check_id: chk.clone(),
         })?;
+        goal_reviewer::dispatch(self, ctx, &call.name, run_id, attempt_id)?;
         ctx.emit(Event::ToolAttempt {
             attempt_id: attempt_id.into(),
             call_id: call.id.clone(),
