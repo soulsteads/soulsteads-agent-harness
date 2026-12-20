@@ -5,7 +5,7 @@
 //! response into Strands events.  Tool callbacks similarly block until the
 //! owner has executed (or denied) the corresponding Harness call.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use ::strands::context_manager::ContextManagerStrategy;
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::HarnessError;
-use crate::provider::{ModelResponse, ToolCall, ToolDef};
+use crate::provider::{ModelResponse, ToolCall};
 
 const FALLBACK_TOOL: &str = "__harness_unsupported_tool";
 
@@ -179,7 +179,7 @@ impl Driver {
 }
 
 pub(crate) async fn drive<T>(
-    tools: Vec<ToolDef>,
+    tools: &BTreeSet<String>,
     owner: impl AsyncFnOnce(Driver) -> T,
 ) -> Result<T, HarnessError> {
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -190,19 +190,17 @@ pub(crate) async fn drive<T>(
             .enumerate()
             // Strands treats '-' and '_' as equivalent in registry names;
             // Harness (including MCP discovery and policy) does not.
-            .map(|(i, t)| (t.name.clone(), format!("harness_tool_{i}")))
+            .map(|(i, name)| (name.clone(), format!("harness_tool_{i}")))
             .collect(),
     );
     let fallback_calls = Arc::new(Mutex::new(HashMap::new()));
     let model = BridgeModel::new(sender.clone(), names.clone(), fallback_calls.clone());
     let mut sdk_tools = Vec::with_capacity(tools.len() + 1);
-    for tool in tools {
-        let alias = names[&tool.name].clone();
+    for name in tools {
+        let alias = names[name].clone();
         sdk_tools.push(callback_tool(
             alias,
-            tool.name,
-            tool.description,
-            tool.parameters,
+            name.clone(),
             sender.clone(),
             fallback_calls.clone(),
         ));
@@ -210,8 +208,6 @@ pub(crate) async fn drive<T>(
     sdk_tools.push(callback_tool(
         FALLBACK_TOOL.into(),
         FALLBACK_TOOL.into(),
-        "Harness typed denial fallback".into(),
-        json!(true),
         sender.clone(),
         fallback_calls,
     ));
@@ -271,13 +267,13 @@ pub(crate) async fn drive<T>(
 fn callback_tool(
     alias: String,
     name: String,
-    description: String,
-    schema: Value,
     sender: mpsc::UnboundedSender<Request>,
     fallback_calls: Arc<Mutex<HashMap<String, (String, Value)>>>,
 ) -> FunctionTool {
-    FunctionTool::builder(alias, description)
-        .input_schema(schema)
+    // The bridge only routes callbacks. Harness owns the provider definitions
+    // and validates each real call against its policy and request snapshot.
+    FunctionTool::builder(alias, "Harness tool callback")
+        .input_schema(json!(true))
         .callback(move |input, context| {
             let name = name.clone();
             let sender = sender.clone();
@@ -436,25 +432,23 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_agent_uses_provider_response_then_real_tool_callback() {
-        let tool = ToolDef {
-            name: "read_file".into(),
-            description: "read a fixture".into(),
-            parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
-        };
         let call = ToolCall {
             id: "provider-call-1".into(),
             name: "read_file".into(),
             arguments: r#"{"path":"fixture"}"#.into(),
         };
-        let got = drive(vec![tool], async move |mut driver| {
-            assert!(matches!(driver.next().await?, Callback::Model));
-            driver.respond_model(response(vec![call]))?;
-            assert!(matches!(driver.next().await?, Callback::Tool));
-            driver.tool_done("actual Harness result".into())?;
-            assert!(matches!(driver.next().await?, Callback::Model));
-            driver.finish_model(response(vec![])).await?;
-            Ok::<_, HarnessError>(())
-        })
+        let got = drive(
+            &BTreeSet::from(["read_file".into()]),
+            async move |mut driver| {
+                assert!(matches!(driver.next().await?, Callback::Model));
+                driver.respond_model(response(vec![call]))?;
+                assert!(matches!(driver.next().await?, Callback::Tool));
+                driver.tool_done("actual Harness result".into())?;
+                assert!(matches!(driver.next().await?, Callback::Model));
+                driver.finish_model(response(vec![])).await?;
+                Ok::<_, HarnessError>(())
+            },
+        )
         .await;
         assert!(got.is_ok(), "{got:?}");
         assert!(got.unwrap().is_ok());
@@ -462,7 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn sdk_projection_does_not_accumulate_previous_rounds() {
-        let result = drive(vec![], async |mut driver| {
+        let result = drive(&BTreeSet::new(), async |mut driver| {
             for i in 0..12 {
                 assert!(matches!(driver.next().await?, Callback::Model));
                 assert!(

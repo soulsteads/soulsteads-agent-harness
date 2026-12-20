@@ -118,6 +118,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -149,8 +152,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -498,6 +501,31 @@ fn agent_message(task: &str, ctx: &str, suffix: &str, text: &str) -> Value {
 /// statuses map truthfully: only `completed` is COMPLETED; `uncertain` and
 /// interrupted (never finished, no live run) work is FAILED with an explicit
 /// note, never COMPLETED.
+/// Reconstruct the exact part shape emitted by `parse_send`.
+fn user_history_parts(
+    text: &str,
+    boundaries: &[crate::journal::A2aTextPartBoundary],
+) -> Option<Vec<Value>> {
+    let mut end = 0;
+    let mut parts = Vec::with_capacity(boundaries.len());
+    for span in boundaries {
+        // The writer inserts a newline only after accumulated text is nonempty.
+        let start = if end == 0 {
+            0
+        } else if text.as_bytes().get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            return None;
+        };
+        if span.start != start {
+            return None;
+        }
+        parts.push(json!({"text": text.get(start..span.end)?}));
+        end = span.end;
+    }
+    (end == text.len() && !parts.is_empty()).then_some(parts)
+}
+
 fn build_task(
     task_id: &str,
     ctx: &str,
@@ -663,25 +691,8 @@ fn build_task(
     if let Some((u, a2a)) = user {
         let parts = a2a
             .as_ref()
-            .and_then(|m| {
-                let spans = &m.text_part_boundaries;
-                if spans.is_empty()
-                    || spans.iter().any(|span| {
-                        span.start > span.end
-                            || span.end > u.len()
-                            || !u.is_char_boundary(span.start)
-                            || !u.is_char_boundary(span.end)
-                    })
-                {
-                    return None;
-                }
-                Some(Value::Array(
-                    spans
-                        .iter()
-                        .map(|span| json!({"text": &u[span.start..span.end]}))
-                        .collect(),
-                ))
-            })
+            .and_then(|m| user_history_parts(&u, &m.text_part_boundaries))
+            .map(Value::Array)
             .unwrap_or_else(|| json!([{"text": u}]));
         let message_id = a2a
             .as_ref()
@@ -1230,26 +1241,14 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // A2A never runs checkpoint inference before admission. Explicit model
-        // context can trigger compaction only after complete active tool rounds.
-        if entry.fresh {
-            engine
-                .run_a2a_new_session(
-                    entry.context_id.clone(),
-                    mk(None),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
+        let (resume, fresh) = if entry.fresh {
+            (None, Some(entry.context_id.clone()))
         } else {
-            engine
-                .run_a2a_resume(
-                    mk(Some(entry.context_id.clone())),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
-        }
+            (Some(entry.context_id.clone()), None)
+        };
+        engine
+            .run_a2a(mk(resume), fresh, a2a_user_message, entry.cancel.clone())
+            .await
     }
     .await;
     if let Some(h) = &host {
@@ -1857,7 +1856,7 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
     {
         return Err(rerr(
             E_SERVER,
-            "BLOCKING_WAIT_TIMEOUT",
+            BLOCKING_WAIT_TIMEOUT,
             "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
         )
         .meta("taskId", adm.task_id)
@@ -2039,4 +2038,47 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         root,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod user_history_tests {
+    use super::*;
+    use crate::journal::A2aTextPartBoundary;
+
+    fn project(text: &str, spans: &[(usize, usize)]) -> Option<Vec<Value>> {
+        let spans: Vec<_> = spans
+            .iter()
+            .map(|&(start, end)| A2aTextPartBoundary { start, end })
+            .collect();
+        user_history_parts(text, &spans)
+    }
+
+    #[test]
+    fn history_requires_the_exact_separator_order_and_coverage() {
+        for spans in [
+            vec![(0, 2), (4, 6)],
+            vec![(2, 6), (0, 2)],
+            vec![(0, 2), (0, 6)],
+            vec![(0, 2), (3, 5)],
+            vec![(1, 6)],
+            vec![(0, 1), (3, 6)],
+            vec![(0, 2), (3, 7)],
+            vec![],
+        ] {
+            assert!(project("é\nabc", &spans).is_none(), "{spans:?}");
+        }
+        assert!(project("éxabc", &[(0, 2), (3, 6)]).is_none());
+    }
+
+    #[test]
+    fn history_preserves_empty_parts_unicode_and_embedded_newlines() {
+        let text = "é\n\n\na\n\n";
+        let spans = [(0, 0), (0, 0), (0, 3), (4, 4), (5, 7), (8, 8)];
+        assert_eq!(
+            project(text, &spans).unwrap(),
+            ["", "", "é\n", "", "a\n", ""].map(|part| json!({"text": part}))
+        );
+        assert_eq!(project("", &[(0, 0)]).unwrap(), [json!({"text": ""})]);
+        assert!(project("", &[]).is_none());
+    }
 }

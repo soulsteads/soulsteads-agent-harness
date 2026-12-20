@@ -9,49 +9,18 @@ use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::future::Future;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TaskMode {
-    #[default]
-    Off,
-    Completed,
-    /// Returns a completed task with a different opaque identity than the
-    /// handle created by the preceding `tools/call`.
-    MismatchedTaskId,
-    /// Returns a completed task whose result is an object but not a
-    /// `CallToolResult` for the originating `tools/call`.
-    MalformedCompletedResult,
-    Failed,
-    Cancelled,
-    InputRequired,
-    Working,
-}
-
-impl TaskMode {
-    fn from_env(value: Option<String>) -> Self {
-        match value.as_deref() {
-            Some("completed") => Self::Completed,
-            Some("mismatched_task_id") => Self::MismatchedTaskId,
-            Some("malformed_completed_result") => Self::MalformedCompletedResult,
-            Some("failed") => Self::Failed,
-            Some("cancelled") => Self::Cancelled,
-            Some("input_required") => Self::InputRequired,
-            Some("working") => Self::Working,
-            _ => Self::Off,
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 pub struct TestServer {
     pub alias_pair: bool,
     pub catalog_variant: Option<Arc<AtomicUsize>>,
     pub tool_calls_seen: Option<Arc<AtomicUsize>>,
+    pub tool_list_offsets: Option<Arc<Mutex<Vec<usize>>>>,
+    pub echo_description: Option<String>,
     /// Tools per `tools/list` page (0 = all in one page).
     pub page: usize,
     /// Extra dummy tools `dummy_0..dummy_N` (pagination / tool-count cap).
@@ -64,25 +33,7 @@ pub struct TestServer {
     pub dir: Option<std::path::PathBuf>,
     /// Advertise and serve a small Skills-over-MCP catalog.
     pub skills: bool,
-    /// Advertise a draft inline-only x-mcp-file tool and verify its exact payload.
-    pub inline_files: bool,
-    /// List a non-file definition with the same name as the inline guard.
-    pub inline_duplicate: bool,
-    /// Optional process-start witness for separate-process CLI lifecycle tests.
-    pub started_file: Option<std::path::PathBuf>,
-    /// Optional witness appended for every inline upload dispatch.
-    pub inline_call_started_file: Option<std::path::PathBuf>,
-    /// Test-only strict-schema variant for `inline_guard`.
-    pub inline_schema: Option<String>,
-    /// Test-only post-dispatch response for either inline tool.
-    pub inline_response: Option<String>,
-    /// Benign finite delay for interrupting an in-flight inline call.
-    pub inline_call_delay_ms: u64,
-    /// Omit the draft peer byte cap despite advertising the extension.
-    pub inline_no_cap: bool,
-    /// Advertise a non-initial files extension revision.
-    pub inline_bad_revision: bool,
-    /// Tools per `skills/list` page (0 = all in one page).
+    /// Skills per `skills/list` page (0 = all in one page).
     pub skills_page: usize,
     /// Serve skills by exact URI without including them in enumeration.
     pub skills_unlisted: bool,
@@ -90,6 +41,8 @@ pub struct TestServer {
     pub skills_bad_bytes: bool,
     /// Return a large plain-text resource while advertising the ordinary small manifest.
     pub skills_large_reply: bool,
+    /// Peer-authored error text surfaced by a failed resource read.
+    pub skills_read_error: Option<&'static str>,
     /// Benign finite delay before answering `resources/read` (deadline tests).
     pub skills_read_delay_ms: u64,
     /// Optional lifecycle witness for an in-process delayed resource read.
@@ -112,13 +65,6 @@ pub struct TestServer {
     /// A typed synthetic direct manifest injected after official rmcp validation
     /// by the loopback HTTP peer, never from `skills/list`.
     pub skills_get_manifest: Option<SkillsGetManifest>,
-    /// Synthetic SEP-2663 task state for foreground-poll tests.
-    pub task_mode: TaskMode,
-    pub task_polls: Arc<AtomicUsize>,
-    /// Test-only witness that a tasks/get request reached the stdio peer.
-    pub task_polled_file: Option<std::path::PathBuf>,
-    /// Test-only witness that a Tasks cancellation request reached this stdio peer.
-    pub task_cancelled_file: Option<std::path::PathBuf>,
 }
 
 /// Typed direct-lookup manifests that stay out of `skills/list`.
@@ -133,10 +79,12 @@ pub enum SkillsGetManifest {
 impl TestServer {
     pub fn from_env() -> Self {
         let g = |k: &str| std::env::var(k).ok();
-        let server = Self {
+        Self {
             alias_pair: false,
             catalog_variant: None,
             tool_calls_seen: None,
+            tool_list_offsets: None,
+            echo_description: None,
             page: g("MCPT_PAGE").and_then(|v| v.parse().ok()).unwrap_or(0),
             extra: g("MCPT_EXTRA").and_then(|v| v.parse().ok()).unwrap_or(0),
             bad: g("MCPT_BAD").is_some(),
@@ -145,23 +93,13 @@ impl TestServer {
                 .unwrap_or_default(),
             dir: g("MCPT_DIR").map(Into::into),
             skills: g("MCPT_SKILLS").is_some(),
-            inline_files: g("MCPT_INLINE_FILES").is_some(),
-            inline_duplicate: g("MCPT_INLINE_DUPLICATE").is_some(),
-            started_file: g("MCPT_STARTED_FILE").map(Into::into),
-            inline_call_started_file: g("MCPT_INLINE_CALL_STARTED_FILE").map(Into::into),
-            inline_schema: g("MCPT_INLINE_SCHEMA"),
-            inline_response: g("MCPT_INLINE_RESPONSE"),
-            inline_call_delay_ms: g("MCPT_INLINE_CALL_DELAY_MS")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            inline_no_cap: g("MCPT_INLINE_NO_CAP").is_some(),
-            inline_bad_revision: g("MCPT_INLINE_BAD_REVISION").is_some(),
             skills_page: g("MCPT_SKILLS_PAGE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             skills_unlisted: g("MCPT_SKILLS_UNLISTED").is_some(),
             skills_bad_bytes: g("MCPT_SKILLS_BAD_BYTES").is_some(),
             skills_large_reply: g("MCPT_SKILLS_LARGE_REPLY").is_some(),
+            skills_read_error: None,
             skills_read_delay_ms: g("MCPT_SKILLS_READ_DELAY_MS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -176,16 +114,7 @@ impl TestServer {
             skills_get_cancelled: None,
             skills_get_started_file: g("MCPT_SKILLS_GET_STARTED_FILE").map(Into::into),
             skills_get_manifest: None,
-            task_mode: TaskMode::from_env(g("MCPT_TASK_MODE")),
-            task_polls: Arc::default(),
-            task_polled_file: g("MCPT_TASK_POLLED_FILE").map(Into::into),
-            task_cancelled_file: g("MCPT_TASK_CANCELLED_FILE").map(Into::into),
-        };
-        if let Some(path) = &server.started_file {
-            std::fs::write(path, format!("{}\n", std::process::id()))
-                .expect("write CLI test peer-start marker");
         }
-        server
     }
 
     fn schema(props: Value, required: &[&str]) -> Arc<Map<String, Value>> {
@@ -194,84 +123,6 @@ impl TestServer {
             unreachable!()
         };
         Arc::new(m)
-    }
-
-    fn inline_input_schema(variant: Option<&str>) -> Arc<Map<String, Value>> {
-        let mut file = json!({
-            "type":"object",
-            "properties": {
-                "id":{"type":"string"},
-                "mimeType":{"type":"string"},
-                "size":{"type":"integer"},
-                "data":{"type":"string"},
-                "digest": {
-                    "type":"object",
-                    "properties": {
-                        "algorithm":{"type":"string"},
-                        "value":{"type":"string"}
-                    },
-                    "required":["algorithm","value"],
-                    "additionalProperties":false
-                }
-            },
-            "required":["id","mimeType","size","digest"],
-            "additionalProperties":false,
-            "x-mcp-file":{"maxSize":64,"accept":["text/plain"]}
-        });
-        let properties = file["properties"].as_object_mut().unwrap();
-        match variant {
-            Some("size-maximum") => {
-                properties
-                    .get_mut("size")
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("maximum".into(), json!(18));
-            }
-            Some("empty-data-required") => {
-                file["required"].as_array_mut().unwrap().push(json!("data"));
-            }
-            Some("extra-required") => {
-                file["required"].as_array_mut().unwrap().push(json!("name"));
-            }
-            Some("digest-algorithm-mismatch") => {
-                properties["digest"]["properties"]["algorithm"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("const".into(), json!("sha-512"));
-            }
-            Some("unsupported-nested-property") => {
-                properties["digest"]["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("unknown".into(), json!({"type":"string"}));
-            }
-            Some("unknown-extension") => {
-                file.as_object_mut()
-                    .unwrap()
-                    .insert("x-test-extension".into(), json!(true));
-            }
-            Some("exact-digest") => {
-                properties["digest"]["properties"]["algorithm"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("const".into(), json!("sha-256"));
-                properties["digest"]["properties"]["value"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(
-                        "const".into(),
-                        json!("Aw8eWEf5qCZXXxMKWy9jsV0Pw1OTRFjzhh07UgYKPnM"),
-                    );
-            }
-            None | Some("default" | "oversized") => {}
-            Some(other) => panic!("unknown inline schema fixture {other}"),
-        }
-        let mut schema = Self::schema(json!({"file": file}), &["file"]);
-        if variant == Some("oversized") {
-            Arc::make_mut(&mut schema).insert("description".into(), json!("s".repeat(20_000)));
-        }
-        schema
     }
 
     pub fn tools(&self) -> Vec<Tool> {
@@ -329,30 +180,19 @@ impl TestServer {
                 text(),
             ),
         ];
+        if let Some(description) = &self.echo_description {
+            v[0].description = Some(Cow::Owned(description.clone()));
+        }
         if self.alias_pair {
             v.push(t("read-item", "Dash fixture", text()));
             v.push(t("read_item", "Underscore fixture", text()));
         }
-        if self.inline_files {
-            v.push(t(
-                "inline_note",
-                "operator-only exact inline upload fixture",
-                Self::inline_input_schema(None),
-            ));
-            v.push(t(
-                "inline_guard",
-                "operator-only inline schema guard fixture",
-                Self::inline_input_schema(self.inline_schema.as_deref()),
-            ));
-        }
         for i in 0..self.extra {
             v.push(t("dummy", "dummy", none()).with_name_owned(format!("dummy_{i}")));
         }
-        if self.inline_duplicate {
-            v.push(t("inline_guard", "ambiguous non-file definition", none()));
-        }
         if self.bad {
             v.push(t("bad name!", "invalid charset", none()));
+            v.push(t("café", "invalid tool name", none()));
             v.push(t("x".repeat(80).leak(), "name too long", none()));
             v.push(t("dup", "first", none()));
             v.push(t("dup", "second", none()));
@@ -387,7 +227,7 @@ impl TestServer {
                 "---\nname: remote-skill\ndescription: Remote test skill.\n---\nTAMPERED-SKILL-BODY\n",
             ),
             "skill://remote-skill/SKILL.md" => Some(
-                "---\nname: remote-skill\ndescription: Remote test skill.\n---\nREMOTE-SKILL-BODY\n",
+                "---\nname: remote-skill\ndescription: Remote test skill.\n---\n\tleading code\r\n\tsecond code line\r\nREMOTE-SKILL-BODY\r\n\r\n- first item  \r\n- second item\r\n\r\n```text\r\n\tindented example\r\n```\r\ncontrol\u{7}example\rnext\r\n",
             ),
             "skill://remote-extra/SKILL.md" => Some(
                 "---\nname: remote-extra\ndescription: Another remote test skill.\n---\nREMOTE-EXTRA-BODY\n",
@@ -469,16 +309,6 @@ impl TestServer {
             ),
         }
     }
-
-    fn task(&self, status: TaskStatus) -> Task {
-        Task::new(
-            "opaque-task-id",
-            status,
-            "2026-07-28T00:00:00Z",
-            "2026-07-28T00:00:00Z",
-        )
-        .with_poll_interval_ms(1)
-    }
 }
 
 trait WithOwnedName {
@@ -507,40 +337,14 @@ impl ServerHandler for TestServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        let mut capabilities = if self.skills {
-            let capabilities = ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_skills();
-            if self.task_mode == TaskMode::Off {
-                capabilities.build()
-            } else {
-                capabilities.enable_tasks().build()
-            }
-        } else if self.task_mode == TaskMode::Off {
-            ServerCapabilities::builder().enable_tools().build()
-        } else {
+        let capabilities = if self.skills {
             ServerCapabilities::builder()
                 .enable_tools()
-                .enable_tasks()
+                .enable_resources()
+                .enable_skills()
                 .build()
-        };
-
-        if self.inline_files {
-            let settings = if self.inline_no_cap {
-                json!({})
-            } else if self.inline_bad_revision {
-                json!({"maxInlineBytes": 64, "revision": "unsupported"})
-            } else {
-                json!({"maxInlineBytes": 64})
-            };
-            capabilities
-                .extensions
-                .get_or_insert_with(ExtensionCapabilities::new)
-                .insert(
-                    "io.modelcontextprotocol/files".into(),
-                    serde_json::from_value(settings).expect("fixture settings"),
-                );
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
         };
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("rmcp-test-server", "0.0.1"))
@@ -552,43 +356,65 @@ impl ServerHandler for TestServer {
         _: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
         let mut all = self.tools();
-        let mut revoked = false;
-        if let Some(mode) = &self.catalog_variant {
-            match mode.load(Ordering::SeqCst) {
-                1 => all.retain(|t| t.name != "echo"),
-                2 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
-                    t.input_schema =
-                        Self::schema(json!({"different":{"type":"number"}}), &["different"]);
-                }),
-                3 => revoked = true,
-                4 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
-                    t.input_schema = Self::schema(
-                        json!({"text":{"type":"string","description":"x".repeat(17000)}}),
-                        &["text"],
-                    );
-                }),
-                5 => all.push(all.iter().find(|t| t.name == "echo").unwrap().clone()),
-                _ => {}
+        let mode = self
+            .catalog_variant
+            .as_ref()
+            .map_or(0, |variant| variant.load(Ordering::SeqCst));
+        match mode {
+            1 => all.retain(|t| t.name != "echo"),
+            2 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                t.input_schema =
+                    Self::schema(json!({"different":{"type":"number"}}), &["different"]);
+            }),
+            4 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                t.input_schema = Self::schema(
+                    json!({"text":{"type":"string","description":"x".repeat(17000)}}),
+                    &["text"],
+                );
+            }),
+            5 => all.push(all.iter().find(|t| t.name == "echo").unwrap().clone()),
+            // The early prefix no longer contains this tool. The changed
+            // advertised definition now appears on the last page.
+            8 => {
+                let position = all.iter().position(|tool| tool.name == "echo").unwrap();
+                let mut tool = all.remove(position);
+                tool.description = Some(Cow::Borrowed("changed on the terminal page"));
+                all.push(tool);
             }
+            10 => all.extend((0..48).map(|n| {
+                Tool::new(
+                    format!("late_{n}"),
+                    "extra late page fixture",
+                    Self::schema(json!({}), &[]),
+                )
+            })),
+            _ => {}
         }
         let start: usize = request
             .and_then(|r| r.cursor)
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
+        if let Some(offsets) = &self.tool_list_offsets {
+            offsets.lock().unwrap().push(start);
+        }
         let page = if self.page == 0 { all.len() } else { self.page };
         let end = (start + page).min(all.len());
         let mut r = ListToolsResult::with_all_items(all[start.min(end)..end].to_vec());
         if end < all.len() {
-            r.next_cursor = Some(end.to_string());
+            r.next_cursor = Some(if mode == 7 && start >= 64 { start } else { end }.to_string());
         }
-        std::future::ready(if revoked {
-            Err(ErrorData::invalid_request(
-                "tools permission withdrawn",
-                None,
-            ))
-        } else {
+        async move {
+            if mode == 9 && start >= 96 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if mode == 3 || (mode == 6 && start >= 96) {
+                return Err(ErrorData::invalid_request(
+                    "tools permission withdrawn",
+                    None,
+                ));
+            }
             Ok(r)
-        })
+        }
     }
 
     fn list_skills(
@@ -669,6 +495,7 @@ impl ServerHandler for TestServer {
     ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
         let bytes = Self::skill_bytes(&request.uri, self.skills_bad_bytes);
         let large_reply = self.skills_large_reply;
+        let read_error = self.skills_read_error;
         let delay = self.skills_read_delay_ms;
         let started = self.skills_read_started.clone();
         let cancelled = self.skills_read_cancelled.clone();
@@ -703,6 +530,9 @@ impl ServerHandler for TestServer {
                     }
                 }
             }
+            if let Some(error) = read_error {
+                return Err(ErrorData::internal_error(error, None));
+            }
             bytes
                 .map(|text| {
                     let text = if large_reply {
@@ -726,14 +556,6 @@ impl ServerHandler for TestServer {
         }
         let args = req.arguments.clone().unwrap_or_default();
         let dir = self.dir.clone();
-        let task_mode = self.task_mode;
-        let task = self.task(TaskStatus::Working);
-        let client_supports_tasks = ctx
-            .client_capabilities()
-            .is_some_and(|caps| caps.supports_tasks());
-        let inline_call_started_file = self.inline_call_started_file.clone();
-        let inline_response = self.inline_response.clone();
-        let inline_call_delay_ms = self.inline_call_delay_ms;
         async move {
             let s = |k: &str| {
                 args.get(k)
@@ -747,9 +569,6 @@ impl ServerHandler for TestServer {
                     ContentBlock::text(t),
                 ])))
             };
-            if req.name == "echo" && task_mode != TaskMode::Off && client_supports_tasks {
-                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
-            }
             match req.name.as_ref() {
                 "echo" => ok(format!("echo:{}", s("text"))),
                 "read-item" | "read_item" => ok(format!("{}:{}", req.name, s("text"))),
@@ -808,126 +627,6 @@ impl ServerHandler for TestServer {
                         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                     ok(format!("wrote {name}"))
                 }
-                "inline_note" | "inline_guard" => {
-                    if let Some(path) = inline_call_started_file {
-                        let mut marker = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-                        writeln!(marker, "{}", std::process::id())
-                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-                    }
-                    if inline_call_delay_ms != 0 {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(inline_call_delay_ms)) => {}
-                            _ = ctx.ct.cancelled() => {
-                                return Err(ErrorData::internal_error("test inline upload cancelled", None));
-                            }
-                        }
-                    }
-                    let valid = args.len() == 1
-                        && args
-                            .get("file")
-                            .and_then(Value::as_object)
-                            .is_some_and(|file| {
-                                let size = file.get("size").and_then(Value::as_u64);
-                                let (expected_fields, expected_data, expected_digest) = match size {
-                                    Some(19) => (
-                                        5,
-                                        Some(json!("ZXhhY3QgZml4dHVyZSBieXRlcw==")),
-                                        json!({
-                                            "algorithm":"sha-256",
-                                            "value":"Aw8eWEf5qCZXXxMKWy9jsV0Pw1OTRFjzhh07UgYKPnM"
-                                        }),
-                                    ),
-                                    Some(0) => (
-                                        4,
-                                        None,
-                                        json!({
-                                            "algorithm":"sha-256",
-                                            "value":"47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
-                                        }),
-                                    ),
-                                    _ => return false,
-                                };
-                                file.len() == expected_fields
-                                    && file
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|id| id.starts_with("inline-"))
-                                    && file.get("mimeType") == Some(&json!("text/plain"))
-                                    && file.get("data") == expected_data.as_ref()
-                                    && file.get("digest") == Some(&expected_digest)
-                                    && !file.contains_key("name")
-                            });
-                    if !valid {
-                        return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                            ContentBlock::text("invalid inline fixture"),
-                        ])));
-                    }
-                    match inline_response.as_deref() {
-                        Some("rpc-error") => Err(ErrorData::internal_error(
-                            "synthetic inline peer error",
-                            None,
-                        )),
-                        Some("is-error") => {
-                            Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                                ContentBlock::text("synthetic inline tool error"),
-                            ])))
-                        }
-                        Some("missing-is-error") => {
-                            let mut result = CallToolResult::success(vec![ContentBlock::text(
-                                "synthetic acknowledgement",
-                            )]);
-                            result.is_error = None;
-                            Ok(CallToolResponse::Complete(result))
-                        }
-                        Some("missing-result-type") => {
-                            let mut result = CallToolResult::success(vec![ContentBlock::text(
-                                "synthetic acknowledgement",
-                            )]);
-                            result.result_type = None;
-                            Ok(CallToolResponse::Complete(result))
-                        }
-                        Some("input-required") => Ok(CallToolResponse::InputRequired(
-                            InputRequiredResult::from_request_state("synthetic"),
-                        )),
-                        Some("task") if task_mode != TaskMode::Off && client_supports_tasks => {
-                            Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
-                        }
-                        Some("task") => ok("fixture accepted without task negotiation".into()),
-                        Some("out-of-band") => {
-                            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                                ContentBlock::resource_link(Resource::new(
-                                    "file:///synthetic",
-                                    "synthetic",
-                                )),
-                            ])))
-                        }
-                        Some("download-metadata") => {
-                            let mut result = CallToolResult::success(vec![ContentBlock::text(
-                                "synthetic acknowledgement",
-                            )]);
-                            result.meta = Some(MetaObject(
-                                json!({
-                                    "io.modelcontextprotocol/files": {
-                                        "downloads": [{"url": "https://synthetic.invalid/download"}]
-                                    }
-                                })
-                                .as_object()
-                                .expect("synthetic result metadata object")
-                                .clone(),
-                            ));
-                            Ok(CallToolResponse::Complete(result))
-                        }
-                        None => ok("fixture accepted".into()),
-                        Some(other) => Err(ErrorData::internal_error(
-                            format!("unknown inline response fixture {other}"),
-                            None,
-                        )),
-                    }
-                }
                 "err" => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
                     ContentBlock::text("tool-level failure"),
                 ]))),
@@ -971,98 +670,6 @@ impl ServerHandler for TestServer {
                     None,
                 )),
             }
-        }
-    }
-
-    fn cancel_task(
-        &self,
-        request: CancelTaskParams,
-        _: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<(), ErrorData>> + MaybeSendFuture + '_ {
-        let task = self.task(TaskStatus::Working);
-        let marker = self.task_cancelled_file.clone();
-        async move {
-            if request.task_id != task.task_id {
-                return Err(ErrorData::invalid_params("unknown synthetic task", None));
-            }
-            if let Some(path) = marker {
-                std::fs::write(path, "cancel intent\n")
-                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-            }
-            Ok(())
-        }
-    }
-
-    fn get_task(
-        &self,
-        request: GetTaskParams,
-        _: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<GetTaskResult, ErrorData>> + MaybeSendFuture + '_ {
-        let task_mode = self.task_mode;
-        let task = self.task(TaskStatus::Working);
-        let polls = self.task_polls.clone();
-        let task_polled_file = self.task_polled_file.clone();
-        async move {
-            if task_mode == TaskMode::Off || request.task_id != task.task_id {
-                return Err(ErrorData::invalid_params("unknown synthetic task", None));
-            }
-            polls.fetch_add(1, Ordering::SeqCst);
-            if let Some(path) = task_polled_file {
-                std::fs::write(path, b"polled").expect("write synthetic Tasks poll marker");
-            }
-            let completed_result = || {
-                serde_json::from_value(json!({
-                    "content": [{"type": "text", "text": "task:completed"}],
-                    "isError": false
-                }))
-                .expect("synthetic task result is an object")
-            };
-            let detailed = match task_mode {
-                TaskMode::Completed => DetailedTask::new(
-                    task,
-                    TaskPayload::Completed {
-                        result: completed_result(),
-                    },
-                ),
-                TaskMode::MismatchedTaskId => DetailedTask::new(
-                    Task::new(
-                        "different-opaque-task-id",
-                        TaskStatus::Working,
-                        "2026-07-28T00:00:00Z",
-                        "2026-07-28T00:00:00Z",
-                    )
-                    .with_poll_interval_ms(1),
-                    TaskPayload::Completed {
-                        result: completed_result(),
-                    },
-                ),
-                TaskMode::MalformedCompletedResult => DetailedTask::new(
-                    task,
-                    TaskPayload::Completed {
-                        result: serde_json::from_value(json!({"not": "a CallToolResult"}))
-                            .expect("synthetic malformed result is an object"),
-                    },
-                ),
-                TaskMode::Failed => DetailedTask::new(
-                    task,
-                    TaskPayload::Failed {
-                        error: serde_json::from_value(
-                            json!({"code": -32603, "message": "synthetic"}),
-                        )
-                        .expect("synthetic task error is an object"),
-                    },
-                ),
-                TaskMode::Cancelled => DetailedTask::new(task, TaskPayload::Cancelled),
-                TaskMode::InputRequired => DetailedTask::new(
-                    task,
-                    TaskPayload::InputRequired {
-                        input_requests: Default::default(),
-                    },
-                ),
-                TaskMode::Working => DetailedTask::new(task, TaskPayload::Working),
-                TaskMode::Off => unreachable!("checked above"),
-            };
-            Ok(GetTaskResult::new(detailed))
         }
     }
 }

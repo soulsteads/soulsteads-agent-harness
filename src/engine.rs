@@ -11,6 +11,7 @@ mod context_plan;
 pub use context_plan::ModelWindowEstimate;
 pub mod delegation;
 mod durable_goal;
+pub(crate) use durable_goal::ACP_RETRY_REQUIRED;
 mod goal_boundary;
 pub(crate) mod goal_reviewer;
 use crate::journal::goals::{
@@ -21,17 +22,22 @@ mod tasks;
 
 use crate::error::HarnessError;
 use crate::events::{now_ms, Envelope, Event, EventSink};
+use crate::goal::{GoalState, GoalVerifier};
 use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
-use crate::journal::{ContextLimit, Journal, Record, SessionIdentity, SessionState, SessionStore};
+use crate::journal::{
+    ContextLimit, Journal, Record, SessionIdentity, SessionLock, SessionState, SessionStore,
+};
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
 use crate::provider::{Message, ModelRequest, ModelResponse, Provider, ToolCall};
 use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -123,6 +129,16 @@ pub struct RunRequest {
     pub allow_grants_change: bool,
 }
 
+fn empty_review_request(session_id: String) -> RunRequest {
+    RunRequest {
+        task: String::new(),
+        session_id: Some(session_id),
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    }
+}
+
 /// The workspace/tool grants a session is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantsIdentity {
@@ -171,8 +187,65 @@ struct RunInputs {
     remote_skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
-    /// Protocol-only projection; never present on CLI/ACP runs.
+    /// Foreground follow-through may resume only this exact waiting goal.
+    waiting_goal: Option<String>,
+    worker: Option<crate::goal_worker::Pin>,
+    fresh_goal: Option<FreshGoalSession>,
+    review: ReviewRun,
+    recovery: Option<Arc<GoalRecovery>>,
+    acp_cancellation: Option<AcpCancellation>,
+    /// Protocol history metadata, separate from provider input.
     a2a_user_message: Option<crate::journal::A2aUserMessage>,
+}
+
+/// The exact journal boundary a supervising caller inspected after process loss.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GoalRecoveryPoint {
+    pub goal_id: String,
+    run_id: String,
+    records: usize,
+    journal_sha256: String,
+}
+
+/// An in-memory admission under the existing session writer lock. The caller
+/// keeps it alive through connector shutdown. Sharing the handle keeps the
+/// lock alive but does not grant another recovery attempt.
+pub struct GoalRecovery {
+    pub point: GoalRecoveryPoint,
+    pub deadline_ms: u64,
+    session_id: String,
+    journal: PathBuf,
+    lock: SessionLock,
+    consumed: AtomicBool,
+}
+
+/// A lost ACP socket ends the local run. A known operator cancellation
+/// still ends the durable Workboard goal.
+#[derive(Clone)]
+pub(crate) struct AcpCancellation {
+    pub(crate) disconnected: CancellationToken,
+    pub(crate) explicit: CancellationToken,
+}
+
+impl AcpCancellation {
+    fn transport_lost(&self) -> bool {
+        self.disconnected.is_cancelled() && !self.explicit.is_cancelled()
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ReviewRun {
+    #[default]
+    Ordinary,
+    Reattach,
+    Retry,
+}
+
+/// Proof held by the ACP attachment that created the goal's empty journal.
+#[derive(Clone)]
+pub(crate) struct FreshGoalSession {
+    id: String,
+    journal: std::fs::Metadata,
 }
 
 #[derive(Clone)]
@@ -210,7 +283,7 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
-    pub goal: Option<crate::goal::WorkboardGoal>,
+    pub goal: Option<crate::goal::GoalVerifier>,
     pub(crate) goal_reviewer: Option<goal_reviewer::Reviewer>,
 }
 
@@ -280,6 +353,8 @@ fn visible_usage(ctx: &Ctx<'_>, limit: u64) -> Option<crate::usage::SessionUsage
 
 struct Ctx<'a> {
     goal_progress: Option<GoalProgress>,
+    acp_cancellation: Option<AcpCancellation>,
+    goal_view: Option<crate::goal::view::Live>,
     child: Option<delegation::ChildHandle>,
     /// This run's background command jobs (never shared across runs).
     jobs: Option<jobs::JobTable>,
@@ -379,6 +454,40 @@ fn progress_count(t: &[Entry]) -> usize {
 }
 
 impl Ctx<'_> {
+    fn observe_goal(&mut self, state: &GoalState, recorded: bool) -> bool {
+        self.goal_view
+            .as_mut()
+            .is_some_and(|view| view.observe(state, recorded))
+    }
+
+    fn emit_goal_view(
+        &mut self,
+        goal: &GoalVerifier,
+        reason: Option<crate::goal::view::Reason>,
+        terminal: bool,
+    ) {
+        let (Some(view), Some(progress), Some(run_id)) = (
+            self.goal_view.as_mut(),
+            self.goal_progress.as_ref(),
+            self.run_id.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(goal) = goal.workboard() else {
+            return;
+        };
+        if let Some(snapshot) = view.snapshot(
+            goal.view_config(),
+            progress,
+            &self.session_id,
+            run_id,
+            reason,
+            terminal,
+        ) {
+            self.sink.goal_view(snapshot);
+        }
+    }
+
     fn emit(&mut self, event: Event) {
         self.emit_shared(event);
     }
@@ -832,6 +941,23 @@ impl Engine {
         Ok(id)
     }
 
+    pub(crate) fn create_acp_session(
+        &self,
+    ) -> Result<(String, Option<FreshGoalSession>), HarnessError> {
+        let id = self.create_session()?;
+        let fresh_goal = if self.goal.is_some() {
+            let path = self.store.path(&id)?;
+            let journal = crate::private::open_read(self.store.home(), &path)?.metadata()?;
+            Some(FreshGoalSession {
+                id: id.clone(),
+                journal,
+            })
+        } else {
+            None
+        };
+        Ok((id, fresh_goal))
+    }
+
     /// Fork admitted conversation history under the exact same identity and
     /// grants. Does not connect to a provider, run tools, or change workspace files.
     pub fn fork_session(
@@ -1121,7 +1247,7 @@ impl Engine {
                 local_skill: Some(skill),
                 remote_skill: None,
                 deadline: Some(deadline),
-                a2a_user_message: None,
+                ..RunInputs::default()
             },
         )
         .await
@@ -1159,15 +1285,27 @@ impl Engine {
         let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);
         // The outer guard shares the run deadline. Dropping the MCP read future
         // on deadline/cancellation asks rmcp to cancel its pending peer request.
+        let stopped_before_run = |stop| RunOutcome {
+            // The skill preflight stopped before any session or run was admitted.
+            session_id: String::new(),
+            run_id: String::new(),
+            status: stop_status(stop),
+            reason: Some(stop_reason(stop)),
+            final_text: None,
+            turns: 0,
+            tool_calls: 0,
+            error: None,
+        };
         let entry = guarded(
             host.read_remote_skill(origin, uri, &cancel),
             &cancel,
             deadline,
         )
-        .await
-        .map_err(|s| {
-            HarnessError::Config(format!("remote skill read stopped: {}", stop_reason(s)))
-        })??;
+        .await;
+        let entry = match pre_check(&cancel, deadline).map_or(entry, Err) {
+            Ok(entry) => entry.map_err(|_| HarnessError::RemoteSkillActivation)?,
+            Err(stop) => return Ok(stopped_before_run(stop)),
+        };
         let skill = crate::skills::frame_remote_entry(
             &entry.origin,
             &entry.uri,
@@ -1175,7 +1313,10 @@ impl Engine {
             entry.bytes,
             entry.text.as_bytes(),
         )
-        .map_err(|e| HarnessError::Config(format!("remote skill framing failed: {e}")))?;
+        .map_err(|_| HarnessError::RemoteSkillActivation)?;
+        if let Some(stop) = pre_check(&cancel, deadline) {
+            return Ok(stopped_before_run(stop));
+        }
         if skill.len() > limits.tool_output_max_bytes {
             return Err(HarnessError::Config(format!(
                 "framed remote skill exceeds limits.tool_output_max_bytes={}",
@@ -1207,6 +1348,139 @@ impl Engine {
         images: Vec<crate::image::ImageRef>,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, HarnessError> {
+        self.run_with_acp_images(req, images, cancel, None, None)
+            .await
+    }
+
+    /// Reattach to an existing receipt-backed foreground review. The owner's
+    /// original session identity, grants, and deadline still govern recovery.
+    pub async fn resume_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.reattach_goal_review(session_id, cancel, ReviewRun::Reattach, None)
+            .await
+    }
+
+    /// An operator's /retry can only reattach to an existing receipt-backed
+    /// review. It never creates a session or takes a replacement task.
+    pub async fn retry_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.retry_goal_review_acp(session_id, cancel, None).await
+    }
+
+    pub(crate) async fn retry_goal_review_acp(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.reattach_goal_review(session_id, cancel, ReviewRun::Retry, acp_cancellation)
+            .await
+    }
+
+    async fn reattach_goal_review(
+        &self,
+        session_id: String,
+        cancel: CancellationToken,
+        review: ReviewRun,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
+        if !self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.waits_for_review())
+        {
+            if review == ReviewRun::Retry {
+                return Err(HarnessError::SessionInvalid(
+                    "/retry requires a receipt-backed Workboard goal with [goal] wait_for_review = true. Inspect the interrupted turn and its effects before giving a new instruction.".into(),
+                ));
+            }
+            return Err(HarnessError::Config(
+                "resuming a foreground review requires [goal] wait_for_review = true".into(),
+            ));
+        }
+        self.run_owned(
+            empty_review_request(session_id),
+            cancel,
+            None,
+            RunInputs {
+                review,
+                acp_cancellation,
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    /// Claim a clean, single-run review wait before starting a connector.
+    /// A restarted child supplies the exact point inspected by its parent.
+    pub fn claim_goal_recovery(
+        &self,
+        session_id: &str,
+        expected: Option<&GoalRecoveryPoint>,
+    ) -> Result<GoalRecovery, HarnessError> {
+        let journal = self.store.path(session_id)?;
+        let lock = self.store.lock(session_id)?;
+        let (state, records, journal_sha256) = self.store.recovery_snapshot(session_id, &lock)?;
+        self.check_resume(&state, &empty_review_request(session_id.into()))?;
+        let (point, deadline_ms) =
+            durable_goal::check_supervised_wait(self, &state, &records, journal_sha256)?;
+        if expected.is_some_and(|expected| expected != &point) {
+            return Err(HarnessError::SessionInvalid(
+                "the waiting session changed before recovery admission".into(),
+            ));
+        }
+        Ok(GoalRecovery {
+            point,
+            deadline_ms,
+            session_id: session_id.into(),
+            journal,
+            lock,
+            consumed: AtomicBool::new(false),
+        })
+    }
+
+    /// Use normal strict retry admission with the existing writer lock already
+    /// held. The first call to enter the future permanently consumes the
+    /// claim, including if the attempt fails, is cancelled, or is dropped.
+    pub async fn recover_goal_review(
+        &self,
+        recovery: Arc<GoalRecovery>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // The bit grants one attempt. The Arc separately keeps the writer
+        // lock alive for connector cleanup, even after the attempt returns.
+        if recovery.consumed.swap(true, Ordering::Relaxed) {
+            return Err(HarnessError::SessionInvalid(
+                "the goal recovery claim was already consumed".into(),
+            ));
+        }
+        self.run_owned(
+            empty_review_request(recovery.session_id.clone()),
+            cancel,
+            None,
+            RunInputs {
+                review: ReviewRun::Retry,
+                recovery: Some(recovery),
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_acp_images(
+        &self,
+        req: RunRequest,
+        images: Vec<crate::image::ImageRef>,
+        cancel: CancellationToken,
+        fresh_goal: Option<FreshGoalSession>,
+        acp_cancellation: Option<AcpCancellation>,
+    ) -> Result<RunOutcome, HarnessError> {
         self.check_new_images(&images)?;
         self.auto_compact_if_due(&req, &cancel).await;
         self.run_owned(
@@ -1215,6 +1489,8 @@ impl Engine {
             None,
             RunInputs {
                 images,
+                fresh_goal,
+                acp_cancellation,
                 ..RunInputs::default()
             },
         )
@@ -1282,26 +1558,112 @@ impl Engine {
             .await
     }
 
-    /// Resume A2A without legacy byte compaction, retaining validated sender metadata.
-    pub(crate) async fn run_a2a_resume(
+    /// A2A admission must emit RunStarted promptly. Its explicit model context
+    /// opt-in is honored only within the owned run, never by preflight inference.
+    pub(crate) async fn run_a2a(
         &self,
         req: RunRequest,
+        fresh_session: Option<String>,
         metadata: crate::journal::A2aUserMessage,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, HarnessError> {
+        if fresh_session.is_some() && req.session_id.is_some() {
+            return Err(HarnessError::SessionInvalid(
+                "run_new_session needs a request without a session id".into(),
+            ));
+        }
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
         engine
             .run_owned(
                 req,
                 cancel,
-                None,
+                fresh_session,
                 RunInputs {
                     a2a_user_message: Some(metadata),
                     ..RunInputs::default()
                 },
             )
             .await
+    }
+
+    /// The foreground follower admits only these scoped local file tools.
+    pub const FOREGROUND_GOAL_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+    ];
+
+    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Its disposition and identity are checked under the session writer lock.
+    pub async fn follow_waiting_goal(
+        &self,
+        session: String,
+        goal_id: String,
+        task: Option<String>,
+        foreground_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // Engine construction can add effective grants (e.g. skill tools)
+        // outside grants.tools. Refuse instead of changing the pinned grants
+        // or offering those tools during a foreground continuation.
+        if self
+            .policy
+            .granted_tools
+            .iter()
+            .any(|tool| !Self::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(HarnessError::Config(
+                "goal-follow requires only scoped local file tools in the effective tool policy"
+                    .into(),
+            ));
+        }
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: task.unwrap_or_else(|| "The fresh Workboard check below confirmed that the original goal can make progress. Take the next authorized action from the original task for the verified issue below. Do not just restate the task. Keep the existing tool and approval limits.".into()),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs { waiting_goal: Some(goal_id), deadline: Some(foreground_deadline), ..RunInputs::default() },
+        ).await
+    }
+
+    /// Resume one explicitly enrolled goal. The enrollment is rechecked with
+    /// the normal writer lock, before any repair and at the admission boundary.
+    pub async fn resume_enrolled_goal(
+        &self,
+        session: String,
+        worker: crate::goal_worker::Pin,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: "A fresh Workboard check has identified the next authorized step for the original goal. Use the verified scope above and preserve all existing approval and effect limits. Do not repeat completed writes.".into(),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs {
+                waiting_goal: Some(worker.goal_id.clone()),
+                worker: Some(worker),
+                deadline: Some(deadline.min(Instant::now() + Duration::from_secs(self.policy.limits.deadline_secs))),
+                ..RunInputs::default()
+            },
+        ).await
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1369,33 +1731,6 @@ impl Engine {
             .await
     }
 
-    pub(crate) async fn run_a2a_new_session(
-        &self,
-        session_id: String,
-        req: RunRequest,
-        metadata: crate::journal::A2aUserMessage,
-        cancel: CancellationToken,
-    ) -> Result<RunOutcome, HarnessError> {
-        if req.session_id.is_some() {
-            return Err(HarnessError::SessionInvalid(
-                "A2A new-session run needs a request without a session id".into(),
-            ));
-        }
-        let mut engine = self.clone();
-        engine.policy.limits.auto_compact_bytes = 0;
-        engine
-            .run_owned(
-                req,
-                cancel,
-                Some(session_id),
-                RunInputs {
-                    a2a_user_message: Some(metadata),
-                    ..RunInputs::default()
-                },
-            )
-            .await
-    }
-
     // Dropping a surface future requests cancellation, but does not abort the
     // owned Engine. It keeps the session lock until child cleanup has joined.
     async fn run_owned(
@@ -1455,6 +1790,12 @@ impl Engine {
             local_skill,
             remote_skill,
             deadline,
+            fresh_goal,
+            review,
+            recovery,
+            acp_cancellation,
+            waiting_goal,
+            worker,
             a2a_user_message,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
@@ -1477,7 +1818,71 @@ impl Engine {
             .clone()
             .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let lock = self.store.lock(&session_id)?;
+        let acquired;
+        let lock = if let Some(recovery) = &recovery {
+            if recovery.journal != self.store.path(&session_id)? {
+                return Err(HarnessError::SessionInvalid(
+                    "goal recovery belongs to a different session store".into(),
+                ));
+            }
+            &recovery.lock
+        } else {
+            acquired = self.store.lock(&session_id)?;
+            &acquired
+        };
+        // A terminal local goal uses a separate read-only gate before ordinary resume
+        // can open the journal writer or clamp to the historical work deadline.
+        if resumed
+            && review == ReviewRun::Ordinary
+            && waiting_goal.is_none()
+            && recovery.is_none()
+            && worker.is_none()
+        {
+            if let Some(result) =
+                durable_goal::verified_local_readback(self, &req, &session_id, &cancel, deadline)
+                    .await?
+            {
+                return Ok(result);
+            }
+        }
+        if let Some(worker) = &worker {
+            worker.gate.validate_scope(&self.store, &session_id)?;
+            let _control = worker.gate.require_armed(worker)?;
+            worker.verify_tool_workspace(&self.registry)?;
+            let goal = worker.gate.verify_journal()?;
+            if goal.binding.goal_id != worker.goal_id
+                || !matches!(
+                    goal.disposition,
+                    GoalDisposition::Waiting | GoalDisposition::Runnable
+                )
+            {
+                return Err(HarnessError::SessionInvalid(
+                    "enrolled goal identity or disposition changed; no turn admitted".into(),
+                ));
+            }
+        }
+        let wait_for_review = review != ReviewRun::Ordinary;
+        if review == ReviewRun::Retry {
+            // Inspect under the same writer lock as admission and reject
+            // before ordinary resume can repair tails or settle old effects.
+            if let Some(recovery) = &recovery {
+                let (state, records, journal_sha256) =
+                    self.store.recovery_snapshot(&session_id, lock)?;
+                self.check_resume(&state, &req)?;
+                let (point, _) =
+                    durable_goal::check_supervised_wait(self, &state, &records, journal_sha256)?;
+                if recovery.point != point || cancel.is_cancelled() {
+                    return Err(HarnessError::SessionInvalid(
+                        "the recovery admission changed or was stopped".into(),
+                    ));
+                }
+            } else {
+                let state = self.store.inspect(&session_id)?;
+                self.check_resume(&state, &req)?;
+                let records = self.store.records(&session_id)?;
+                durable_goal::check_retry(self, &state, &records)?;
+            }
+        }
         // Report (never fix) loose pre-existing state; computed before anything
         // is created so only what an earlier build or the operator made shows.
         let loose = self.store.loose_state(Some(&session_id));
@@ -1490,8 +1895,33 @@ impl Engine {
 
         let mut instr_change: Option<(String, String)> = None;
         let mut grants_change: Option<(Option<String>, Vec<String>)> = None;
+        let mut first_goal_prompt = false;
         let (mut journal, mut state): (Journal, SessionState) = if resumed {
             if let Ok(inspected) = self.store.inspect(&session_id) {
+                if let Some(allocation) = fresh_goal
+                    .as_ref()
+                    .filter(|a| a.id == session_id && inspected.records == 1)
+                {
+                    let path = self.store.path(&session_id)?;
+                    let current =
+                        crate::private::open_read(self.store.home(), &path)?.metadata()?;
+                    let original = &allocation.journal;
+                    // Replacing or repairing the journal changes its file identity
+                    // or change time even if it contains only the header again.
+                    if inspected.torn_tail.is_some()
+                        || inspected.unterminated_tail
+                        || current.dev() != original.dev()
+                        || current.ino() != original.ino()
+                        || current.ctime() != original.ctime()
+                        || current.ctime_nsec() != original.ctime_nsec()
+                    {
+                        return Err(HarnessError::SessionInvalid(
+                            "allocated ACP goal session changed before its first prompt; start a new one"
+                                .into(),
+                        ));
+                    }
+                    first_goal_prompt = true;
+                }
                 if inspected
                     .messages
                     .iter()
@@ -1500,8 +1930,17 @@ impl Engine {
                     self.check_resume(&inspected, &req)?;
                     self.check_history_images(&session_id, &inspected.messages)?;
                 }
+                let records = self.store.records(&session_id)?;
+                if review != ReviewRun::Retry
+                    && self
+                        .goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.waits_for_review())
+                {
+                    durable_goal::require_retry_after_disconnect(&records)?;
+                }
                 if (self.delegation.is_some()
-                    || self.store.records(&session_id)?.iter().any(|r| {
+                    || records.iter().any(|r| {
                         matches!(
                             r,
                             Record::DelegationEnvelope { .. } | Record::ChildOf { .. }
@@ -1515,7 +1954,14 @@ impl Engine {
             ));
                 }
             }
-            let (mut j, st) = self.store.open_for_run(&session_id, &lock)?;
+            let (mut j, st) = match &recovery {
+                Some(recovery) => self.store.open_for_recovery(
+                    &session_id,
+                    lock,
+                    &recovery.point.journal_sha256,
+                )?,
+                None => self.store.open_for_run(&session_id, lock)?,
+            };
             (instr_change, grants_change) = self.check_resume(&st, &req)?;
             // Inbox files left by a dead owner: injected ones are only deleted,
             // the rest end rejected. Never replayed.
@@ -1536,7 +1982,13 @@ impl Engine {
 
         // Never silently reopen a child independently or remove an existing
         // aggregate allowance by changing config/acknowledging an interruption.
-        let records = self.store.records(&session_id)?;
+        let records = if recovery.is_some() {
+            journal.recovery_records()?
+        } else {
+            self.store.records(&session_id)?
+        };
+        first_goal_prompt &= !state.repaired_tail && records.len() == 1;
+        let resume_goal = resumed && !first_goal_prompt;
         if records.iter().any(|r| matches!(r, Record::ChildOf { .. })) && shared_budget.is_none() {
             return Err(HarnessError::SessionInvalid("owned child cannot be resumed independently; inspect its journal and parent correlation".into()));
         }
@@ -1545,8 +1997,39 @@ impl Engine {
             && !records.iter().any(|f| matches!(f, Record::ChildFinished { task_id: id, .. } if id == task_id)))) {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
-        let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
-        let mut goal_state = records
+        let goal_progress = durable_goal::bind(self, &mut journal, &records, resume_goal)?;
+        if let Some(expected) = waiting_goal.as_deref() {
+            if !goal_progress.as_ref().is_some_and(|goal| {
+                goal.binding.goal_id == expected
+                    && (goal.disposition == GoalDisposition::Waiting
+                        || (worker.is_some() && goal.disposition == GoalDisposition::Runnable))
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal identity or waiting disposition changed; no turn admitted"
+                        .into(),
+                ));
+            }
+            if !self.policy.granted_tools.iter().any(|name| {
+                self.registry.get(name).is_some_and(|tool| {
+                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                })
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal has no available allowed tool; no turn admitted".into(),
+                ));
+            }
+        }
+
+        let verification = records.iter().position(|record| {
+            matches!(
+                record,
+                Record::GoalDisposition {
+                    disposition: GoalDisposition::Verified,
+                    ..
+                }
+            )
+        });
+        let mut goal_state = records[..verification.unwrap_or(records.len())]
             .iter()
             .rev()
             .find_map(|record| match record {
@@ -1619,8 +2102,15 @@ impl Engine {
                 new_tools: self.grants.tools.clone(),
             })?;
         }
+        let goal_view = (goal_progress.is_some() && self.sink.wants_goal_view())
+            .then(crate::goal::view::Live::default);
+        if goal_view.is_some() {
+            goal_state.enable_view();
+        }
         let mut ctx = Ctx {
             goal_progress,
+            acp_cancellation,
+            goal_view,
             child: None,
             jobs: None,
             budget,
@@ -1645,7 +2135,7 @@ impl Engine {
         ctx.emit(Event::SessionStarted {
             agent_id: self.store_agent(),
             model: self.provider.model().to_string(),
-            resumed,
+            resumed: resume_goal,
             repaired_tail: state.repaired_tail,
         });
         for (path, m) in loose {
@@ -1729,7 +2219,10 @@ impl Engine {
                     "run interrupted with an owned background command job of unknown outcome",
                 )
             } else if state.dangling.is_empty() {
-                ("failed", "run interrupted before completion; no tool attempt with unknown effect recorded")
+                (
+                    "failed",
+                    durable_goal::INTERRUPTED_RUN_WITHOUT_UNKNOWN_EFFECT,
+                )
             } else {
                 (
                     "uncertain",
@@ -1746,6 +2239,7 @@ impl Engine {
             state.open_run = None;
         }
         if !unacked.is_empty() {
+            durable_goal::block_unknown_effect(self, &mut ctx)?;
             return Err(HarnessError::InterruptedEffect(unacked));
         }
         jobs::reconcile_open_jobs(&mut ctx.journal, &mut state)?;
@@ -1773,18 +2267,58 @@ impl Engine {
             )?;
         }
 
-        if resumed {
-            if let Some(waiting) = durable_goal::preflight(
+        let mut worker_dispatch = None;
+        if resume_goal {
+            if let (Some(verifier), Some(_)) = (
+                &self.goal,
+                ctx.goal_progress
+                    .as_ref()
+                    .filter(|goal| !goal.disposition.terminal()),
+            ) {
+                if let Some(goal) = verifier.workboard() {
+                    goal.restore_review(&mut goal_state, &records);
+                }
+            }
+            let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
+            let preflight = durable_goal::preflight(
                 self,
                 &mut ctx,
                 &state,
+                &records,
                 &mut goal_state,
                 &mut req.task,
-                &cancel,
-                deadline,
+                durable_goal::PreflightControl {
+                    cancel: &cancel,
+                    deadline,
+                    wait_for_review,
+                    supervised_recovery: recovery.is_some(),
+                    foreground_follow: foreground_task_len.is_some(),
+                    worker_dispatch: worker.as_ref().map(|_| &mut worker_dispatch),
+                },
             )
-            .await?
-            {
+            .await?;
+            let preflight = match (preflight, foreground_task_len) {
+                (None, Some(len)) => {
+                    // Frame the validated scope before the operator's pre-armed
+                    // instruction. This is still one admitted, budgeted request.
+                    let verified_scope = req.task.split_off(len);
+                    req.task = format!(
+                        "{}\n\n[Operator continuation within the verified scope]\n{}",
+                        verified_scope.trim(),
+                        req.task
+                    );
+                    // Until admission, a signal or deadline stops only the follow.
+                    pre_check(&cancel, deadline).map(|stop| {
+                        durable_goal::not_admitted(
+                            &session_id,
+                            stop_status(stop),
+                            stop_reason(stop),
+                        )
+                    })
+                }
+                (outcome, _) => outcome,
+            };
+            if let Some(waiting) = preflight {
                 if let Some(goal) = &ctx.goal_progress {
                     ctx.emit(Event::GoalStatus {
                         goal_id: goal.binding.goal_id.clone(),
@@ -1795,6 +2329,20 @@ impl Engine {
                 return Ok(waiting);
             }
         }
+        // The control lock serializes pause/drain/cancel with the durable
+        // admission below. It is released before the admitted turn executes.
+        let worker_control = if let Some(worker) = &worker {
+            let gate = worker.gate.require_armed(worker)?;
+            worker.verify_tool_workspace(&self.registry)?;
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(HarnessError::SessionInvalid(
+                    "goal worker stopped before admission".into(),
+                ));
+            }
+            Some(gate)
+        } else {
+            None
+        };
         // ---- admit the run ----
         let run_id = uuid::Uuid::new_v4().to_string();
         ctx.run_id = Some(run_id.clone());
@@ -1807,11 +2355,22 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if let Some(observation) = worker_dispatch {
+            // Only an armed, durably admitted worker owns this ready revision.
+            // A drain before RunAdmitted leaves it available to the next owner.
+            ctx.journal.append(&Record::GoalEvidence {
+                observation: observation.clone(),
+            })?;
+            goal_state = observation;
+        }
+        if waiting_goal.is_some() {
+            durable_goal::transition(&mut ctx, GoalDisposition::Runnable, None)?;
+        }
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
-            a2a: a2a_user_message,
             images: images.clone(),
+            a2a: a2a_user_message,
         })?;
         if limits.local_run_control {
             ctx.journal.append(&Record::RunControlEnabled {
@@ -1822,6 +2381,7 @@ impl Engine {
             run_id: run_id.clone(),
             system_sha256: system_sha.clone(),
         })?;
+        drop(worker_control);
         // Reopen only after the durable run start. Terminal settle fences this
         // same admission boundary before taking its final inbox snapshot.
         crate::followup::activate(&self.store, &session_id)?;
@@ -1856,6 +2416,9 @@ impl Engine {
         ctx.emit(Event::RunStarted {
             system_sha256: system_sha,
         });
+        if let Some(goal) = &self.goal {
+            ctx.emit_goal_view(goal, None, false);
+        }
         if let Some(h) = &self.before_stop {
             let c = &h.cfg;
             ctx.journal.append(&Record::HookConfigured {
@@ -1889,7 +2452,6 @@ impl Engine {
             .filter(|n| ctx.registry.get(n).is_some())
             .cloned()
             .collect();
-        let tool_defs = ctx.registry.callback_defs_for(&granted);
         let model_context = limits
             .model_context
             .as_ref()
@@ -1898,11 +2460,7 @@ impl Engine {
             model_context.and_then(|cfg| cfg.input_budget(self.provider.model()));
         let offered_tool_defs = |registry: &ToolRegistry| {
             let selected = mcp_selected.as_ref().map(|s| s.names()).unwrap_or_default();
-            tool_defs
-                .iter()
-                .filter(|def| !registry.is_deferred(&def.name) || selected.contains(&def.name))
-                .cloned()
-                .collect::<Vec<_>>()
+            registry.defs_for_selection(&granted, &selected)
         };
         let mut turns = 0u32;
         let mut used = 0u32;
@@ -1913,17 +2471,17 @@ impl Engine {
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
             && self.provider.capabilities().streaming
-            && self.provider.allows_interrupted_stream_retry()
             // Do not replay a possibly billed reasoning request or spend
             // the same adaptive escalation twice on interrupted transport.
-            && self.provider.reasoning_policy().is_none();
+            && self.provider.reasoning_policy().is_none()
+            && self.provider.allows_interrupted_stream_retry();
         let mut stream_retry_available = stream_recovery;
 
         use crate::provider::strands::Callback;
         // Dispatch only callbacks initiated by Strands. The journaled round is
         // retained for exact call IDs and skipped-result accounting, not to
         // schedule model calls or execute tools.
-        let outcome = crate::provider::strands::drive(tool_defs.clone(), async |mut driver| {
+        let outcome = crate::provider::strands::drive(&granted, async |mut driver| {
             let mut pending = None;
             // Admission is pinned to the exact outbound definition subset per
             // request, not whichever selectors have run since its response.
@@ -2641,11 +3199,13 @@ impl Engine {
                             last_active_checkpoint_estimate,
                         );
                         if threshold > 0
+                            // A bound Responses continuation still needs the full tool history.
+                            && !working_run.requires_tool_history()
                             && self.goal.is_none()
-                            // An exact-model opt-in is required in shared runs. The
-                            // legacy byte-only mode does not request shared summaries.
+                            // Only an owned child with an exact-model opt-in can use a
+                            // shared checkpoint. A delegating root also carries a budget.
                             && ((self.delegation.is_none() && ctx.budget.is_none())
-                                || (model_input_budget.is_some() && ctx.budget.is_some()))
+                                || (owned_child && model_input_budget.is_some() && ctx.budget.is_some()))
                             // Keep the complete four-message tail plus at least one
                             // earlier complete exchange; a shorter history is left to
                             // the existing pre-resume trigger rather than churning a
@@ -3791,6 +4351,24 @@ impl Engine {
         } else {
             (status, reason)
         };
+        let transport_lost = status == RunStatus::Cancelled
+            && ctx
+                .goal_progress
+                .as_ref()
+                .is_some_and(|goal| !goal.disposition.terminal())
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.waits_for_review())
+            && ctx
+                .acp_cancellation
+                .as_ref()
+                .is_some_and(AcpCancellation::transport_lost);
+        let reason = if transport_lost {
+            Some(durable_goal::ACP_DISCONNECTED.into())
+        } else {
+            reason
+        };
         // Only a FAILED run carries the diagnostic of the request that failed
         // it; a stop that won the race (cancel/deadline) does not.
         let diag = ctx
@@ -3819,7 +4397,9 @@ impl Engine {
             provider_failure: diag,
             context_limit: context_limit.clone(),
         })?;
-        if ctx.goal_progress.is_some() {
+        if transport_lost {
+            durable_goal::note_transport_interruption(ctx)?;
+        } else if ctx.goal_progress.is_some() {
             let next = match status {
                 RunStatus::Completed => GoalDisposition::Verified,
                 RunStatus::Cancelled => GoalDisposition::Cancelled,
@@ -3844,6 +4424,13 @@ impl Engine {
                     .map(crate::journal::goals::Reason::classify),
             };
             durable_goal::transition(ctx, next, code)?;
+        }
+        if let (Some(goal), Some(view)) = (&self.goal, &mut ctx.goal_view) {
+            let reason = crate::goal::view::Reason::finished(status, reason.as_deref());
+            if !reason.keeps_observation() {
+                view.mark_historical();
+            }
+            ctx.emit_goal_view(goal, Some(reason), true);
         }
         ctx.emit(Event::RunFinished {
             status: status.as_str().into(),
@@ -4025,19 +4612,30 @@ impl Engine {
                 return Ok(Some((RunStatus::LimitExceeded, "shared_tool_limit".into())));
             }
         }
+        if let Some(reason) = self
+            .mcp
+            .as_ref()
+            .and_then(|host| host.unavailable_tool_reason(&call.name))
+            .filter(|_| {
+                self.policy.effective_approval(&call.name, Effect::Unknown) != ApprovalMode::Deny
+            })
+        {
+            self.append_result(ctx, messages, &cr, "not_executed", &reason, false)?;
+            return Ok(None);
+        }
         if ctx.registry.is_deferred(&call.name)
             && !offered.is_some_and(|names| names.contains(&call.name))
         {
-            let reason = "deferred MCP tool was not offered with its schema on this request";
+            let reason = "deferred MCP tool was not offered with its schema on this request; use MCP discovery to select it first";
             ctx.emit(Event::ToolDenied {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
                 reason: reason.into(),
             });
-            self.append_result(ctx, messages, &cr, "denied", reason, false)?;
+            self.append_result(ctx, messages, &cr, "not_executed", reason, false)?;
             return Ok(None);
         }
-        if ctx.check_id.is_some() && call.name.starts_with("mcp_discover__") {
+        if ctx.check_id.is_some() && crate::mcp::is_discovery_tool(&call.name) {
             self.append_result(
                 ctx,
                 messages,

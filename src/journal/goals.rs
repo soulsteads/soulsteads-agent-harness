@@ -47,6 +47,7 @@ pub enum Reason {
     ReviewerPending,
     ReviewerChanged,
     ReviewerStopped,
+    ReviewerReadbackUnavailable,
     NoActionableWork,
     PermissionRequired,
     ReadbackUnavailable,
@@ -72,7 +73,7 @@ impl Reason {
                 "peer_changed" | "peer_context_changed" => Self::ReviewerChanged,
                 "parent_cancelled" => Self::ReviewerStopped,
                 "dispatch_unknown" => Self::UnknownEffect,
-                _ => Self::ReadbackUnavailable,
+                _ => Self::ReviewerReadbackUnavailable,
             };
         }
         match reason.split_once(':').map_or(reason, |(prefix, _)| prefix) {
@@ -80,7 +81,7 @@ impl Reason {
             "goal_reviewer_pending" => Self::ReviewerPending,
             "goal_reviewer_changed" => Self::ReviewerChanged,
             "goal_reviewer_blocked" => Self::ReviewerStopped,
-            "goal_reviewer_evidence_invalid" => Self::ReadbackUnavailable,
+            "goal_reviewer_evidence_invalid" => Self::ReviewerReadbackUnavailable,
             "goal_no_actionable_work" | "goal_no_progress" => Self::NoActionableWork,
             "goal_permission_required" => Self::PermissionRequired,
             "goal_evidence_unavailable" | "goal_evidence_stale" | "goal_wrong_identity" => {
@@ -144,8 +145,6 @@ pub struct Progress {
     pub disposition: Disposition,
     pub revision: u64,
     pub reason: Option<Reason>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ReviewerProgress>,
 }
 
@@ -158,7 +157,6 @@ impl Progress {
             disposition: Disposition::Runnable,
             revision: 0,
             reason: None,
-
             reviewer: None,
         }
     }
@@ -384,6 +382,14 @@ mod tests {
             ("goal_reviewer_pending: waiting", Reason::ReviewerPending),
             ("goal_awaiting_review: waiting", Reason::IndependentReview),
             ("goal_reviewer_blocked: stopped", Reason::ReviewerStopped),
+            (
+                "goal_reviewer_evidence_invalid: excluded detail",
+                Reason::ReviewerReadbackUnavailable,
+            ),
+            (
+                "goal_evidence_unavailable: excluded detail",
+                Reason::ReadbackUnavailable,
+            ),
             (
                 "goal_reviewer: peer_context_changed: excluded detail",
                 Reason::ReviewerChanged,

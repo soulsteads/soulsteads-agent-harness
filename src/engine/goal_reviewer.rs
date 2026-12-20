@@ -29,11 +29,11 @@ pub(super) enum Gate {
 
 impl Reviewer {
     pub(crate) fn from_config(config: &Config) -> Option<Self> {
-        let alias = config.goal.as_ref()?.independent_reviewer.as_ref()?;
+        let alias = config.goal.as_ref()?.independent_reviewer()?;
         let peer = config.a2a_peers.get(alias)?.clone();
         Some(Self {
-            alias: alias.clone(),
-            peers: [(alias.clone(), peer)].into(),
+            alias: alias.to_owned(),
+            peers: [(alias.to_owned(), peer)].into(),
             output_limit: config.limits.tool_output_max_bytes,
         })
     }

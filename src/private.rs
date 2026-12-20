@@ -125,6 +125,17 @@ pub fn rename_new(home: &Path, from: &Path, to: &Path) -> io::Result<()> {
         .map_err(|e| refusal(to, e))
 }
 
+/// Replace a sibling directory entry atomically without traversing it.
+pub(crate) fn rename_replace(home: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let (dir, f, t) = match (from.parent(), from.file_name(), to.parent(), to.file_name()) {
+        (Some(d), Some(f), Some(d2), Some(t)) if d == d2 => (d, f, t),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not siblings")),
+    };
+    Dir::open_base(home)?
+        .rename_replace(split(home, dir)?, f, t)
+        .map_err(|e| refusal(to, e))
+}
+
 /// Best-effort removal of one file beneath `home` (errors are ignored; used to
 /// clean up our own half-created temp file without masking the real error).
 pub fn remove_quiet(home: &Path, path: &Path) {
@@ -140,6 +151,11 @@ pub fn remove_quiet(home: &Path, path: &Path) {
 /// Open an existing file for appending (never follows a symlink).
 pub fn open_append(home: &Path, path: &Path) -> io::Result<File> {
     open(home, path, libc::O_WRONLY | libc::O_APPEND)
+}
+
+/// Open an existing file to verify and then append through the same descriptor.
+pub(crate) fn open_read_append(home: &Path, path: &Path) -> io::Result<File> {
+    open(home, path, libc::O_RDWR | libc::O_APPEND)
 }
 
 /// Open an existing file for writing (never follows a symlink).
