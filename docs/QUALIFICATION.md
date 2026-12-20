@@ -60,11 +60,28 @@ python3 tests/fixtures/real_goal_recovery.py \
   --harness /path/to/soulsteads-harness \
   --workboard /path/to/soulsteads-workboard \
   --llama-server /path/to/llama-server \
-  --gguf /path/to/model.gguf
+  --gguf /path/to/model.gguf \
+  --source-commit "$(git rev-parse HEAD)"
 ```
 
 The tested pairing was Workboard v0.4.0 and llama.cpp b13411 running
 Qwen2.5-0.5B-Instruct Q4_K_M. The held follow-up transport is a fixture; the
 model's first tool call and the Workboard review are real. Nothing remote is
-changed and no real account is required. This doesn't qualify Codex, a
-remote reviewer, different models, or the full roadmap.
+changed and no real account is required. Supply the commit used to build
+the binary, not the fixture branch's commit if they differ; the script
+reports both the supplied source pin and measured binary/input digests.
+
+Use the JSON receipt as the manual-resume H0 baseline for roadmap #97.
+The disposable reviewer hashes the artifact independently and rejects a
+same-named, plausible but byte-different file. Workboard rejects a stale
+revision of the review before accepting the current one. After the fresh
+review marks the issue done, leave the session alone for the observation
+window: offline status still says waiting and the journal is unchanged.
+Only the explicit resume verifies the result. The receipt distinguishes
+provider requests (including the held request), actual model responses,
+tool writes, operator interventions, and the bounded observation interval.
+
+This does not prove foreground wake, general artifact correctness, Codex,
+a remote reviewer, different models, or the full roadmap. Run
+`cargo test --locked --test goal_boundary` alongside it for the ordinary-run,
+budget/cancellation, concurrency, and synthetic unknown-effect controls.

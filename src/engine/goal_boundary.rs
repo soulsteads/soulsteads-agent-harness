@@ -37,7 +37,11 @@ impl Engine {
                 None
             );
         }
-        let decision = if ctx.goal_permission_denied {
+        let decision = if super::goal_reviewer::awaiting_read(ctx) {
+            GoalDecision::Pause {
+                reason: "goal_reviewer_pending: resume this goal to check the existing independent reviewer".into(),
+            }
+        } else if ctx.goal_permission_denied {
             GoalDecision::Pause {
                 reason: "goal_permission_required: an operation was denied in this run; inspect the recorded tool result".into(),
             }
