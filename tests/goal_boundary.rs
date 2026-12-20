@@ -200,6 +200,100 @@ async fn continues_with_verified_work_and_finishes_only_on_fresh_reviewed_done()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn newly_actionable_work_still_needs_a_prompt_on_the_manual_baseline() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![
+        ok(text_body("Waiting for review")),
+        ok(text_body("Explicitly resumed the ready task")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.kill_on_drop(true)
+            .env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home());
+        cmd
+    };
+    let initial = invoke()
+        .args(["run", "Wait for the reviewed task"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!initial.status.success(), "{initial:?}");
+    let initial = String::from_utf8(initial.stdout).unwrap();
+    assert!(initial.contains("goal_awaiting_review"), "{initial}");
+    let session = initial
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let journal = setup.session_path(&session);
+    let before = std::fs::read(&journal).unwrap();
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+
+    // With the same epic ID and a strictly newer revision, the fixture now
+    // returns an authorized ready child and eventually a reviewed-done epic.
+    workboard.seen.lock().unwrap().expected.extend([
+        (
+            "DEMO-1",
+            StatusCode::OK,
+            detail(epic("in_progress", 3), vec![ready_child()]),
+            None,
+        ),
+        (
+            "DEMO-2",
+            StatusCode::OK,
+            detail(ready_child(), vec![]),
+            None,
+        ),
+        current(epic("done", 4)),
+    ]);
+
+    let status = invoke()
+        .args(["goal-status", &session])
+        .output()
+        .await
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["disposition"], "waiting");
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
+
+    let resumed = invoke()
+        .args(["run", "--session", &session, "Continue the reviewed task"])
+        .output()
+        .await
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("DEMO-2 under epic DEMO-1"));
+    }
+    assert_eq!(
+        workboard.seen.lock().unwrap().requests,
+        ["DEMO-1", "DEMO-1", "DEMO-2", "DEMO-1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn review_canceled_wrong_stale_and_unavailable_evidence_pause() {
     let mut wrong = epic("done", 5);
     wrong["created_at"] = 99.into();
@@ -653,5 +747,39 @@ async fn durable_goals_do_not_admit_a_separate_compaction_request() {
             .contains("compaction is not admitted for durable goal sessions"),
         "{compact:?}"
     );
+    // Removing the verifier from a fresh configuration does not turn the
+    // recorded durable session into an ordinary compactable chat.
+    let ordinary = dir.path().join("ordinary.toml");
+    let configured = std::fs::read_to_string(&config).unwrap();
+    let (ordinary_config, _) = configured.split_once("[goal]").unwrap();
+    std::fs::write(&ordinary, ordinary_config).unwrap();
+    let reopen = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.arg("--config")
+            .arg(&ordinary)
+            .arg("--home")
+            .arg(setup.home())
+            .args(["context", "compact", "--session", sid]);
+        cmd
+    };
+    let unacknowledged = reopen().output().await.unwrap();
+    assert!(!unacknowledged.status.success(), "{unacknowledged:?}");
+    let refusal: Value = serde_json::from_slice(&unacknowledged.stdout).unwrap();
+    assert_eq!(refusal["code"], "grants_changed");
+
+    // Even explicit acknowledgment by this fixture's operator still does
+    // not give a bound goal a new checkpoint reservation.
+    let reopened = reopen()
+        .arg("--allow-grants-change")
+        .output()
+        .await
+        .unwrap();
+    assert!(!reopened.status.success(), "{reopened:?}");
+    assert!(
+        String::from_utf8_lossy(&reopened.stdout)
+            .contains("compaction is not admitted for durable goal sessions"),
+        "{reopened:?}"
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 5);
     assert_eq!(std::fs::read(journal).unwrap(), before);
 }

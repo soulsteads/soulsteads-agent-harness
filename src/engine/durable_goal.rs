@@ -117,8 +117,9 @@ pub(super) async fn preflight(
     let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
         return Ok(None);
     };
+    let session_id = ctx.session_id.clone();
     let paused = |status, reason: String| RunOutcome {
-        session_id: ctx.session_id.clone(),
+        session_id: session_id.clone(),
         // No new run was admitted and no run lifecycle event was published.
         run_id: String::new(),
         status,
@@ -128,7 +129,6 @@ pub(super) async fn preflight(
         tool_calls: 0,
         error: None,
     };
-    let session_id = ctx.session_id.clone();
     let disposition = current.disposition;
     if disposition == Disposition::Cancelled || cancel.is_cancelled() {
         let result = paused(RunStatus::Cancelled, "goal_cancelled".into());
@@ -149,6 +149,28 @@ pub(super) async fn preflight(
     }
     if let Some(stop) = pre_check(cancel, deadline) {
         return Ok(Some(paused(stop_status(stop), stop_reason(stop))));
+    }
+
+    match super::goal_reviewer::check(engine, ctx, cancel, deadline).await? {
+        super::goal_reviewer::Gate::Proceed => {}
+        super::goal_reviewer::Gate::Waiting(reason) => {
+            let result = paused(RunStatus::Blocked, reason);
+            transition(ctx, Disposition::Waiting)?;
+            return Ok(Some(result));
+        }
+        super::goal_reviewer::Gate::Blocked(reason) => {
+            let result = paused(RunStatus::Blocked, reason);
+            transition(ctx, Disposition::Blocked)?;
+            return Ok(Some(result));
+        }
+        super::goal_reviewer::Gate::Stopped(stop) => {
+            let status = stop_status(stop);
+            let result = paused(status, stop_reason(stop));
+            if status == RunStatus::Cancelled {
+                transition(ctx, Disposition::Cancelled)?;
+            }
+            return Ok(Some(result));
+        }
     }
 
     let mut decision = super::guarded(verifier.check(verifier_state), cancel, deadline).await;
