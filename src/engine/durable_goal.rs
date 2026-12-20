@@ -160,7 +160,7 @@ pub(super) async fn preflight(
         super::goal_reviewer::Gate::Proceed => {}
         super::goal_reviewer::Gate::Waiting(reason) => {
             let result = paused(RunStatus::Blocked, reason);
-            transition(ctx, Disposition::Waiting, Some(Reason::IndependentReview))?;
+            transition(ctx, Disposition::Waiting, Some(Reason::ReviewerPending))?;
             return Ok(Some(result));
         }
         super::goal_reviewer::Gate::Blocked(reason) => {

@@ -28,6 +28,7 @@ fn human_goal_status(
     session: &str,
     goal: &soulsteads_harness::journal::goals::Progress,
     last_readback: Option<u128>,
+    reviewer_observed_at: Option<u128>,
     recorded_open_run: bool,
 ) -> String {
     use soulsteads_harness::journal::goals::{Disposition, Reason};
@@ -40,6 +41,12 @@ fn human_goal_status(
     };
     let reason = match goal.reason {
         Some(Reason::IndependentReview) => "independent review is pending",
+        Some(Reason::ReviewerPending) => "the A2A reviewer is still working",
+        Some(Reason::ReviewerChanged) => "the original A2A reviewer binding could not be confirmed",
+        Some(Reason::ReviewerStopped) => "the A2A reviewer stopped without completing the review",
+        Some(Reason::ReviewerReadbackUnavailable) => {
+            "no valid A2A reviewer observation is available"
+        }
         Some(Reason::NoActionableWork) => "no eligible work is ready",
         Some(Reason::PermissionRequired) => "an operation needs permission",
         Some(Reason::ReadbackUnavailable) => "no fresh valid Workboard evidence",
@@ -72,8 +79,15 @@ fn human_goal_status(
     } else {
         "eligible if inactive; cancel-goal checks the writer lock"
     };
+    let reviewer_readback = if goal.reviewer.is_some() {
+        let observed = reviewer_observed_at
+            .map_or_else(|| "none recorded".into(), |ms| format!("Unix ms {ms}"));
+        format!("\nLast exact A2A reviewer observation (not Workboard approval): {observed}.")
+    } else {
+        String::new()
+    };
     format!(
-        "Goal {} (session {}, revision {})\n{}: {}.\n{}: {}.\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        "Goal {} (session {}, revision {})\n{}: {}.\n{}: {}.{reviewer_readback}\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
         terminal_safe(&goal.binding.goal_id, false),
         terminal_safe(session, false),
         goal.revision,
@@ -1175,14 +1189,21 @@ async fn main() -> ExitCode {
                         "owner_live": null, "recorded_open_run_id": recorded_active_run,
                         "reported_tokens": usage.known_tokens(), "responses_with_unknown_usage": usage.unknown_requests(),
                     });
+                    let reviewer_observed_at = goal.reviewer.as_ref().and_then(|reviewer| {
+                        records.iter().rev().find_map(|(ts, record)| {
+                            matches!(record, Record::GoalReviewerObserved { attempt_id, .. }
+                                if attempt_id == &reviewer.dispatch.attempt_id).then_some(*ts)
+                        })
+                    });
                     if let Some(reviewer) = &goal.reviewer {
                         result["reviewer"] = json!({
                             "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
                             "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                            "last_observed_at_ms": reviewer_observed_at,
                         });
                     }
                     let human_view = human.then(|| {
-                        human_goal_status(&session, &goal, ts, recorded_active_run.is_some())
+                        human_goal_status(&session, &goal, ts, reviewer_observed_at, recorded_active_run.is_some())
                     });
                     Ok((result, human_view, goal.disposition.terminal()))
                 });
