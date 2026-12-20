@@ -29,11 +29,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Build a standalone candidate from the selected revision
+      - name: Verify exact checkout and install pinned Rust
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: Cache locked Rust research dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+        with:
+          workspaces: . -> target
+          key: harness-research-dev-1.100.0-${{ hashFiles('Cargo.lock') }}
+          cache-bin: 'false'
+          cache-workspace-crates: 'false'
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+      - name: Build a standalone candidate from the selected revision
+        run: |
+          set -euo pipefail
           cargo +"$RUST_TOOLCHAIN" build --locked --bin soulsteads-harness
           install -m 0755 target/debug/soulsteads-harness "$RUNNER_TEMP/soulsteads-harness"
       - name: Qualify no-network and local transport controls first
