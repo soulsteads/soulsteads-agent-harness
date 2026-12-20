@@ -338,6 +338,7 @@ mcp_max_result_bytes = 4096
         with config.open("a") as f:
             f.write(f"""
 [[mcp_servers]]
+defer_tools = false
 name = "memory"
 transport = "http"
 url = "http://127.0.0.1:{mcp.server_port}{mcp.route}"

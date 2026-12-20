@@ -213,26 +213,20 @@ impl ToolRegistry {
     }
 
     pub fn defs_for(&self, granted: &std::collections::BTreeSet<String>) -> Vec<ToolDef> {
-        self.filtered_defs_for(granted, false)
+        self.defs_for_selection(granted, &std::collections::BTreeSet::new())
     }
 
-    /// Internal Strands callback aliases only; not a model-visible catalog.
-    pub(crate) fn callback_defs_for(
+    /// Construct definitions only for the current request's admission set.
+    pub(crate) fn defs_for_selection(
         &self,
         granted: &std::collections::BTreeSet<String>,
-    ) -> Vec<ToolDef> {
-        self.filtered_defs_for(granted, true)
-    }
-
-    fn filtered_defs_for(
-        &self,
-        granted: &std::collections::BTreeSet<String>,
-        include_deferred: bool,
+        selected: &std::collections::BTreeSet<String>,
     ) -> Vec<ToolDef> {
         self.tools
             .values()
             .filter(|t| {
-                granted.contains(t.name()) && (include_deferred || !self.is_deferred(t.name()))
+                granted.contains(t.name())
+                    && (!self.is_deferred(t.name()) || selected.contains(t.name()))
             })
             .map(|t| ToolDef {
                 name: t.name().to_string(),

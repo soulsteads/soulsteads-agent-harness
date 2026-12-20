@@ -18,6 +18,7 @@ pub(crate) const MAX_PINS: usize = 16;
 #[serde(deny_unknown_fields)]
 pub struct Pin {
     sha256: String,
+    defer_tools: Option<bool>,
     #[serde(default)]
     tools: BTreeMap<String, ApprovalMode>,
 }
@@ -54,11 +55,15 @@ impl Manifest {
         if url.query().is_some() || url.fragment().is_some() {
             return Err(invalid("MCP URL must not contain a query or fragment"));
         }
-        manifest.server(BTreeMap::new()).validate()?;
+        manifest.server(BTreeMap::new(), None).validate()?;
         Ok(manifest)
     }
 
-    fn server(&self, tools: BTreeMap<String, ApprovalMode>) -> McpServerConfig {
+    fn server(
+        &self,
+        tools: BTreeMap<String, ApprovalMode>,
+        defer_tools: Option<bool>,
+    ) -> McpServerConfig {
         McpServerConfig {
             name: self.name.clone(),
             transport: McpTransport::Http,
@@ -76,7 +81,7 @@ impl Manifest {
             tools,
             skills: false,
             refresh_before_call: false,
-            defer_tools: false,
+            defer_tools,
             source: Default::default(),
             require_single_link: false,
         }
@@ -186,5 +191,5 @@ pub fn install(home: &Path, source: &Path) -> Result<Installed, HarnessError> {
 }
 
 pub(crate) fn resolve(home: &Path, pin: &Pin) -> Result<McpServerConfig, HarnessError> {
-    Ok(load(home, &pin.sha256)?.server(pin.tools.clone()))
+    Ok(load(home, &pin.sha256)?.server(pin.tools.clone(), pin.defer_tools))
 }
