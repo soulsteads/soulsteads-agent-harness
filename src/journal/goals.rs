@@ -39,6 +39,44 @@ impl Disposition {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerDispatch {
+    pub run_id: String,
+    pub attempt_id: String,
+    pub peer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerReceipt {
+    pub attempt_id: String,
+    pub task_id: String,
+    pub receipt_offset: usize,
+    pub receipt_sha256: String,
+    pub context_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReviewerProgress {
+    pub dispatch: ReviewerDispatch,
+    pub receipt: Option<ReviewerReceipt>,
+    pub last_state: Option<String>,
+    read_pending: bool,
+}
+
+impl ReviewerProgress {
+    pub(crate) fn terminal(&self) -> bool {
+        self.last_state.as_deref().is_some_and(|state| {
+            matches!(
+                state,
+                "TASK_STATE_COMPLETED"
+                    | "TASK_STATE_FAILED"
+                    | "TASK_STATE_CANCELED"
+                    | "TASK_STATE_REJECTED"
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Progress {
     pub binding: Binding,
@@ -46,6 +84,7 @@ pub struct Progress {
     pub tools_reserved: u32,
     pub disposition: Disposition,
     pub revision: u64,
+    pub reviewer: Option<ReviewerProgress>,
 }
 
 impl Progress {
@@ -56,6 +95,7 @@ impl Progress {
             tools_reserved: 0,
             disposition: Disposition::Runnable,
             revision: 0,
+            reviewer: None,
         }
     }
 
@@ -80,6 +120,95 @@ impl Progress {
             Resource::ModelRequest => self.requests_reserved = ordinal,
             Resource::ToolCall => self.tools_reserved = ordinal,
         }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_reviewer_dispatch(
+        &mut self,
+        dispatch: ReviewerDispatch,
+    ) -> Result<(), HarnessError> {
+        if self.disposition != Disposition::Runnable
+            || self.reviewer.is_some()
+            || uuid::Uuid::parse_str(&dispatch.attempt_id).is_err()
+            || uuid::Uuid::parse_str(&dispatch.run_id).is_err()
+            || !crate::config::valid_a2a_alias(&dispatch.peer)
+        {
+            return Err(invalid("invalid or duplicate durable reviewer dispatch"));
+        }
+        self.reviewer = Some(ReviewerProgress {
+            dispatch,
+            receipt: None,
+            last_state: None,
+            read_pending: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn reviewer_receipt(
+        &mut self,
+        receipt: ReviewerReceipt,
+    ) -> Result<(), HarnessError> {
+        let reviewer = self
+            .reviewer
+            .as_mut()
+            .ok_or_else(|| invalid("reviewer receipt precedes dispatch"))?;
+        if self.disposition.terminal()
+            || reviewer.receipt.is_some()
+            || reviewer.dispatch.attempt_id != receipt.attempt_id
+            || receipt.receipt_sha256.len() != 64
+            || receipt.context_sha256.len() != 64
+        {
+            return Err(invalid("invalid or duplicated durable reviewer receipt"));
+        }
+        reviewer.receipt = Some(receipt);
+        Ok(())
+    }
+
+    pub(crate) fn next_reviewer_read(&self) -> Option<u32> {
+        (!self.disposition.terminal()
+            && self.tools_reserved < self.binding.max_tools
+            && self
+                .reviewer
+                .as_ref()
+                .is_some_and(|r| r.receipt.is_some() && !r.terminal()))
+        .then(|| self.tools_reserved + 1)
+    }
+
+    pub(crate) fn reserve_reviewer_read(&mut self, ordinal: u32) -> Result<(), HarnessError> {
+        if self.next_reviewer_read() != Some(ordinal) {
+            return Err(invalid(
+                "unexpected, exhausted or out-of-order reviewer read",
+            ));
+        }
+        self.tools_reserved = ordinal;
+        self.reviewer
+            .as_mut()
+            .expect("admitted reviewer")
+            .read_pending = true;
+        Ok(())
+    }
+
+    pub(crate) fn reviewer_observed(
+        &mut self,
+        attempt_id: &str,
+        state: &str,
+    ) -> Result<(), HarnessError> {
+        let reviewer = self
+            .reviewer
+            .as_mut()
+            .ok_or_else(|| invalid("reviewer observation precedes dispatch"))?;
+        if self.disposition.terminal()
+            || !reviewer.read_pending
+            || reviewer.terminal()
+            || reviewer.dispatch.attempt_id != attempt_id
+            || !crate::a2a::valid_task_state(state)
+        {
+            return Err(invalid(
+                "reviewer observation has no matching read reservation",
+            ));
+        }
+        reviewer.read_pending = false;
+        reviewer.last_state = Some(state.into());
         Ok(())
     }
 
@@ -128,6 +257,22 @@ pub fn progress_iter<'a>(
                 }
                 goal = Some(Progress::new(binding.clone()));
             }
+            Record::GoalReviewerDispatchReserved { dispatch } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer dispatch precedes goal binding"))?
+                .reserve_reviewer_dispatch(dispatch.clone())?,
+            Record::GoalReviewerReceipt { receipt } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer receipt precedes goal binding"))?
+                .reviewer_receipt(receipt.clone())?,
+            Record::GoalReviewerReadReserved { ordinal } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer read precedes goal binding"))?
+                .reserve_reviewer_read(*ordinal)?,
+            Record::GoalReviewerObserved { attempt_id, state } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer observation precedes goal binding"))?
+                .reviewer_observed(attempt_id, state)?,
             Record::GoalReserved { resource, ordinal } => goal
                 .as_mut()
                 .ok_or_else(|| invalid("goal reservation precedes the binding"))?
