@@ -41,6 +41,20 @@ impl Engine {
             ));
         }
         let records = self.store.records(sid)?;
+        // A manual checkpoint does not participate in the durable goal's
+        // cumulative reservation or persisted deadline. Keep both checkpoint
+        // entry points closed until that accounting is proven. The journal
+        // check also covers an operator reopening with a different config.
+        if self.goal.is_some()
+            || records
+                .iter()
+                .any(|record| matches!(record, Record::GoalBound { .. }))
+        {
+            return Err(HarnessError::Unsupported(
+                "compaction is not admitted for durable goal sessions".into(),
+            ));
+        }
+
         if self.delegation.is_some()
             || records.iter().any(|r| {
                 matches!(
@@ -159,14 +173,7 @@ impl Engine {
                 done.status = stop_reason(stop);
             }
             Ok(Err(e)) => {
-                done.diagnostic = ProviderDiagnostic::from_error(
-                    &e,
-                    1,
-                    &reservation.endpoint_sha256,
-                    &reservation.model,
-                    false,
-                    None,
-                );
+                record_provider_failure(&mut done, &reservation, &e);
             }
             Ok(Ok(resp)) => {
                 done.prompt_tokens = resp.usage.prompt_tokens;
@@ -241,15 +248,11 @@ impl Engine {
         let Ok(preview) = self.preview_next(req) else {
             return;
         };
-        let overhead = if model_budget.is_some() {
-            let Ok(schema) = schema_estimate(&self.registry.defs_for(&self.policy.granted_tools))
-            else {
-                return;
-            };
-            request_overhead(schema, preview.request_messages)
-        } else {
-            0
-        };
+        let overhead = preview.model_window.as_ref().map_or(0, |window| {
+            window
+                .estimated_schema_tokens
+                .saturating_add(window.estimated_framing_tokens)
+        });
         let threshold = combined_trigger(limits.auto_compact_bytes, model_budget, overhead);
         if preview.before_bytes <= threshold {
             return;
@@ -535,14 +538,7 @@ impl Engine {
         match response {
             Err(stop) => done.status = stop_reason(stop),
             Ok(Err(e)) => {
-                done.diagnostic = ProviderDiagnostic::from_error(
-                    &e,
-                    1,
-                    &reservation.endpoint_sha256,
-                    &reservation.model,
-                    false,
-                    None,
-                )
+                record_provider_failure(&mut done, &reservation, &e);
             }
             Ok(Ok(resp)) => {
                 done.prompt_tokens = resp.usage.prompt_tokens;
@@ -590,25 +586,35 @@ impl Engine {
     }
 }
 
+fn record_provider_failure(done: &mut Completion, reservation: &Reservation, error: &HarnessError) {
+    done.diagnostic = ProviderDiagnostic::from_error(
+        error,
+        1,
+        &reservation.endpoint_sha256,
+        &reservation.model,
+        false,
+        None,
+    );
+    if let HarnessError::Provider {
+        facts: Some(facts), ..
+    } = error
+    {
+        // A refusal remains failed, but its reported usage still counts.
+        if let Some(usage) = &facts.usage {
+            done.prompt_tokens = usage.prompt_tokens;
+            done.completion_tokens = usage.completion_tokens;
+            done.served_model = done
+                .diagnostic
+                .as_ref()
+                .and_then(|d| d.served_model.clone());
+        }
+    }
+}
+
 struct Attempt {
     covered_records: usize,
     finished: bool,
     completed: bool,
-}
-
-/// One content byte per estimated token, plus tool schemas and conservative
-/// framing. This is a trigger, not tokenizer output or proof a request fits.
-pub(super) fn schema_estimate(tools: &[crate::provider::ToolDef]) -> Result<usize, HarnessError> {
-    let bytes = serde_json::to_vec(tools)
-        .map_err(|e| HarnessError::Config(format!("cannot estimate tool schemas: {e}")))?
-        .len();
-    Ok(bytes.saturating_add(tools.len().saturating_mul(32)))
-}
-
-pub(super) fn request_overhead(schema: usize, messages: usize) -> usize {
-    schema
-        .saturating_add(64)
-        .saturating_add(messages.saturating_mul(16))
 }
 
 pub(super) fn combined_trigger(

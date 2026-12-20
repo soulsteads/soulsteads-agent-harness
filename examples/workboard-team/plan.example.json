@@ -1,0 +1,27 @@
+{
+  "origin": "http://127.0.0.1:7878",
+  "epic": {
+    "key": "TEAM-1",
+    "created_at": 1780000000,
+    "actor": "lead",
+    "path": "lead/invoice.py"
+  },
+  "reviewer": {
+    "actor": "reviewer",
+    "key_env": "TEAM_REVIEWER_KEY"
+  },
+  "implementation": {
+    "key": "TEAM-2",
+    "created_at": 1780000001,
+    "actor": "implementation",
+    "key_env": "TEAM_IMPLEMENTATION_KEY",
+    "path": "implementation/draft.py"
+  },
+  "testing": {
+    "key": "TEAM-3",
+    "created_at": 1780000002,
+    "actor": "testing",
+    "key_env": "TEAM_TESTING_KEY",
+    "path": "testing/cases.json"
+  }
+}

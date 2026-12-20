@@ -44,6 +44,10 @@ impl Disposition {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     IndependentReview,
+    ReviewerPending,
+    ReviewerChanged,
+    ReviewerStopped,
+    ReviewerReadbackUnavailable,
     NoActionableWork,
     PermissionRequired,
     ReadbackUnavailable,
@@ -57,21 +61,79 @@ pub enum Reason {
 
 impl Reason {
     pub(crate) fn classify(reason: &str) -> Self {
-        let code = reason.split_once(':').map_or(reason, |(code, _)| code);
-        match code {
+        if let Some(source) = reason.strip_prefix("goal_reviewer: ") {
+            // Reconciliation reports protected static codes. Never retain
+            // peer output or the reason tail as operator status provenance.
+            return match source.split_once(':').map_or(source, |(prefix, _)| prefix) {
+                "grant_revoked"
+                | "read_permission_required"
+                | "A2A peer bearer environment value is missing or invalid" => {
+                    Self::PermissionRequired
+                }
+                "peer_changed" | "peer_context_changed" => Self::ReviewerChanged,
+                "parent_cancelled" => Self::ReviewerStopped,
+                "dispatch_unknown" => Self::UnknownEffect,
+                _ => Self::ReviewerReadbackUnavailable,
+            };
+        }
+        match reason.split_once(':').map_or(reason, |(prefix, _)| prefix) {
             "goal_awaiting_review" => Self::IndependentReview,
+            "goal_reviewer_pending" => Self::ReviewerPending,
+            "goal_reviewer_changed" => Self::ReviewerChanged,
+            "goal_reviewer_blocked" => Self::ReviewerStopped,
+            "goal_reviewer_evidence_invalid" => Self::ReviewerReadbackUnavailable,
             "goal_no_actionable_work" | "goal_no_progress" => Self::NoActionableWork,
             "goal_permission_required" => Self::PermissionRequired,
             "goal_evidence_unavailable" | "goal_evidence_stale" | "goal_wrong_identity" => {
                 Self::ReadbackUnavailable
             }
             "goal_unknown_effect" | "goal_uncertain" => Self::UnknownEffect,
-            "goal_limits" | "goal_request_budget" | "goal_tool_budget" => Self::CumulativeLimit,
+            "goal_limits" | "goal_request_budget" | "goal_tool_budget" | "goal_reviewer_limit" => {
+                Self::CumulativeLimit
+            }
             "goal_inconclusive_reply" => Self::InconclusiveReply,
             "goal_cancelled" => Self::Cancelled,
             "goal_verified" | "goal_verified_done" => Self::Verified,
             _ => Self::ExecutionStopped,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerDispatch {
+    pub run_id: String,
+    pub attempt_id: String,
+    pub peer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerReceipt {
+    pub attempt_id: String,
+    pub task_id: String,
+    pub receipt_offset: usize,
+    pub receipt_sha256: String,
+    pub context_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReviewerProgress {
+    pub dispatch: ReviewerDispatch,
+    pub receipt: Option<ReviewerReceipt>,
+    pub last_state: Option<String>,
+    read_pending: bool,
+}
+
+impl ReviewerProgress {
+    pub(crate) fn terminal(&self) -> bool {
+        self.last_state.as_deref().is_some_and(|state| {
+            matches!(
+                state,
+                "TASK_STATE_COMPLETED"
+                    | "TASK_STATE_FAILED"
+                    | "TASK_STATE_CANCELED"
+                    | "TASK_STATE_REJECTED"
+            )
+        })
     }
 }
 
@@ -83,6 +145,7 @@ pub struct Progress {
     pub disposition: Disposition,
     pub revision: u64,
     pub reason: Option<Reason>,
+    pub reviewer: Option<ReviewerProgress>,
 }
 
 impl Progress {
@@ -94,6 +157,7 @@ impl Progress {
             disposition: Disposition::Runnable,
             revision: 0,
             reason: None,
+            reviewer: None,
         }
     }
 
@@ -118,6 +182,95 @@ impl Progress {
             Resource::ModelRequest => self.requests_reserved = ordinal,
             Resource::ToolCall => self.tools_reserved = ordinal,
         }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_reviewer_dispatch(
+        &mut self,
+        dispatch: ReviewerDispatch,
+    ) -> Result<(), HarnessError> {
+        if self.disposition != Disposition::Runnable
+            || self.reviewer.is_some()
+            || uuid::Uuid::parse_str(&dispatch.attempt_id).is_err()
+            || uuid::Uuid::parse_str(&dispatch.run_id).is_err()
+            || !crate::config::valid_a2a_alias(&dispatch.peer)
+        {
+            return Err(invalid("invalid or duplicate durable reviewer dispatch"));
+        }
+        self.reviewer = Some(ReviewerProgress {
+            dispatch,
+            receipt: None,
+            last_state: None,
+            read_pending: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn reviewer_receipt(
+        &mut self,
+        receipt: ReviewerReceipt,
+    ) -> Result<(), HarnessError> {
+        let reviewer = self
+            .reviewer
+            .as_mut()
+            .ok_or_else(|| invalid("reviewer receipt precedes dispatch"))?;
+        if self.disposition.terminal()
+            || reviewer.receipt.is_some()
+            || reviewer.dispatch.attempt_id != receipt.attempt_id
+            || receipt.receipt_sha256.len() != 64
+            || receipt.context_sha256.len() != 64
+        {
+            return Err(invalid("invalid or duplicated durable reviewer receipt"));
+        }
+        reviewer.receipt = Some(receipt);
+        Ok(())
+    }
+
+    pub(crate) fn next_reviewer_read(&self) -> Option<u32> {
+        (!self.disposition.terminal()
+            && self.tools_reserved < self.binding.max_tools
+            && self
+                .reviewer
+                .as_ref()
+                .is_some_and(|r| r.receipt.is_some() && !r.terminal()))
+        .then(|| self.tools_reserved + 1)
+    }
+
+    pub(crate) fn reserve_reviewer_read(&mut self, ordinal: u32) -> Result<(), HarnessError> {
+        if self.next_reviewer_read() != Some(ordinal) {
+            return Err(invalid(
+                "unexpected, exhausted or out-of-order reviewer read",
+            ));
+        }
+        self.tools_reserved = ordinal;
+        self.reviewer
+            .as_mut()
+            .expect("admitted reviewer")
+            .read_pending = true;
+        Ok(())
+    }
+
+    pub(crate) fn reviewer_observed(
+        &mut self,
+        attempt_id: &str,
+        state: &str,
+    ) -> Result<(), HarnessError> {
+        let reviewer = self
+            .reviewer
+            .as_mut()
+            .ok_or_else(|| invalid("reviewer observation precedes dispatch"))?;
+        if self.disposition.terminal()
+            || !reviewer.read_pending
+            || reviewer.terminal()
+            || reviewer.dispatch.attempt_id != attempt_id
+            || !crate::a2a::valid_task_state(state)
+        {
+            return Err(invalid(
+                "reviewer observation has no matching read reservation",
+            ));
+        }
+        reviewer.read_pending = false;
+        reviewer.last_state = Some(state.into());
         Ok(())
     }
 
@@ -168,6 +321,22 @@ pub fn progress_iter<'a>(
                 }
                 goal = Some(Progress::new(binding.clone()));
             }
+            Record::GoalReviewerDispatchReserved { dispatch } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer dispatch precedes goal binding"))?
+                .reserve_reviewer_dispatch(dispatch.clone())?,
+            Record::GoalReviewerReceipt { receipt } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer receipt precedes goal binding"))?
+                .reviewer_receipt(receipt.clone())?,
+            Record::GoalReviewerReadReserved { ordinal } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer read precedes goal binding"))?
+                .reserve_reviewer_read(*ordinal)?,
+            Record::GoalReviewerObserved { attempt_id, state } => goal
+                .as_mut()
+                .ok_or_else(|| invalid("reviewer observation precedes goal binding"))?
+                .reviewer_observed(attempt_id, state)?,
             Record::GoalReserved { resource, ordinal } => goal
                 .as_mut()
                 .ok_or_else(|| invalid("goal reservation precedes the binding"))?
@@ -204,6 +373,41 @@ mod tests {
                 max_requests: 1,
                 max_tools: 2,
             },
+        }
+    }
+
+    #[test]
+    fn reviewer_provenance_is_typed_and_distinct_from_workboard_review() {
+        for (reason, expected) in [
+            ("goal_reviewer_pending: waiting", Reason::ReviewerPending),
+            ("goal_awaiting_review: waiting", Reason::IndependentReview),
+            ("goal_reviewer_blocked: stopped", Reason::ReviewerStopped),
+            (
+                "goal_reviewer_evidence_invalid: excluded detail",
+                Reason::ReviewerReadbackUnavailable,
+            ),
+            (
+                "goal_evidence_unavailable: excluded detail",
+                Reason::ReadbackUnavailable,
+            ),
+            (
+                "goal_reviewer: peer_context_changed: excluded detail",
+                Reason::ReviewerChanged,
+            ),
+            (
+                "goal_reviewer: grant_revoked: excluded detail",
+                Reason::PermissionRequired,
+            ),
+            (
+                "goal_reviewer: dispatch_unknown: excluded detail",
+                Reason::UnknownEffect,
+            ),
+        ] {
+            let result = Reason::classify(reason);
+            assert_eq!(result, expected);
+            assert!(!serde_json::to_string(&result)
+                .unwrap()
+                .contains("excluded detail"));
         }
     }
 

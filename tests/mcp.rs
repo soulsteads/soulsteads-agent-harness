@@ -13,6 +13,7 @@ use common::*;
 use serde_json::{json, Value};
 use soulsteads_harness::config::{Config, Loaded};
 use soulsteads_harness::events::{Event, VecSink};
+use soulsteads_harness::instructions::sha256_hex;
 use soulsteads_harness::mcp::McpHost;
 use soulsteads_harness::policy::{ApproveAll, Approver, DenyAsk};
 use soulsteads_harness::{
@@ -56,7 +57,7 @@ fn example_named(name: &str) -> PathBuf {
 /// `[[mcp_servers]]` entry for the stdio test server.
 fn stdio_entry(name: &str, default: &str, env: &[(&str, &str)], tools: &[(&str, &str)]) -> String {
     let mut s = format!(
-        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"{default}\"\n",
+        "\n[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"{default}\"\ndefer_tools = false\n",
         example_bin().display()
     );
     s.push_str("[mcp_servers.env]\n");
@@ -309,6 +310,537 @@ async fn opted_in_skills_are_paged_and_verified_only_when_read() {
 }
 
 #[tokio::test]
+async fn remote_entry_activation_is_explicit_framed_and_never_journaled() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("used remote entry"))]).await;
+    let resource_reads = Arc::new(AtomicUsize::new(0));
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_requests: Some(resource_reads.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let s = Setup::new(d.path(), &provider.url);
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+
+    let outcome = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "use the selected entry".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "web",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the explicit, verified remote entry should run");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let wire: Value = serde_json::from_str(&requests[0]).unwrap();
+    let entry = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|body| body.contains("REMOTE-SKILL-BODY"))
+        .expect("selected entry must reach the provider");
+    assert!(entry.contains("trust=\"untrusted\""));
+    assert!(entry.contains(
+        "\n\tleading code\n\tsecond code line\nREMOTE-SKILL-BODY\n\n- first item  \n- second item\n\n```text\n\tindented example\n```\ncontrol example next\n\nEND-"
+    ), "{entry:?}");
+    assert!(!entry.contains('\u{7}'));
+    assert_eq!(
+        resource_reads.load(Ordering::SeqCst),
+        1,
+        "only the selected entry point may be read; supporting files stay lazy"
+    );
+    let raw_journal = std::fs::read_to_string(s.session_path(&outcome.session_id)).unwrap();
+    assert!(
+        !raw_journal.contains("REMOTE-SKILL-BODY"),
+        "remote entry text must never be journaled: {raw_journal}"
+    );
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+fn remote_entry_cli(config: &Path, home: &Path, format: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(BIN);
+    cmd.arg("--config")
+        .arg(config)
+        .arg("--home")
+        .arg(home)
+        .args([
+            "run",
+            "--format",
+            format,
+            "--remote-skill-origin",
+            "web",
+            "--remote-skill-uri",
+            "skill://remote-skill/SKILL.md",
+            "Do not call the provider.",
+        ])
+        .kill_on_drop(true);
+    cmd
+}
+
+#[tokio::test]
+async fn remote_entry_cli_hides_peer_errors_in_jsonl_and_text() {
+    const PEER_DETAIL: &str = "SYNTHETIC-PRIVATE-PEER-DIAGNOSTIC";
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (url, _, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_error: Some(PEER_DETAIL),
+            skills_read_requests: Some(reads.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let setup = Setup::new(d.path(), &provider.url);
+    let cfg = d.path().join("remote-error.toml");
+    std::fs::write(
+        &cfg,
+        format!("{}{}\nskills=true\n", setup.toml(), http::entry(&url, None)),
+    )
+    .unwrap();
+
+    for format in ["jsonl", "text"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(12),
+            remote_entry_cli(&cfg, &setup.home(), format).output(),
+        )
+        .await
+        .expect("CLI skill refusal reached the test deadline")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stdout.contains(PEER_DETAIL), "{stdout}");
+        assert!(!stderr.contains(PEER_DETAIL), "{stderr}");
+        let diagnostic = if format == "jsonl" { stdout } else { stderr };
+        let error: Value = serde_json::from_str(&diagnostic).unwrap();
+        assert_eq!(
+            error,
+            json!({
+                "type": "error",
+                "code": "remote_skill_activation_failed",
+                "message": "the selected remote skill could not be read or verified"
+            })
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().join("agents").exists());
+    server_cancel.cancel();
+}
+
+async fn assert_remote_entry_cli_stop(cancel_read: bool, code: i32, status: &str, reason: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let started = Arc::new(Notify::new());
+    let (url, _, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            skills_read_delay_ms: 60_000,
+            skills_read_started: Some(started.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.limits = if cancel_read {
+        "deadline_secs = 10"
+    } else {
+        "deadline_secs = 1"
+    };
+    let cfg = d.path().join("remote-stop.toml");
+    std::fs::write(
+        &cfg,
+        format!("{}{}\nskills=true\n", setup.toml(), http::entry(&url, None)),
+    )
+    .unwrap();
+    let child = remote_entry_cli(&cfg, &setup.home(), "jsonl")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    tokio::select! {
+        _ = started.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("resource read did not start"),
+        result = &mut output => panic!("CLI ended before the MCP read started: {result:?}"),
+    }
+    if cancel_read {
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let output = tokio::time::timeout(Duration::from_secs(12), output)
+        .await
+        .expect("activation did not stop")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        event,
+        json!({"type": "run_preflight_stopped", "status": status, "reason": reason})
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().join("agents").exists());
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_entry_cli_cancels_in_flight_before_creating_a_session() {
+    assert_remote_entry_cli_stop(true, 4, "cancelled", "cancelled").await;
+}
+
+#[tokio::test]
+async fn remote_entry_cli_times_out_in_flight_before_creating_a_session() {
+    assert_remote_entry_cli_stop(false, 5, "timed_out", "deadline_exceeded").await;
+}
+
+#[tokio::test]
+async fn remote_entry_stays_on_normal_wire_turns_but_out_of_active_compaction_history() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![
+        ok(calls_body(&[(
+            "a",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "b",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "c",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(calls_body(&[(
+            "d",
+            "read_file",
+            r#"{"path":"history.txt"}"#,
+        )])),
+        ok(text_body("Summary: original history retained.")),
+        ok(text_body("Completed after active compaction.")),
+    ])
+    .await;
+    let (url, _state, server_cancel) = http::serve(
+        mcp_server::TestServer {
+            skills: true,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &provider.url);
+    s.limits = "auto_compact_bytes = 4096";
+    std::fs::write(
+        s.workspace().join("history.txt"),
+        "history line\n".repeat(1200),
+    )
+    .unwrap();
+    let entry = http::entry(&url, None).replace(
+        "default_approval=\"allow\"",
+        "default_approval=\"allow\"\nskills=true",
+    );
+    let l = load(&s, &entry);
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+
+    let outcome = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "Use the selected remote entry while checking history.".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "web",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("verified remote entry should survive an accepted active compaction");
+    assert_eq!(outcome.status, RunStatus::Completed);
+
+    let wire = provider.requests.lock().unwrap().clone();
+    assert_eq!(
+        wire.len(),
+        6,
+        "four tool rounds, one compactor, one final turn"
+    );
+    assert!(wire[0].contains("REMOTE-SKILL-BODY"), "{}", wire[0]);
+    assert!(wire[5].contains("REMOTE-SKILL-BODY"), "{}", wire[5]);
+    assert!(
+        !wire[4].contains("REMOTE-SKILL-BODY"),
+        "the compactor must receive selected underlying history, not the transient entry: {}",
+        wire[4]
+    );
+
+    let raw_journal = std::fs::read_to_string(s.session_path(&outcome.session_id)).unwrap();
+    let compaction_used: Value = raw_journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|record: &Value| record["kind"] == "compaction_used")
+        .expect("accepted compaction must record the selected history");
+    let journal_messages = serde_json::to_vec(&compaction_used["messages"]).unwrap();
+    assert_eq!(
+        compaction_used["messages_sha256"],
+        sha256_hex(&journal_messages),
+        "the digest must describe the exact journaled history"
+    );
+    assert!(
+        raw_journal.contains("\"kind\":\"compaction_used\""),
+        "{raw_journal}"
+    );
+    assert!(
+        !raw_journal.contains("REMOTE-SKILL-BODY"),
+        "including CompactionUsed, the journal must retain selected underlying history only: {raw_journal}"
+    );
+    h.shutdown().await;
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn invalid_or_mismatched_remote_entry_refuses_before_provider_or_journal() {
+    for (name, uri) in [
+        ("skill-peer", "skill://remote-skill/SKILL.md"),
+        ("other-origin", "skill://remote-skill/SKILL.md"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let provider = start(vec![]).await;
+        let s = Setup::new(d.path(), &provider.url);
+        let l = load(
+            &s,
+            &stdio_skills_entry(
+                "skill-peer",
+                &[("MCPT_SKILLS", "1"), ("MCPT_SKILLS_BAD_BYTES", "1")],
+            ),
+        );
+        let h = host(&l).await.unwrap();
+        let (e, _) = engine(&l, &s.home(), &h, None);
+        let result = e
+            .run_with_remote_skill(
+                RunRequest {
+                    task: "must not reach the provider".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                name,
+                uri,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.is_err(), "{name} must be rejected");
+        assert!(provider.requests.lock().unwrap().is_empty(), "{name}");
+        assert!(
+            !s.home().join("agents").exists(),
+            "{name} must not open or write a session journal"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn unopted_remote_origin_refuses_before_provider_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let s = Setup::new(d.path(), &provider.url);
+    let l = load(
+        &s,
+        &stdio_entry("skill-peer", "deny", &[("MCPT_SKILLS", "1")], &[]),
+    );
+    let h = host(&l).await.unwrap();
+    let (e, _) = engine(&l, &s.home(), &h, None);
+    let result = e
+        .run_with_remote_skill(
+            RunRequest {
+                task: "must not reach the provider".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            "skill-peer",
+            "skill://remote-skill/SKILL.md",
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(!s.home().join("agents").exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cli_run_frames_only_the_explicit_remote_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = start(vec![ok(text_body("used remote entry"))]).await;
+    let s = Setup::new(d.path(), &provider.url);
+    let cfg = d.path().join("remote-run.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "{}{}",
+            s.toml(),
+            stdio_skills_entry("skill-peer", &[("MCPT_SKILLS", "1")])
+        ),
+    )
+    .unwrap();
+    let (cfg, home) = (
+        cfg.to_string_lossy().into_owned(),
+        s.home().to_string_lossy().into_owned(),
+    );
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(BIN)
+            .args([
+                "--config",
+                &cfg,
+                "--home",
+                &home,
+                "run",
+                "--remote-skill-origin",
+                "skill-peer",
+                "--remote-skill-uri",
+                "skill://remote-skill/SKILL.md",
+                "use it",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("REMOTE-SKILL-BODY"), "{}", requests[0]);
+    assert!(
+        !requests[0].contains("REMOTE-SUPPORT-BODY"),
+        "{}",
+        requests[0]
+    );
+    let store = soulsteads_harness::journal::SessionStore::new(&s.home(), "tester");
+    let sessions = store.list().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let journal = std::fs::read_to_string(store.path(&sessions[0]).unwrap()).unwrap();
+    assert!(!journal.contains("REMOTE-SKILL-BODY"), "{journal}");
+}
+
+#[test]
+fn remote_skill_cli_requires_an_unambiguous_fresh_selector_before_provider_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = runtime.block_on(start(vec![]));
+    let peer_started = d.path().join("peer-started");
+    let peer = format!(
+        r#"
+[[mcp_servers]]
+name = "skill-peer"
+transport = "stdio"
+command = "/usr/bin/touch"
+args = [{peer_started:?}]
+skills = true
+"#
+    );
+    let mut s = Setup::new(d.path(), &provider.url);
+    s.extra_toml = &peer;
+    let cfg = s.config_path();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--home",
+                s.home().to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let resumed = run(&[
+        "run",
+        "--remote-skill-origin",
+        "skill-peer",
+        "--remote-skill-uri",
+        "skill://remote-skill/SKILL.md",
+        "--session",
+        "existing-session",
+        "task",
+    ]);
+    assert_eq!(resumed.status.code(), Some(2), "{resumed:?}");
+    assert!(
+        String::from_utf8_lossy(&resumed.stderr).contains("cannot be used with"),
+        "{resumed:?}"
+    );
+    let missing_pair = run(&["run", "--remote-skill-origin", "skill-peer", "task"]);
+    assert_eq!(missing_pair.status.code(), Some(2), "{missing_pair:?}");
+    assert!(
+        String::from_utf8_lossy(&missing_pair.stderr).contains("required arguments"),
+        "{missing_pair:?}"
+    );
+    let supervised = run(&[
+        "run",
+        "--recover-once",
+        "--remote-skill-origin",
+        "skill-peer",
+        "--remote-skill-uri",
+        "skill://remote-skill/SKILL.md",
+        "task",
+    ]);
+    assert_eq!(supervised.status.code(), Some(2), "{supervised:?}");
+    let error = String::from_utf8_lossy(&supervised.stderr);
+    assert!(
+        error.contains("cannot be used with")
+            && error.contains("--recover-once")
+            && error.contains("--remote-skill-origin")
+            && error.contains("--remote-skill-uri"),
+        "{supervised:?}"
+    );
+    assert!(
+        !peer_started.exists(),
+        "selector rejection started the MCP peer"
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(
+        !s.home().join("agents").exists(),
+        "selector rejection must happen before any session journal"
+    );
+}
+
+#[tokio::test]
 async fn remote_skill_unlisted_uri_reads_verified_bytes_without_adding_to_catalog() {
     let d = tempfile::tempdir().unwrap();
     let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
@@ -383,7 +915,7 @@ async fn direct_unlisted_skill_manifests_are_verified_before_any_resource_read()
         )
         .await;
         let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
-        let entry = http::entry(&url, None).replace(
+        let entry = http::eager_entry(&url, None).replace(
             "default_approval=\"allow\"",
             "default_approval=\"allow\"\nskills=true",
         );
@@ -443,7 +975,7 @@ async fn direct_unlisted_skill_get_obeys_the_call_budget() {
     .await;
     let mut s = Setup::new(d.path(), "http://127.0.0.1:1/model");
     s.limits = "mcp_call_timeout_secs = 1";
-    let entry = http::entry(&url, None).replace(
+    let entry = http::eager_entry(&url, None).replace(
         "default_approval=\"allow\"",
         "default_approval=\"allow\"\nskills=true",
     );
@@ -491,7 +1023,7 @@ async fn unlisted_read_cancellation_reaches_the_pending_skills_get() {
     )
     .await;
     let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
-    let entry = http::entry(&url, None).replace(
+    let entry = http::eager_entry(&url, None).replace(
         "default_approval=\"allow\"",
         "default_approval=\"allow\"\nskills=true",
     );
@@ -587,7 +1119,7 @@ async fn remote_skill_large_reply_does_not_reach_stdio_or_http_resource_validati
         false,
     )
     .await;
-    let web = http::entry(&url, None).replace(
+    let web = http::eager_entry(&url, None).replace(
         "default_approval=\"allow\"",
         "default_approval=\"allow\"\nskills=true",
     );
@@ -635,7 +1167,7 @@ async fn remote_skill_read_uses_the_mcp_call_budget_without_exposing_delayed_tex
     .await;
     let mut s = Setup::new(d.path(), "http://127.0.0.1:1/model");
     s.limits = "mcp_call_timeout_secs = 1";
-    let entry = http::entry(&url, None).replace(
+    let entry = http::eager_entry(&url, None).replace(
         "default_approval=\"allow\"",
         "default_approval=\"allow\"\nskills=true",
     );
@@ -674,7 +1206,7 @@ async fn remote_skill_read_cancellation_is_distinct_and_reaches_the_peer() {
     )
     .await;
     let s = Setup::new(d.path(), "http://127.0.0.1:1/model");
-    let entry = http::entry(&url, None).replace(
+    let entry = http::eager_entry(&url, None).replace(
         "default_approval=\"allow\"",
         "default_approval=\"allow\"\nskills=true",
     );
@@ -869,7 +1401,13 @@ async fn malformed_oversize_and_hostile_tool_definitions_are_rejected_or_bounded
     let h = host(&l).await.unwrap();
     let r = &h.reports()[0];
     let rejected: Vec<&str> = r.tools_rejected.iter().map(|x| x.name.as_str()).collect();
-    for want in ["bad name!", "dup", "huge_schema", "non_object_schema"] {
+    for want in [
+        "bad name!",
+        "café",
+        "dup",
+        "huge_schema",
+        "non_object_schema",
+    ] {
         assert!(
             rejected.contains(&want),
             "{want} not rejected: {rejected:?}"
@@ -988,8 +1526,8 @@ async fn mcp_names_that_differ_by_dash_and_underscore_remain_distinct() {
     .await;
     let mut s = Setup::new(d.path(), &srv.url);
     s.tools = &[];
-    let extra =
-        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let extra = http::eager_entry(&url, None)
+        .replace("default_approval=\"allow\"", "default_approval=\"deny\"");
     let extra =
         format!("{extra}\n[mcp_servers.tools]\nread-item = \"allow\"\nread_item = \"allow\"\n");
     let l = load(&s, &extra);
@@ -1835,6 +2373,10 @@ mod http {
         (url, st, ct)
     }
 
+    pub fn eager_entry(url: &str, header_env: Option<&str>) -> String {
+        format!("{}defer_tools=false\n", entry(url, header_env))
+    }
+
     pub fn entry(url: &str, header_env: Option<&str>) -> String {
         let mut s = format!(
             "\n[[mcp_servers]]\nname=\"web\"\ntransport=\"http\"\nurl=\"{url}\"\ndefault_approval=\"allow\"\n"
@@ -1851,6 +2393,11 @@ async fn installed_plugin_uses_operator_tool_approval_over_real_mcp() {
     let d = tempfile::tempdir().unwrap();
     let (url, st, ct) = http::serve(mcp_server::TestServer::default(), None, false).await;
     let srv = start(vec![
+        ok(call_body(
+            "select",
+            "mcp_discover",
+            r#"{"tool":"mcp__catalog__echo"}"#,
+        )),
         ok(call_body(
             "c1",
             "mcp__catalog__echo",
@@ -1898,7 +2445,7 @@ async fn installed_plugin_uses_operator_tool_approval_over_real_mcp() {
             let (e, sink) = engine(&loaded, &s.home(), &h, None);
             let out = run(&e, "go", None).await.unwrap();
             assert_eq!(out.status, RunStatus::Completed);
-            assert_eq!(results(&sink)[0].2, want);
+            assert_eq!(results(&sink).last().unwrap().2, want);
         } else {
             // Ask is preserved by resolution; every unlisted tool is denied.
             let server = &loaded.config.mcp_servers[0];
@@ -1932,7 +2479,7 @@ async fn http_call_with_static_header_from_env_and_secret_never_recorded() {
     ])
     .await;
     let s = Setup::new(d.path(), &srv.url);
-    let l = load(&s, &http::entry(&url, Some("MCPT_HTTP_AUTH_1")));
+    let l = load(&s, &http::eager_entry(&url, Some("MCPT_HTTP_AUTH_1")));
     let h = host(&l).await.unwrap();
     let r = h.reports()[0].clone();
     assert_eq!(
@@ -1985,11 +2532,11 @@ async fn http_missing_or_wrong_credential_is_unsupported_auth_not_a_hang_and_not
     .await;
     let srv = start(vec![]).await;
     let s = Setup::new(d.path(), &srv.url);
-    let l = load(&s, &http::entry(&url, Some("MCPT_HTTP_AUTH_2")));
+    let l = load(&s, &http::eager_entry(&url, Some("MCPT_HTTP_AUTH_2")));
     let e = host(&l).await.err().unwrap();
     assert_eq!(e.code(), "mcp_auth_unsupported", "{e}");
     assert!(!e.to_string().contains("wrong-value-xyz"));
-    let l = load(&s, &http::entry(&url, None));
+    let l = load(&s, &http::eager_entry(&url, None));
     let e = host(&l).await.err().unwrap();
     assert_eq!(e.code(), "mcp_auth_unsupported", "{e}");
     ct.cancel();
@@ -2013,7 +2560,7 @@ async fn http_legacy_session_server_gets_session_id_and_protocol_version_headers
     ])
     .await;
     let s = Setup::new(d.path(), &srv.url);
-    let l = load(&s, &http::entry(&url, None));
+    let l = load(&s, &http::eager_entry(&url, None));
     let h = host(&l).await.unwrap();
     assert_eq!(h.reports()[0].protocol_version, "2025-11-25");
     assert_eq!(h.reports()[0].lifecycle, "initialize");
@@ -2055,7 +2602,7 @@ async fn http_server_that_is_gone_mid_call_is_unknown_effect() {
     .await;
     let mut s = Setup::new(d.path(), &srv.url);
     s.limits = "mcp_call_timeout_secs = 2";
-    let l = load(&s, &http::entry(&url, None));
+    let l = load(&s, &http::eager_entry(&url, None));
     let h = host(&l).await.unwrap();
     let (e, _) = engine(&l, &s.home(), &h, None);
     let c2 = ct.clone();
@@ -2355,7 +2902,7 @@ async fn http_server_in_another_process_writes_an_artifact_through_an_ask_approv
     ])
     .await;
     let s = Setup::new(d.path(), &srv.url);
-    let entry = http::entry(&url, None).replace("\"allow\"", "\"ask\"");
+    let entry = http::eager_entry(&url, None).replace("\"allow\"", "\"ask\"");
     let l = load(&s, &entry);
     let h = host(&l).await.unwrap();
     let (e, _) = engine(&l, &s.home(), &h, Some(Arc::new(ApproveAll)));
@@ -2376,7 +2923,7 @@ async fn http_server_in_another_process_writes_an_artifact_through_an_ask_approv
 /// byte the CLIENT sends (stdin of the server) is captured to `capture`.
 fn tee_entry(capture: &Path, env: &[(&str, &str)]) -> String {
     let mut s = format!(
-        "\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"/usr/bin/tee {} | {}\"]\ndefault_approval = \"allow\"\n[mcp_servers.env]\n",
+        "\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"/usr/bin/tee {} | {}\"]\ndefault_approval = \"allow\"\ndefer_tools = false\n[mcp_servers.env]\n",
         capture.display(),
         example_bin().display()
     );
@@ -2507,8 +3054,8 @@ async fn mcp_guarded_refresh_revalidates_pinned_definition_without_widening_gran
     let model = start(script).await;
     let mut s = Setup::new(d.path(), &model.url);
     s.tools = &[];
-    let entry =
-        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let entry = http::eager_entry(&url, None)
+        .replace("default_approval=\"allow\"", "default_approval=\"deny\"");
     let loaded = load(
         &s,
         &format!("{entry}refresh_before_call=true\n[mcp_servers.tools]\necho='allow'\n"),
@@ -2578,7 +3125,7 @@ async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_wid
         false,
     )
     .await;
-    const SELECTOR: &str = "mcp_discover__web";
+    const SELECTOR: &str = "mcp_discover";
     const ECHO: &str = "mcp__web__echo";
     let model = start(vec![
         ok(call_body(
@@ -2619,7 +3166,10 @@ async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_wid
         .collect::<String>();
     let entry =
         http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
-    let loaded = load(&s, &format!("{entry}defer_tools=true\n[mcp_servers.tools]\necho='ask'\nhuge_schema='allow'\n{catalog}"));
+    let loaded = load(
+        &s,
+        &format!("{entry}[mcp_servers.tools]\necho='ask'\nhuge_schema='allow'\n{catalog}"),
+    );
     let host = host(&loaded).await.unwrap();
     assert_eq!(host.reports()[0].tools_exposed, [SELECTOR]);
     assert_eq!(host.reports()[0].tools_deferred.len(), 27);
@@ -2637,7 +3187,7 @@ async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_wid
     assert_eq!(
         results
             .iter()
-            .filter(|(tool, status, _)| tool == ECHO && status == "denied")
+            .filter(|(tool, status, _)| tool == ECHO && status == "not_executed")
             .count(),
         3
     );
@@ -2662,6 +3212,16 @@ async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_wid
     for at in [0, 1, 2, 3, 8] {
         assert_eq!(names(&wire[at]), [SELECTOR]);
     }
+    let selector_help = wire[0]["tools"][0]["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(selector_help.contains(r#"{"tool":"mcp__server__tool"}"#));
+    assert!(selector_help.contains("New and resumed runs start with no selections"));
+    assert!(results.iter().any(|(tool, status, text)| {
+        tool == SELECTOR
+            && status == "ok"
+            && text.contains("starting with the next model request in this run")
+    }));
     assert!(!requests[0].contains("dummy_"));
     assert!(requests[2].contains("next_offset"));
     assert!(!requests[2].contains("mcp__web__err"));
@@ -2681,6 +3241,480 @@ async fn deferred_mcp_schemas_stay_off_wire_until_the_next_request_and_never_wid
     drop(requests);
     host.shutdown().await;
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn default_mcp_search_ranks_and_pages_across_servers_without_eager_schemas() {
+    let d = tempfile::tempdir().unwrap();
+    let east_calls = Arc::new(AtomicUsize::new(0));
+    let west_calls = Arc::new(AtomicUsize::new(0));
+    let (east, _, stop_east) = http::serve(
+        mcp_server::TestServer {
+            extra: 25,
+            echo_description: Some(format!("Échos de calibration\n{}", "測".repeat(200))),
+            tool_calls_seen: Some(east_calls.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let (west, _, stop_west) = http::serve(
+        mcp_server::TestServer {
+            extra: 25,
+            bad: true,
+            tool_calls_seen: Some(west_calls.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    const SEARCH: &str = "mcp_discover";
+    const ECHO: &str = "mcp__east__echo";
+    let model = start(vec![
+        ok(calls_body(&[
+            ("unicode", SEARCH, r#"{"query":"ÉCHOS calibration"}"#),
+            ("first", SEARCH, r#"{"query":"dummy","server":"west"}"#),
+            (
+                "second",
+                SEARCH,
+                r#"{"query":"dummy","server":"west","offset":8}"#,
+            ),
+            ("missing", SEARCH, r#"{"query":"no such phrase"}"#),
+            ("bad_page", SEARCH, r#"{"query":"dummy","offset":999}"#),
+        ])),
+        ok(calls_body(&[
+            ("select", SEARCH, r#"{"tool":"mcp__east__echo"}"#),
+            ("duplicate", SEARCH, r#"{"tool":"mcp__west__dup"}"#),
+        ])),
+        ok(calls_body(&[
+            ("invalid", ECHO, r#"{"text":17}"#),
+            ("valid", ECHO, r#"{"text":"qualified lookup"}"#),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let loaded = load(
+        &s,
+        &format!(
+            "{}{}",
+            http::entry(&east, None).replace("name=\"web\"", "name=\"east\""),
+            http::entry(&west, None).replace("name=\"web\"", "name=\"west\"")
+        ),
+    );
+    let host = host(&loaded).await.unwrap();
+    let reports = host.reports();
+    assert!(
+        reports
+            .iter()
+            .map(|r| r.tools_deferred.len())
+            .sum::<usize>()
+            > 64
+    );
+    assert!(reports.iter().all(|r| r.tools_exposed == [SEARCH]));
+    let (e, sink) = engine(&loaded, &s.home(), &host, None);
+
+    assert_eq!(
+        run(&e, "Search the synthetic catalogs", None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+
+    let results = results(&sink);
+    let page = |i: usize| serde_json::from_str::<Value>(&results[i].2).unwrap();
+    let unicode = page(0);
+    assert_eq!(unicode["tools"][0]["tool"], ECHO);
+    let excerpt = unicode["tools"][0]["untrusted_description"]
+        .as_str()
+        .unwrap();
+    assert!(excerpt.starts_with("Échos de calibration 測") && excerpt.ends_with('…'));
+    assert!(excerpt.len() <= 163);
+    let first = page(1);
+    let second = page(2);
+    assert_eq!(first["next_offset"], 8);
+    assert_eq!(second["next_offset"], 16);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(second["tools"].as_array().unwrap().len(), 8);
+    assert!(!results[1].2.contains("mcp__east"));
+    assert_ne!(first["tools"], second["tools"]);
+    assert_eq!(page(3), json!({"tools": [], "next_offset": null}));
+    assert!(results[4].2.contains("invalid MCP catalog page offset"));
+    assert!(results[6]
+        .2
+        .contains("not in the approved deferred MCP catalog"));
+    assert!(results[7]
+        .2
+        .contains("arguments do not match the selected MCP input schema"));
+    assert_eq!(results[8].2, "echo:qualified lookup");
+    assert_eq!(east_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(west_calls.load(Ordering::SeqCst), 0);
+    {
+        let requests = model.requests.lock().unwrap();
+        let initial: Value = serde_json::from_str(&requests[0]).unwrap();
+        let initial_tools = initial["tools"].as_array().unwrap();
+        assert_eq!(initial_tools.len(), 1);
+        assert_eq!(initial_tools[0]["function"]["name"], SEARCH);
+        assert!(!requests[0].contains("dummy_"));
+        let selected: Value = serde_json::from_str(&requests[2]).unwrap();
+        let names = selected["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [ECHO, SEARCH]);
+    }
+    host.shutdown().await;
+    stop_east.cancel();
+    stop_west.cancel();
+}
+
+#[tokio::test]
+async fn default_mcp_admits_the_same_tool_window_and_verifies_terminal_pages() {
+    for count in [64usize, 65, 120] {
+        let d = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let (url, _, stop) = http::serve(
+            mcp_server::TestServer {
+                extra: count - mcp_server::TestServer::default().tools().len(),
+                page: 32,
+                tool_calls_seen: Some(calls.clone()),
+                tool_list_offsets: Some(offsets.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await;
+        const SEARCH: &str = "mcp_discover";
+        const TARGET: &str = "mcp__web__echo";
+        let model = start(vec![
+            ok(calls_body(&[
+                ("find", SEARCH, r#"{"query":"echo"}"#),
+                ("deny_pick", SEARCH, r#"{"tool":"mcp__web__err"}"#),
+            ])),
+            ok(call_body("pick", SEARCH, r#"{"tool":"mcp__web__echo"}"#)),
+            ok(call_body(
+                "invoke",
+                TARGET,
+                r#"{"text":"terminal verified"}"#,
+            )),
+            ok(text_body("done")),
+        ])
+        .await;
+        let mut s = Setup::new(d.path(), &model.url);
+        s.tools = &[];
+        let approvals = "[mcp_servers.tools]\nerr='deny'\ndummy_100='ask'\n";
+        let loaded = load(&s, &format!("{}{approvals}", http::entry(&url, None)));
+        let eager = load(&s, &format!("{}{approvals}", http::eager_entry(&url, None)));
+        let baseline = McpHost::connect(
+            &eager.config.mcp_servers,
+            &eager.config.limits,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let admitted = baseline.reports()[0].tools_exposed.clone();
+        baseline.shutdown().await;
+        offsets.lock().unwrap().clear();
+        let host = host(&loaded).await.unwrap();
+        let report = &host.reports()[0];
+        assert_eq!(report.tools_listed, count);
+        assert_eq!(report.tools_exposed, [SEARCH]);
+        assert_eq!(report.tools_deferred, admitted);
+        assert_eq!(report.tools_deferred.len(), (count - 1).min(64));
+        assert!(report.catalog_issue.is_none());
+        assert!(!report
+            .tools_deferred
+            .iter()
+            .any(|name| name.ends_with("dummy_100")));
+
+        let (e, sink) = engine(&loaded, &s.home(), &host, None);
+        assert_eq!(
+            run(&e, "Look up the fixture", None).await.unwrap().status,
+            RunStatus::Completed
+        );
+        let results = results(&sink);
+        assert!(results[0].2.contains(TARGET));
+        assert_eq!(results[1].1, "error");
+        assert_eq!(results[3].2, "echo:terminal verified");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let pages = (0..count).step_by(32).collect::<Vec<_>>();
+        assert_eq!(*offsets.lock().unwrap(), pages.repeat(3));
+        {
+            let wire = model.requests.lock().unwrap();
+            let first: Value = serde_json::from_str(&wire[0]).unwrap();
+            let first_names = first["tools"].as_array().unwrap();
+            assert_eq!(first_names.len(), 1);
+            assert_eq!(first_names[0]["function"]["name"], SEARCH);
+            assert!(!wire[0].contains(TARGET));
+            assert!(wire[2].contains(TARGET));
+        }
+        host.shutdown().await;
+        stop.cancel();
+    }
+}
+
+#[tokio::test]
+async fn mcp_extra_catalog_pages_can_narrow_but_never_expand_eager_admission() {
+    let d = tempfile::tempdir().unwrap();
+    let mode = Arc::new(AtomicUsize::new(5));
+    let (url, _, stop) = http::serve(
+        mcp_server::TestServer {
+            extra: 107,
+            page: 32,
+            catalog_variant: Some(mode),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await;
+    let model = start(vec![
+        ok(calls_body(&[
+            ("duplicate", "mcp_discover", r#"{"query":"echo"}"#),
+            (
+                "outside_window",
+                "mcp_discover",
+                r#"{"tool":"mcp__web__dummy_100"}"#,
+            ),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &model.url);
+    s.tools = &[];
+    let entry =
+        http::entry(&url, None).replace("default_approval=\"allow\"", "default_approval=\"deny\"");
+    let loaded = load(
+        &s,
+        &format!("{entry}[mcp_servers.tools]\necho='allow'\ndummy_100='allow'\ndummy_1='allow'\n"),
+    );
+    let host = host(&loaded).await.unwrap();
+    let report = &host.reports()[0];
+    assert_eq!(report.tools_listed, 121);
+    assert_eq!(report.tools_deferred, ["mcp__web__dummy_1"]);
+    assert!(report
+        .tools_rejected
+        .iter()
+        .any(|r| r.name == "echo" && r.reason.contains("duplicate")));
+    assert!(report
+        .tools_rejected
+        .iter()
+        .any(|r| r.name == "dummy_100" && r.reason.contains("admission window")));
+    let (e, sink) = engine(&loaded, &s.home(), &host, None);
+    assert_eq!(
+        run(&e, "Read permitted fixtures", None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    let results = results(&sink);
+    assert_eq!(
+        serde_json::from_str::<Value>(&results[0].2).unwrap(),
+        json!({"tools": [], "next_offset":null})
+    );
+    assert_eq!(results[1].1, "error");
+    host.shutdown().await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn default_mcp_refuses_late_catalog_changes_at_selection_and_dispatch() {
+    for (mode, expected, gate) in [
+        (5, "duplicated", 0),
+        (5, "duplicated", 1),
+        (6, "could not read a page", 0),
+        (7, "repeated a cursor", 1),
+        (8, "changed", 1),
+        (10, "mcp_max_list_pages", 1),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let variant = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let (url, _, stop) = http::serve(
+            mcp_server::TestServer {
+                extra: 107,
+                page: 32,
+                catalog_variant: Some(variant.clone()),
+                tool_calls_seen: Some(calls.clone()),
+                tool_list_offsets: Some(offsets.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await;
+        let (model, observed, release) = start_with_response_gate(
+            vec![
+                ok(call_body(
+                    "pick",
+                    "mcp_discover",
+                    r#"{"tool":"mcp__web__echo"}"#,
+                )),
+                ok(call_body(
+                    "invoke",
+                    "mcp__web__echo",
+                    r#"{"text":"must not dispatch"}"#,
+                )),
+                ok(text_body("done")),
+            ],
+            gate,
+        )
+        .await;
+        let mut s = Setup::new(d.path(), &model.url);
+        s.tools = &[];
+        s.limits = "mcp_max_list_pages = 4";
+        let loaded = load(&s, &http::entry(&url, None));
+        let host = host(&loaded).await.unwrap();
+        let (e, sink) = engine(&loaded, &s.home(), &host, None);
+        let task = tokio::spawn(async move { run(&e, "Recheck the fixture", None).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        let request: Value = serde_json::from_str(&model.requests.lock().unwrap()[gate]).unwrap();
+        assert_eq!(request["tools"].as_array().unwrap().len(), gate + 1);
+        assert_eq!(*offsets.lock().unwrap(), [0, 32, 64, 96].repeat(gate + 1));
+        offsets.lock().unwrap().clear();
+        variant.store(mode, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().status, RunStatus::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let pages = if mode == 7 {
+            vec![0, 32, 64]
+        } else {
+            vec![0, 32, 64, 96]
+        };
+        assert_eq!(*offsets.lock().unwrap(), pages);
+        let failed_tool = if gate == 0 {
+            let retry: Value = serde_json::from_str(&model.requests.lock().unwrap()[1]).unwrap();
+            assert_eq!(retry["tools"].as_array().unwrap().len(), 1);
+            assert!(results(&sink)
+                .iter()
+                .any(|(tool, status, _)| { tool == "mcp__web__echo" && status == "not_executed" }));
+            "mcp_discover"
+        } else {
+            "mcp__web__echo"
+        };
+        assert!(
+            results(&sink).iter().any(|(tool, status, output)| {
+                tool == failed_tool
+                    && status == "error"
+                    && output.contains("tool was not dispatched")
+                    && output.contains(expected)
+            }),
+            "case {mode} at request {gate}: {:?}",
+            results(&sink)
+        );
+        host.shutdown().await;
+        stop.cancel();
+    }
+}
+
+#[tokio::test]
+async fn incomplete_mcp_catalogs_keep_healthy_servers_and_report_the_cutoff() {
+    for (mode, page_limit, notice) in [
+        (0, 3, "mcp_max_list_pages"),
+        (6, 16, "could not read a page"),
+        (7, 16, "repeated a cursor"),
+        (9, 16, "mcp_connect_timeout_secs"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let failures = Arc::new(AtomicUsize::new(0));
+        let healthy_calls = Arc::new(AtomicUsize::new(0));
+        let (cut, _, stop_cut) = http::serve(
+            mcp_server::TestServer {
+                extra: 107,
+                page: 32,
+                catalog_variant: Some(Arc::new(AtomicUsize::new(mode))),
+                tool_calls_seen: Some(failures.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await;
+        let (healthy, _, stop_healthy) = http::serve(
+            mcp_server::TestServer {
+                tool_calls_seen: Some(healthy_calls.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await;
+        const SEARCH: &str = "mcp_discover";
+        let model = start(vec![
+            ok(calls_body(&[
+                ("search", SEARCH, r#"{"query":"echo"}"#),
+                ("filtered", SEARCH, r#"{"query":"echo","server":"cut"}"#),
+                ("guess", "mcp__cut__echo", r#"{"text":"must not dispatch"}"#),
+                ("bad_pick", SEARCH, r#"{"tool":"mcp__cut__echo"}"#),
+                ("good_pick", SEARCH, r#"{"tool":"mcp__healthy__echo"}"#),
+            ])),
+            ok(call_body(
+                "invoke",
+                "mcp__healthy__echo",
+                r#"{"text":"healthy peer"}"#,
+            )),
+            ok(text_body("done")),
+        ])
+        .await;
+        let mut s = Setup::new(d.path(), &model.url);
+        s.tools = &[];
+        let limits = format!("mcp_max_list_pages = {page_limit}\nmcp_connect_timeout_secs = 2");
+        s.limits = &limits;
+        let loaded = load(
+            &s,
+            &format!(
+                "{}{}",
+                http::entry(&cut, None).replace("name=\"web\"", "name=\"cut\""),
+                http::entry(&healthy, None).replace("name=\"web\"", "name=\"healthy\""),
+            ),
+        );
+        let host = host(&loaded).await.unwrap();
+        let reports = host.reports();
+        assert!(reports[0].catalog_issue.unwrap().contains(notice));
+        assert!(reports[0].tools_deferred.is_empty());
+        assert!(reports[1].catalog_issue.is_none());
+        let (e, sink) = engine(&loaded, &s.home(), &host, None);
+        assert_eq!(
+            run(&e, "Check the available peer", None)
+                .await
+                .unwrap()
+                .status,
+            RunStatus::Completed
+        );
+        let results = results(&sink);
+        let search: Value = serde_json::from_str(&results[0].2).unwrap();
+        assert_eq!(search["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(search["tools"][0]["tool"], "mcp__healthy__echo");
+        let filtered: Value = serde_json::from_str(&results[1].2).unwrap();
+        assert_eq!(filtered["tools"], json!([]));
+        assert_eq!(filtered["unavailable_servers"][0]["server"], "cut");
+        assert!(filtered["unavailable_servers"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(notice));
+        assert_eq!(results[2].1, "not_executed");
+        assert_eq!(results[3].1, "error");
+        assert!(results[2].2.contains(notice) && results[3].2.contains(notice));
+        assert_eq!(results[5].2, "echo:healthy peer");
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+        host.shutdown().await;
+        stop_cut.cancel();
+        stop_healthy.cancel();
+    }
 }
 
 #[tokio::test]

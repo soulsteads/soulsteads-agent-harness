@@ -69,6 +69,8 @@ pub enum HarnessError {
     /// session write or model request; never dropped or described instead.
     #[error("unsupported media: {0}")]
     UnsupportedMedia(String),
+    #[error("the selected remote skill could not be read or verified")]
+    RemoteSkillActivation,
     /// An attached image failed validation (size, content type, encoding, count).
     #[error("invalid image: {0}")]
     InvalidImage(String),
@@ -155,6 +157,7 @@ impl HarnessError {
             Self::MissingCredential(_) => "missing_credential",
             Self::Unsupported(_) => "unsupported",
             Self::UnsupportedMedia(_) => "unsupported_media",
+            Self::RemoteSkillActivation => "remote_skill_activation_failed",
             Self::InvalidImage(_) => "invalid_image",
             Self::SandboxUnavailable(_) => "sandbox_unavailable",
             Self::A2aDisabled => "a2a_disabled",
@@ -250,6 +253,17 @@ impl HarnessError {
             if category.is_some() {
                 facts.router_error_category = category;
             }
+        }
+        self
+    }
+
+    /// Do not let a replay endpoint turn diagnostic headers into a secret channel.
+    pub(crate) fn without_router_request_id(mut self) -> Self {
+        if let Self::Provider {
+            facts: Some(facts), ..
+        } = &mut self
+        {
+            facts.router_request_id = None;
         }
         self
     }

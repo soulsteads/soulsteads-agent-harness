@@ -24,6 +24,7 @@ pub mod compaction;
 pub mod consumer;
 pub mod evidence;
 pub mod fork;
+pub mod goal_inspection;
 pub mod goals;
 pub mod jobs;
 pub mod observation;
@@ -34,7 +35,7 @@ use crate::provider::{Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn is_harness_id(value: &str) -> bool {
@@ -78,28 +79,24 @@ pub struct ContextLimit {
     pub remedy: String,
 }
 
-/// A2A-only information needed to reconstruct the submitted user message.
-/// Byte ranges refer to the existing journaled `content`; no request JSON or
-/// duplicate message text is retained.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct A2aUserMessage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub text_part_boundaries: Vec<A2aTextPartBoundary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct A2aTextPartBoundary {
-    pub start: usize,
-    pub end: usize,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
     GoalBound {
         binding: goals::Binding,
+    },
+    GoalReviewerDispatchReserved {
+        dispatch: goals::ReviewerDispatch,
+    },
+    GoalReviewerReceipt {
+        receipt: goals::ReviewerReceipt,
+    },
+    GoalReviewerReadReserved {
+        ordinal: u32,
+    },
+    GoalReviewerObserved {
+        attempt_id: String,
+        state: String,
     },
     GoalEvidence {
         observation: crate::goal::GoalState,
@@ -382,10 +379,6 @@ pub enum Record {
     UserMessage {
         run_id: String,
         content: String,
-        /// Minimal A2A history projection; absent for ordinary CLI/ACP runs and
-        /// legacy records. Contains no raw request envelope.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        a2a: Option<A2aUserMessage>,
         /// Attached images (references only; the bytes are in the session's image
         /// sidecar). Omitted when empty so records written before images existed
         /// re-serialize byte-identically.
@@ -1078,6 +1071,56 @@ impl SessionStore {
         Ok((j, state))
     }
 
+    /// Pin one exact byte snapshot under the session writer lock. The boundary
+    /// check and digest are derived from the same read, not separate lookups.
+    pub(crate) fn recovery_snapshot(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+    ) -> Result<(SessionState, Vec<Record>, String), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        let records = records_from_bytes(&bytes)?;
+        Ok((state, records, crate::instructions::sha256_hex(&bytes)))
+    }
+
+    /// Recovery never repairs a journal. Check the fingerprint on the exact
+    /// descriptor that will receive records while the writer lock is held.
+    pub(crate) fn open_for_recovery(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+        expected_sha256: &str,
+    ) -> Result<(Journal, SessionState), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read_append(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if crate::instructions::sha256_hex(&bytes) != expected_sha256 {
+            return Err(HarnessError::SessionInvalid(
+                "the recovery journal changed before opening its writer".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        if state.torn_tail.is_some() || state.unterminated_tail {
+            return Err(HarnessError::SessionInvalid(
+                "supervised recovery cannot repair an incomplete journal".into(),
+            ));
+        }
+        let journal = Journal {
+            file: std::sync::Arc::new(std::sync::Mutex::new(file)),
+            path,
+        };
+        Ok((journal, state))
+    }
+
     /// Is another live process holding this session's lock right now?
     /// Read-only: it never creates the lock file (no file = no writer) and
     /// takes nothing it does not release immediately. Advisory and racy by
@@ -1090,7 +1133,10 @@ impl SessionStore {
             Err(e) => return Err(HarnessError::LockUnreadable(e.to_string())),
         };
         match f.try_lock_shared() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                f.unlock()?;
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -1143,9 +1189,10 @@ impl SessionStore {
         let mut f = crate::private::open_lock(&self.home, &lp)?;
         match f.try_lock() {
             Ok(()) => {
-                f.set_len(0)?;
-                let _ = write!(f, "{}", std::process::id());
-                Ok(SessionLock { _file: f })
+                let mut guard = SessionLock { _file: f };
+                guard._file.set_len(0)?;
+                let _ = write!(guard._file, "{}", std::process::id());
+                Ok(guard)
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(HarnessError::SessionLocked(holder_pid(&mut f)))
@@ -1187,6 +1234,16 @@ pub struct SessionLock {
     _file: File,
 }
 
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // flock follows the open file description. A concurrent child spawn
+        // can briefly share it before close-on-exec, so closing just our File
+        // is not enough to release the lock promptly on normal completion.
+        // Never remove the lock file or unlock before the owning guard drops.
+        let _ = self._file.unlock();
+    }
+}
+
 pub struct Journal {
     file: std::sync::Arc<std::sync::Mutex<File>>,
     path: PathBuf,
@@ -1205,6 +1262,21 @@ impl Journal {
             file: self.file.clone(),
             path: self.path.clone(),
         })
+    }
+
+    /// Use the already-verified read/append descriptor, rather than resolving
+    /// the journal path again to build supervised recovery history.
+    pub(crate) fn recovery_records(&self) -> Result<Vec<Record>, HarnessError> {
+        let mut bytes = Vec::new();
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| HarnessError::Journal("journal writer poisoned".into()))?;
+            file.rewind()?;
+            file.read_to_end(&mut bytes)?;
+        }
+        records_from_bytes(&bytes)
     }
 
     pub fn append(&mut self, r: &Record) -> Result<(), HarnessError> {
@@ -1521,6 +1593,18 @@ fn decode_line(raw: &[u8], offset: usize) -> Result<Option<Line>, HarnessError> 
     })
 }
 
+fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>, HarnessError> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+        if let Some(line) = decode_line(raw, offset)? {
+            out.push(line.record);
+        }
+        offset += raw.len();
+    }
+    Ok(out)
+}
+
 fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
     let mut st = SessionState::default();
     let mut scan = Scan::default();
@@ -1613,6 +1697,10 @@ fn apply(
     }
     match r {
         Record::GoalBound { .. }
+        | Record::GoalReviewerDispatchReserved { .. }
+        | Record::GoalReviewerReceipt { .. }
+        | Record::GoalReviewerReadReserved { .. }
+        | Record::GoalReviewerObserved { .. }
         | Record::GoalEvidence { .. }
         | Record::GoalReserved { .. }
         | Record::GoalDisposition { .. }
@@ -1963,6 +2051,34 @@ mod lock_pid_tests {
             other => panic!("expected SessionLocked, got {:?}", other.err()),
         }
         drop(held);
+    }
+
+    #[test]
+    fn dropping_the_guard_releases_the_lock_with_a_descriptor_alias_open() {
+        let d = tempfile::tempdir().unwrap();
+        let st = SessionStore::new(d.path(), "tester");
+        let session = "session-0001";
+        for shared in [false, true] {
+            let writer = st.lock(session).unwrap();
+            let held = if shared {
+                drop(writer);
+                st.lock_existing_for_read(session).unwrap()
+            } else {
+                writer
+            };
+            // dup shares the flock's open file description, just like the
+            // short interval before a concurrent spawn execs its child.
+            let alias = held._file.try_clone().unwrap();
+            assert!(matches!(
+                st.lock(session),
+                Err(HarnessError::SessionLocked(_))
+            ));
+            drop(held);
+            let next = st.lock(session).expect("the old guard has finished");
+            drop(alias);
+            assert!(st.writer_live(session).unwrap());
+            drop(next);
+        }
     }
 
     #[test]

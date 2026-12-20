@@ -16,11 +16,15 @@
 mod client;
 mod receipts;
 mod reconcile;
+pub(crate) use client::reconcile_configured_task;
+pub(crate) use client::valid_task_state;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{
     SendTool, TaskTool, GET_TOOL, MIN_SEND_OUTPUT, MIN_TASK_OUTPUT, SEND_TOOL, WAIT_TOOL,
 };
 pub use receipts::inspect as inspect_send_receipts;
+pub(crate) use receipts::reconciliation as select_reconciliation;
+pub(crate) use reconcile::authorize as authorize_reconciliation;
 pub use reconcile::{reconcile_peer_task, ReconciledTask};
 
 use crate::config::Loaded;
@@ -114,6 +118,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -145,8 +152,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -503,7 +510,7 @@ fn build_task(
     with_artifacts: bool,
 ) -> Option<Value> {
     let mut started = None;
-    let mut user: Option<(String, Option<crate::journal::A2aUserMessage>)> = None;
+    let mut user = None;
     let mut final_text: Option<String> = None;
     let mut fin: Option<(u128, String, Option<String>)> = None;
     let mut diag: Option<crate::provider::ProviderDiagnostic> = None;
@@ -513,11 +520,8 @@ fn build_task(
         match r {
             Record::RunStarted { run_id, .. } if run_id == task_id => started = Some(*ts),
             Record::UserMessage {
-                run_id,
-                content,
-                a2a,
-                ..
-            } if run_id == task_id => user = Some((content.clone(), a2a.clone())),
+                run_id, content, ..
+            } if run_id == task_id => user = Some(content.clone()),
             Record::AssistantMessage {
                 run_id,
                 content,
@@ -656,36 +660,10 @@ fn build_task(
         }
     }
     let mut hist = vec![];
-    if let Some((u, a2a)) = user {
-        let parts = a2a
-            .as_ref()
-            .and_then(|m| {
-                let spans = &m.text_part_boundaries;
-                if spans.is_empty()
-                    || spans.iter().any(|span| {
-                        span.start > span.end
-                            || span.end > u.len()
-                            || !u.is_char_boundary(span.start)
-                            || !u.is_char_boundary(span.end)
-                    })
-                {
-                    return None;
-                }
-                Some(Value::Array(
-                    spans
-                        .iter()
-                        .map(|span| json!({"text": &u[span.start..span.end]}))
-                        .collect(),
-                ))
-            })
-            .unwrap_or_else(|| json!([{"text": u}]));
-        let message_id = a2a
-            .as_ref()
-            .and_then(|m| m.message_id.clone())
-            .unwrap_or_else(|| format!("{task_id}-user"));
+    if let Some(u) = user {
         hist.push(
-            json!({"messageId": message_id, "contextId": ctx, "taskId": task_id,
-            "role": "ROLE_USER", "parts": parts}),
+            json!({"messageId": format!("{task_id}-user"), "contextId": ctx, "taskId": task_id,
+            "role": "ROLE_USER", "parts": [{"text": u}]}),
         );
     }
     if let Some(t) = &final_text {
@@ -814,7 +792,6 @@ fn refused(e: &HarnessError) -> RpcErr {
 
 struct SendReq {
     text: String,
-    a2a_user_message: crate::journal::A2aUserMessage,
     context_id: Option<String>,
     task_id: Option<String>,
     return_immediately: bool,
@@ -878,7 +855,6 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         )
     };
     let mut text = String::new();
-    let mut text_part_boundaries = Vec::with_capacity(parts.len());
     for p in parts {
         let po = p
             .as_object()
@@ -901,12 +877,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         if !text.is_empty() {
             text.push('\n');
         }
-        let start = text.len();
         text.push_str(t);
-        text_part_boundaries.push(crate::journal::A2aTextPartBoundary {
-            start,
-            end: text.len(),
-        });
     }
     let role_is_user = match m.get("role") {
         Some(Value::String(role)) => role == "ROLE_USER",
@@ -979,13 +950,6 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
     let cfg = params.get("configuration").unwrap_or(&Value::Null);
     Ok(SendReq {
         text,
-        a2a_user_message: crate::journal::A2aUserMessage {
-            message_id: m
-                .get("messageId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            text_part_boundaries,
-        },
         context_id: protojson_field(message, "contextId", "context_id")?
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -1189,7 +1153,6 @@ async fn execute(
     st: Arc<State>,
     entry: Arc<Entry>,
     text: String,
-    a2a_user_message: crate::journal::A2aUserMessage,
     started: oneshot::Sender<String>,
 ) -> Result<RunOutcome, HarnessError> {
     let sink = Arc::new(EntrySink {
@@ -1226,26 +1189,14 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // A2A never runs checkpoint inference before admission. Explicit model
-        // context can trigger compaction only after complete active tool rounds.
-        if entry.fresh {
-            engine
-                .run_a2a_new_session(
-                    entry.context_id.clone(),
-                    mk(None),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
+        let (resume, fresh) = if entry.fresh {
+            (None, Some(entry.context_id.clone()))
         } else {
-            engine
-                .run_a2a_resume(
-                    mk(Some(entry.context_id.clone())),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
-        }
+            (Some(entry.context_id.clone()), None)
+        };
+        engine
+            .run_a2a(mk(resume), fresh, entry.cancel.clone())
+            .await
     }
     .await;
     if let Some(h) = &host {
@@ -1389,16 +1340,11 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
         r.active_by_context.insert(ctx.clone(), entry.clone());
     }
     {
-        let (st2, e2, text, a2a_user_message) = (
-            st.clone(),
-            entry.clone(),
-            req.text.clone(),
-            req.a2a_user_message.clone(),
-        );
+        let (st2, e2, text) = (st.clone(), entry.clone(), req.text.clone());
         let mut runs = st.runs.lock().unwrap();
         while runs.try_join_next().is_some() {}
         runs.spawn(async move {
-            let r = execute(st2.clone(), e2.clone(), text, a2a_user_message, started_tx).await;
+            let r = execute(st2.clone(), e2.clone(), text, started_tx).await;
             let task = {
                 // the task id is whatever the sink registered for this entry
                 let reg = st2.reg.lock().unwrap();
@@ -1853,7 +1799,7 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
     {
         return Err(rerr(
             E_SERVER,
-            "BLOCKING_WAIT_TIMEOUT",
+            BLOCKING_WAIT_TIMEOUT,
             "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
         )
         .meta("taskId", adm.task_id)
