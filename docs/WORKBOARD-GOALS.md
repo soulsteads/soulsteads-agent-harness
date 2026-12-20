@@ -85,3 +85,34 @@ instructions to the model. Only a live Workboard read of the independently
 approved epic can complete the goal. `goal-status` shows reviewer metadata
 without the peer's message. This does not restart or reattach parent-owned
 child processes.
+
+## Follow one goal in the foreground
+
+After a run stops waiting for review or authorized work, an operator can keep
+that same pinned session open without typing another prompt:
+
+```bash
+soulsteads-harness --config agent.toml goal-follow SESSION_ID --wait-seconds 30
+```
+
+This opt-in command accepts one existing waiting Workboard goal and scoped
+local file tools only. If the effective tool set includes skill tools, use
+ordinary `run --session` instead. An optional `--task` supplies an instruction
+when you start waiting, not after a review. The command does not start a
+background service, connect MCP servers, switch models, allow command tools or
+override tool approvals. A poll checks current Workboard evidence under the
+ordinary session lock; polls
+that still find waiting work do not call the model. Only newly actionable
+work can start a model turn, without automatic compaction. The shorter of
+the foreground time limit and the saved goal deadline applies, and prior
+requests and tools remain charged to the same goal.
+
+A revoked viewer key, changed configuration, unavailable evidence, unknown
+effect or changed goal state stops following rather than guessing or
+retrying an uncertain write. Ctrl-C or SIGTERM before a turn is admitted
+(including during the Workboard read) stops following and leaves the goal
+waiting for an operator. A signal during an admitted turn cancels the goal.
+After completion, a new foreground follow of that terminal goal is refused.
+
+See [foreground qualification](FOREGROUND-GOAL-QUALIFICATION.md) to reproduce
+the CLI and live local-model checks.

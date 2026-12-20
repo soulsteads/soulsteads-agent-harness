@@ -312,8 +312,9 @@ stream succeeds, so incomplete attempts are not shown as part of the answer.
 An additional request can incur provider charges even when the failed stream
 reported no usage. Recovery is off by default and does not apply to shared
 delegation budgets, runs with `max_session_tokens`, completion checks, HTTP
-status failures, or malformed stream frames. The JSONL `provider_stream_retry`
-event names the failed request ordinal and stage.
+status failures, malformed stream frames, or refusals already reported by the
+provider. The JSONL `provider_stream_retry` event names the failed request
+ordinal and stage.
 
 `provider.max_tokens` requests a per-response generation limit from the
 provider. Actual usage and spend depend on the provider. The local threshold
