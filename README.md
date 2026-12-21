@@ -6,12 +6,20 @@
 
 **Build a team of agents that can hand off work, review each other’s results, and pick up where they left off.**
 
-Give a lead agent a small patch. It can send the change to an implementer, then ask a separate, read-only reviewer to check the diff. You approve the handoffs and decide what to merge.
+Run one agent for a quick question or give a larger job to a team. Harness records what the agents did so you can review their work, decide what to accept, and come back later without guessing what happened.
 
 [Build a team](#build-a-team-with-a2a) · [Try a read-only task](#run-a-read-only-task) · [Install from source](#install-from-source) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
+
+## What you can do with it
+
+**Ship a small change with a second set of eyes.** Ask a lead to coordinate a clearer error message. It can hand the edit to a worker, send the result to a read-only reviewer, and bring back findings for you to act on. The reviewer can look for a missing test without being able to rewrite the patch.
+
+**Pick up a release checklist tomorrow.** Ask the agent to check what’s ready and what still needs attention. If the session ends mid-task, you can return to see what actually ran and distinguish work that finished from work you still need to verify.
+
+**Start with a single agent.** There’s no team to set up just to ask where a change belongs. Try one read-only task first, then add a separate worker or reviewer when the work warrants it.
 
 ## Build a team with A2A
 
