@@ -55,6 +55,35 @@ class Peer(ResponsesPeer):
                         sse_frame("response.output_item.done", item=C, output_index=1,
                                   sequence_number=3),
                     ]
+                    if s.case in ("added_id_changed", "added_opaque_changed", "lifecycle_omitted",
+                                  "lifecycle_moved", "added_wrong_slot", "duplicate_added",
+                                  "non_reasoning_progress_at_leading_slot", "terminal_only"):
+                        frames = [sse_frame("response.created", response=response(status="in_progress"))]
+                    if s.case == "added_id_changed":
+                        frames.append(sse_frame("response.output_item.added", item=dict(started, id="rs_other"),
+                                                output_index=0, sequence_number=1))
+                    if s.case == "added_opaque_changed":
+                        frames.append(sse_frame("response.output_item.added",
+                                                item=dict(R, encrypted_content=OPAQUE + "-distinct"),
+                                                output_index=0, sequence_number=1))
+                    if s.case == "lifecycle_omitted":
+                        frames.append(sse_frame("response.in_progress", response=response(R, status="in_progress"),
+                                                sequence_number=1))
+                        terminal = response(message("This output must not be emitted."))
+                    if s.case == "lifecycle_moved":
+                        frames.append(sse_frame("response.in_progress", response=response(C, R, status="in_progress"),
+                                                sequence_number=1))
+                    if s.case == "added_wrong_slot":
+                        frames.append(sse_frame("response.output_item.added", item=started,
+                                                output_index=1, sequence_number=1))
+                    if s.case == "duplicate_added":
+                        frames.extend([sse_frame("response.output_item.added", item=started,
+                                                 output_index=0, sequence_number=1),
+                                       sse_frame("response.output_item.added", item=started,
+                                                 output_index=0, sequence_number=2)])
+                    if s.case == "non_reasoning_progress_at_leading_slot":
+                        frames.append(sse_frame("response.output_text.delta", item_id="msg_first",
+                                                delta="ab", logprobs=[], content_index=0, output_index=0, sequence_number=1))
                     if s.case == "no_opaque":
                         frames = frames[:1] + [sse_frame("response.output_item.done", item=C,
                                    output_index=0, sequence_number=1)]
@@ -69,7 +98,7 @@ class Peer(ResponsesPeer):
                 else:
                     self.respond(200, terminal)
             elif n == 1:
-                assert s.case in ("pass", "echo", "denied", "duplicate", "interrupted_followup")
+                assert s.case in ("pass", "echo", "denied", "duplicate", "interrupted_followup", "terminal_only")
                 assert data["input"][2:4] == [R, C], data["input"][2:4]
                 result = data["input"][4]
                 assert len(data["input"]) == 5 and result["call_id"] == C["call_id"]
@@ -145,15 +174,17 @@ retry_interrupted_stream = true
                 assert OPAQUE.encode() not in logs and KEY.encode() not in logs
                 assert not peer.errors, (case, stream, peer.errors)
                 events = [json.loads(line) for line in result.stdout.splitlines()]
-                twice = case in ("pass", "echo", "denied", "duplicate", "interrupted_followup")
+                twice = case in ("pass", "echo", "denied", "duplicate", "interrupted_followup", "terminal_only")
                 assert len(peer.requests) == (2 if twice else 1), (case, stream, events)
-                ok = case in ("pass", "denied")
+                ok = case in ("pass", "denied", "terminal_only")
                 assert (result.returncode == 0) == ok, (case, stream, events)
                 assert (events[-1]["status"] == "completed") == ok, (case, stream, events)
                 calls = [e for e in events if e["type"] == "tool_result"]
                 assert len(calls) == int(twice), (case, stream, events)
+                if not twice:
+                    assert not any(e["type"] in ("assistant_delta", "tool_proposed") for e in events)
                 file = work / "proof.txt"
-                if case in ("pass", "echo", "duplicate", "interrupted_followup"):
+                if case in ("pass", "echo", "duplicate", "interrupted_followup", "terminal_only"):
                     assert file.read_text() == "written once"
                 else:
                     assert not file.exists()
@@ -175,10 +206,126 @@ retry_interrupted_stream = true
                 thread.join()
 
 
+COMPACTION_RESULT = "Earlier fixture writes remain verified. Continue the planned synthetic checks."
+
+
+class CompactionPeer(ResponsesPeer):
+    def do_POST(self):
+        server = self.server
+        try:
+            assert self.path == "/v1/responses"
+            assert self.headers["Authorization"] == "Bearer " + KEY
+            wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert wire["store"] is False and wire["model"] == MODEL
+            if "include" not in wire:
+                server.compaction += 1
+                assert wire["stream"] is False and not wire.get("tools")
+                self.respond(200, response(message(COMPACTION_RESULT)))
+                return
+            request_count = server.working
+            server.working += 1
+            assert wire["include"] == ["reasoning.encrypted_content"]
+            assert wire["max_output_tokens"] == 1024
+            expected = []
+            for prior in range(request_count):
+                item, call = compact_items(prior)
+                expected.extend([item, call, {"type": "function_call_output", "call_id": call["call_id"]}])
+            assert len(wire["input"]) == 2 + len(expected)
+            for actual, item in zip(wire["input"][2:], expected):
+                if item["type"] == "function_call_output":
+                    assert actual["type"] == item["type"] and actual["call_id"] == item["call_id"]
+                    assert "wrote 3000 bytes" in actual["output"]
+                else:
+                    assert actual == item
+            items = compact_items(request_count) if request_count < 4 else (message("fixture complete"),)
+            self.send_sse(sse_frame("response.completed", response=response(*items)))
+        except Exception as error:
+            server.errors.append(type(error).__name__)
+            self.send_error(500)
+
+
+def compact_items(index):
+    return (
+        dict(R, id=f"rs_round_{index}", encrypted_content=f"{OPAQUE}-{index}"),
+        dict(C, id=f"fc_round_{index}", call_id=f"call_round_{index}",
+             arguments=json.dumps({"path": f"proof-{index}.txt", "content": str(index) * 3000})),
+    )
+
+
+def compact_trial(binary):
+    with TemporaryDirectory() as name:
+        root = Path(name)
+        workspace, home, config = (root / path for path in ("workspace", "home", "agent.toml"))
+        workspace.mkdir()
+        with HTTPServer(("127.0.0.1", 0), CompactionPeer) as peer:
+            peer.working, peer.compaction, peer.errors = 0, 0, []
+            thread = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            try:
+                config.write_text(f"""
+[agent]
+id = "fixture"
+instructions = "Fixture"
+[provider]
+kind = "openai-responses"
+base_url = "http://127.0.0.1:{peer.server_port}/v1"
+model = "{MODEL}"
+api_key_env = "FIXTURE_RESPONSES_KEY"
+stream = true
+responses_encrypted_replay = true
+[grants]
+workspace = {json.dumps(str(workspace))}
+tools = ["write_file"]
+[limits]
+max_turns = 8
+max_tool_calls = 4
+deadline_secs = 10
+auto_compact_bytes = 4096
+[limits.model_context]
+model = "{MODEL}"
+window_tokens = 5300
+reserve_output_tokens = 1024
+""")
+                result = subprocess.run([binary, "--config", config, "--home", home, "run", "fixture"],
+                    env={"PATH": os.defpath, "HOME": name, "FIXTURE_RESPONSES_KEY": KEY},
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT)
+                journal, = list(home.glob("agents/*/sessions/*.jsonl"))
+                output = result.stdout + result.stderr + journal.read_bytes()
+                assert OPAQUE.encode() not in output and KEY.encode() not in output
+                entries = [json.loads(line) for line in result.stdout.splitlines()]
+                records = [json.loads(line) for line in journal.read_bytes().splitlines()]
+                attempts = [row.get("call_id") for row in records if row["kind"] == "tool_attempt"]
+                results = [row for row in entries if row["type"] == "tool_result"]
+                observed = {"returncode": result.returncode, "status": entries[-1]["status"],
+                            "compaction_requests": peer.compaction, "working_requests": peer.working,
+                            "tool_attempts": attempts, "tool_results": len(results), "errors": peer.errors,
+                            "completed_checkpoints": sum(
+                                event.get("type") == "in_run_auto_compaction" and event.get("status") == "completed"
+                                for event in entries)}
+                print(json.dumps(observed), flush=True)
+                assert result.returncode == 0 and entries[-1]["final_text"] == "fixture complete", observed
+                assert peer.working == 5 and not peer.compaction and not peer.errors, observed
+                assert attempts == [f"call_round_{index}" for index in range(4)]
+                assert len(results) == 4 and all(row["status"] == "ok" for row in results)
+                assert all((workspace / f"proof-{i}.txt").read_text() == str(i) * 3000 for i in range(4))
+            finally:
+                peer.shutdown()
+                thread.join()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--case")
     args = parser.parse_args()
+    if args.case == "compaction":
+        compact_trial(args.binary.resolve())
+        print("Responses working continuation with compaction enabled passed")
+        raise SystemExit
+    if args.case:
+        trial(args.binary.resolve(), args.case, True)
+        print("Responses SSE case passed: " + args.case)
+        raise SystemExit
     for stream in (False, True):
         for case in ("pass", "off", "bad", "model", "echo", "denied", "no_opaque", "duplicate"):
             trial(args.binary.resolve(), case, stream)
@@ -186,4 +333,8 @@ if __name__ == "__main__":
     trial(args.binary.resolve(), "interrupted_followup", True)
     trial(args.binary.resolve(), "dirty_tail", True)
     trial(args.binary.resolve(), "mismatched", True)
-    print("20 installed CLI Responses encrypted replay checks passed")
+    for case in ("added_id_changed", "added_opaque_changed", "lifecycle_omitted", "lifecycle_moved",
+                 "added_wrong_slot", "duplicate_added", "non_reasoning_progress_at_leading_slot", "terminal_only"):
+        trial(args.binary.resolve(), case, True)
+    compact_trial(args.binary.resolve())
+    print("29 installed Responses continuation checks passed")

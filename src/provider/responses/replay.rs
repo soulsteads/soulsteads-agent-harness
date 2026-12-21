@@ -40,14 +40,7 @@ pub(super) fn parse(item: &Value, key: &str) -> Result<Item, HarnessError> {
     {
         return Err(shape_error());
     }
-    let id = item["id"]
-        .as_str()
-        .filter(|s| {
-            s.starts_with("rs_")
-                && s.len() <= 128
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-        .ok_or_else(shape_error)?;
+    let id = reasoning_id(item, key).ok_or_else(shape_error)?;
     let encrypted = item["encrypted_content"]
         .as_str()
         .filter(|s| {
@@ -57,7 +50,7 @@ pub(super) fn parse(item: &Value, key: &str) -> Result<Item, HarnessError> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
         })
         .ok_or_else(shape_error)?;
-    if id.contains(key) || encrypted.contains(key) {
+    if encrypted.contains(key) {
         return Err(shape_error());
     }
     Ok(Item {
@@ -67,20 +60,104 @@ pub(super) fn parse(item: &Value, key: &str) -> Result<Item, HarnessError> {
     })
 }
 
+fn reasoning_id<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    item["id"]
+        .as_str()
+        .filter(|s| {
+            s.starts_with("rs_")
+                && s.len() <= 128
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .filter(|id| !id.contains(key))
+}
+
 fn empty_or_absent(value: &Value) -> bool {
     value.is_null() || value.as_array().is_some_and(Vec::is_empty)
 }
 
-pub(super) fn progress(item: &Value, key: &str, done: bool) -> bool {
-    if done || item["encrypted_content"].is_string() {
-        return parse(item, key).is_ok();
+/// Bind leading reasoning progress to the terminal item using only opaque equality.
+#[derive(Default)]
+pub(super) struct Progress {
+    id: Option<String>,
+    opaque: Option<Item>,
+    added: bool,
+    done: bool,
+    other_at_start: bool,
+}
+
+impl Progress {
+    pub(super) fn observe(
+        &mut self,
+        index: u64,
+        item: &Value,
+        key: &str,
+        event: &str,
+    ) -> Result<(), HarnessError> {
+        let added = event == "response.output_item.added";
+        let done = event == "response.output_item.done";
+        if index != 0
+            || self.other_at_start
+            || (added && (self.added || self.done))
+            || (done && self.done)
+        {
+            return Err(shape_error());
+        }
+        let id = reasoning_id(item, key).ok_or_else(shape_error)?;
+        if self.id.as_deref().is_some_and(|previous| previous != id) {
+            return Err(shape_error());
+        }
+        if done || !item["encrypted_content"].is_null() {
+            let observed = parse(item, key)?;
+            if self
+                .opaque
+                .as_ref()
+                .is_some_and(|item| item.encrypted != observed.encrypted)
+            {
+                return Err(shape_error());
+            }
+            if self.opaque.is_none() {
+                self.opaque = Some(observed);
+            }
+        } else if !(item["status"].is_null() || item["status"] == "in_progress")
+            || !empty_or_absent(&item["summary"])
+            || !empty_or_absent(&item["content"])
+        {
+            return Err(shape_error());
+        }
+        self.id.get_or_insert_with(|| id.to_owned());
+        self.added |= added;
+        self.done |= done;
+        Ok(())
     }
-    item["id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("rs_") && id.len() <= 128)
-        && (item["status"].is_null() || item["status"] == "in_progress")
-        && empty_or_absent(&item["summary"])
-        && empty_or_absent(&item["content"])
+
+    pub(super) fn other(&mut self, index: u64, id: &Value) -> Result<(), HarnessError> {
+        if self
+            .id
+            .as_deref()
+            .is_some_and(|known| index == 0 || id.as_str() == Some(known))
+        {
+            return Err(shape_error());
+        }
+        self.other_at_start |= index == 0;
+        Ok(())
+    }
+
+    pub(super) fn validate_terminal(&self, terminal: Option<&Item>) -> Result<(), HarnessError> {
+        if let Some(terminal) = terminal {
+            if self.other_at_start
+                || self.id.as_ref().is_some_and(|id| *id != terminal.id)
+                || self
+                    .opaque
+                    .as_ref()
+                    .is_some_and(|item| item.encrypted != terminal.encrypted)
+            {
+                return Err(shape_error());
+            }
+        } else if self.id.is_some() {
+            return Err(shape_error());
+        }
+        Ok(())
+    }
 }
 
 struct DigestWriter(Sha256);
@@ -101,12 +178,6 @@ fn digest(value: &impl serde::Serialize) -> Result<[u8; 32], HarnessError> {
     serde_json::to_writer(&mut writer, value)
         .map_err(|_| invalid("could not bind the Responses continuation"))?;
     Ok(writer.0.finalize().into())
-}
-
-impl Item {
-    pub(super) fn fingerprint(&self) -> Result<[u8; 32], HarnessError> {
-        digest(&(&self.id, &self.encrypted))
-    }
 }
 
 impl State {

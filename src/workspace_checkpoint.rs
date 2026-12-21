@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File, Metadata},
     io::{self, Read, Seek, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -100,7 +101,7 @@ fn path_key(path: &Path) -> io::Result<String> {
         || s.chars().any(char::is_control)
         || s.split('/').count() > MAX_DEPTH
         || s.split('/')
-            .any(|c| c.is_empty() || matches!(c, "." | ".." | ".git"))
+            .any(|c| c.is_empty() || matches!(c, "." | "..") || c.eq_ignore_ascii_case(".git"))
     {
         return Err(refuse(
             "paths must be bounded, workspace-relative file names outside .git",
@@ -140,8 +141,43 @@ fn prospective_home(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn git_metadata_component(path: &Path) -> bool {
+    path.iter().any(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+fn has_entry(dir: &Path, name: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn git_metadata_layout(mut has_entry: impl FnMut(&str) -> io::Result<bool>) -> io::Result<bool> {
+    // Recognize ordinary bare/separate Git directories and linked worktree
+    // administrative directories without running Git or reading metadata.
+    Ok(has_entry("HEAD")?
+        && ((has_entry("objects")? && has_entry("refs")?)
+            || (has_entry("commondir")? && has_entry("gitdir")?)))
+}
+
+fn git_metadata_root(path: &Path) -> io::Result<bool> {
+    if git_metadata_component(path) {
+        return Ok(true);
+    }
+    for ancestor in path.ancestors() {
+        if git_metadata_layout(|name| has_entry(ancestor, name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn open_workspace(home: &Path, path: &Path) -> io::Result<Workspace> {
     let root = fs::canonicalize(path)?;
+    if git_metadata_component(path) || git_metadata_root(&root)? {
+        return Err(refuse("Git metadata cannot be a checkpoint workspace"));
+    }
     let home = prospective_home(home)?;
     if root == Path::new("/") || home.starts_with(&root) || root.starts_with(&home) {
         return Err(refuse(
@@ -197,8 +233,35 @@ fn read_owned(file: &File, before: &Stamp) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn refuse_git_metadata_paths(ws: &Workspace, allow: &BTreeSet<String>) -> io::Result<()> {
+    // Check selected parents by descriptor, including alternative spellings
+    // resolved by the filesystem. The workspace root was checked at admission.
+    let mut inspected = BTreeSet::new();
+    for path in allow {
+        for parent in Path::new(path)
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| !parent.as_os_str().is_empty())
+        {
+            if !inspected.insert(parent) {
+                break;
+            }
+            let directory = ws.dir.walk(parent, None)?;
+            if git_metadata_layout(|name| match directory.stat_nofollow(Path::new(name)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            })? {
+                return Err(refuse("Git metadata cannot be a checkpoint path"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan(ws: &Workspace, allow: &BTreeSet<String>) -> io::Result<String> {
     verify_identity(ws)?;
+    refuse_git_metadata_paths(ws, allow)?;
     let mut pending = vec![PathBuf::new()];
     let mut names = 0;
     let mut outside = Map::new();
@@ -209,7 +272,7 @@ fn scan(ws: &Workspace, allow: &BTreeSet<String>) -> io::Result<String> {
             return Err(refuse("workspace entry budget exceeded"));
         }
         for (name, kind) in list {
-            if name == ".git" {
+            if name.eq_ignore_ascii_case(".git") {
                 if folder.as_os_str().is_empty() {
                     continue;
                 }
@@ -277,18 +340,31 @@ fn state_dir(home: &Path) -> PathBuf {
 }
 
 fn save(home: &Path, final_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = state_dir(home);
-    private::ensure_dirs(home, &dir)?;
-    let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
+    let physical_dir = state_dir(&prospective_home(home)?);
+    let relative_dir = physical_dir
+        .strip_prefix("/")
+        .map_err(|_| refuse("checkpoint state directory must be absolute"))?;
+    let dir = Dir::open_base(Path::new("/"))?.walk_durable(relative_dir, private::DIR_MODE)?;
+    let name = final_path
+        .file_name()
+        .ok_or_else(|| refuse("checkpoint record must have a file name"))?;
+    let tmp = format!(".{}.tmp", Uuid::new_v4());
+    let tmp = OsStr::new(&tmp);
+    let empty = Path::new("");
+    let mut out = dir.open_file(
+        Path::new(tmp),
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        private::FILE_MODE,
+        None,
+    )?;
     let result = (|| {
-        let mut out = private::create_new(home, &tmp, false)?;
         out.write_all(bytes)?;
         out.sync_all()?;
-        private::rename_new(home, &tmp, final_path)?;
-        Dir::open_base(home)?.sync(Path::new("workspace-checkpoints"))
+        dir.rename_noreplace(empty, tmp, name)?;
+        dir.sync(empty)
     })();
     if result.is_err() {
-        private::remove_quiet(home, &tmp);
+        let _ = dir.unlink(empty, tmp);
     }
     result
 }

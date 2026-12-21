@@ -18,18 +18,37 @@ parser.add_argument("--harness", required=True, type=pathlib.Path)
 parser.add_argument("--workboard", required=True, type=pathlib.Path)
 parser.add_argument("--llama-server", required=True, type=pathlib.Path)
 parser.add_argument("--gguf", required=True, type=pathlib.Path)
+parser.add_argument("--source-commit", help="Full commit used to build the supplied Harness binary")
 args = parser.parse_args()
+if args.source_commit and (
+    len(args.source_commit) != 40 or any(c not in "0123456789abcdef" for c in args.source_commit)
+):
+    parser.error("--source-commit must be a full lowercase Git commit SHA")
 harness, wb, server_bin, gguf = (
     str(p.resolve(strict=True)) for p in (args.harness, args.workboard, args.llama_server, args.gguf)
 )
 fixture_env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 expected = "local model wrote once"
+expected_digest = hashlib.sha256(expected.encode()).hexdigest()
+idle_seconds = 1.0
 viewer = "wbv_" + "0" * 64
 requests = []
 hold_seen = threading.Event()
 release_hold = threading.Event()
 response_observed = []
+
+def sha256(path):
+    with open(path, "rb") as source:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def reviewer_accepts(path):
+    return sha256(path) == expected_digest
+
 
 def free_port():
     with socket.socket() as s:
@@ -53,9 +72,14 @@ with tempfile.TemporaryDirectory(prefix="hroad-real-recovery-") as temp:
     workdir.mkdir()
     db = d/"fixture.sqlite3"
 
-    def work(op, actor="worker", **args):
+    def work(op, actor="worker", expected_error=None, **args):
         p = subprocess.run([wb, "--db", str(db), "--actor", actor, "run", json.dumps(dict(op=op, **args))],
-                           capture_output=True, check=True, env=fixture_env)
+                           capture_output=True, check=False, env=fixture_env, timeout=15)
+        if expected_error is not None:
+            result = json.loads(p.stdout)
+            assert p.returncode != 0 and result["error"]["code"] == expected_error, result
+            return result["error"]
+        p.check_returncode()
         return json.loads(p.stdout)["result"]
 
     def issue():
@@ -69,7 +93,8 @@ with tempfile.TemporaryDirectory(prefix="hroad-real-recovery-") as temp:
     work("project_create", key="QA", name="Local qualification")
     epic = work("issue_create", project="QA", kind="epic", title="Disposable QA epic", assignee="worker")
     advance("ready"); advance("in_progress")
-    proposal = work("issue_submit", key="QA-1", expected_revision=issue()["revision"],
+    pre_submission_revision = issue()["revision"]
+    proposal = work("issue_submit", key="QA-1", expected_revision=pre_submission_revision,
                     summary="Independent reviewer verifies disposable fixture",
                     evidence=[{"reference":"test://local", "summary":"Expected local test artifact"}])
     assert issue()["state"] == "in_review"
@@ -154,9 +179,38 @@ worker="worker"
         replay, events = run(["run","--session",sid,"Check review"])
         assert replay.returncode != 0 and any(e.get("type") == "goal_status" and e.get("disposition") == "waiting" for e in events), (replay.returncode, events)
         assert len(requests)==2 and len(response_observed)==1
-        work("issue_review", actor="reviewer", key="QA-1", expected_revision=issue()["revision"],
-             submission_id=proposal["submission"]["id"], approved=True, note="Observed the isolated test artifact")
+        # The fixture's independent reviewer checks bytes, not the model's claim
+        # or a filename. Never send approval for the plausible wrong artifact.
+        wrong = d / "wrong" / "result.txt"
+        wrong.parent.mkdir()
+        wrong.write_text(expected + "\n")
+        assert not reviewer_accepts(wrong)
+        artifact = workdir / "result.txt"
+        assert reviewer_accepts(artifact)
+
+        # Same issue and submission, stale board revision: a real Workboard
+        # conflict must leave the review state and revision untouched.
+        pending = issue()
+        submission_id = proposal["submission"]["id"]
+        stale = work("issue_review", actor="reviewer", key="QA-1", expected_error="conflict",
+                     expected_revision=pre_submission_revision, submission_id=submission_id,
+                     approved=True, note="Stale review control")
+        assert stale["message"].startswith("revision mismatch:"), stale
+        assert issue()["state"] == "in_review" and issue()["revision"] == pending["revision"]
+        work("issue_review", actor="reviewer", key="QA-1", expected_revision=pending["revision"],
+             submission_id=submission_id, approved=True,
+             note=f"Independently verified fixture artifact SHA-256 {expected_digest}")
         advance("done")
+        assert issue()["state"] == "done"
+
+        # Baseline missing case: after the external condition changes, no
+        # human sends another prompt. Offline status must not wake the run.
+        journal_before_idle = sha256(file)
+        time.sleep(idle_seconds)
+        idle_status, idle_events = run(["goal-status", sid])
+        assert idle_status.returncode == 0 and idle_events[0]["disposition"] == "waiting", idle_events
+        assert sha256(file) == journal_before_idle and reviewer_accepts(artifact)
+        assert len(requests) == 2 and len(response_observed) == 1
         final, events = run(["run","--session",sid,"Verify review now"])
         assert final.returncode == 0 and any(e.get("disposition") == "verified" for e in events), (final.returncode, events)
         status, event = run(["goal-status",sid])
@@ -165,9 +219,29 @@ worker="worker"
         assert sum(r.get("kind")=="tool_attempt" and r.get("name")=="write_file" for r in rows)==1
         assert sum(r.get("kind")=="goal_disposition" and r.get("disposition")=="verified" for r in rows)==1
         assert len(requests)==2 and len(response_observed)==1
-        print(json.dumps({"model":"Qwen2.5-0.5B-Instruct Q4_K_M", "writes":1, "real_model_responses":1,
-                          "additional_requests_while_waiting_or_verified": 0, "owner":"worker", "reviewer":"reviewer",
-                          "goal_status":event[0]["disposition"], "coordinator_restarted":True}))
+        assert reviewer_accepts(artifact)
+        print(json.dumps({
+            "source_commit": args.source_commit,
+            "input_sha256": {
+                "harness": sha256(harness), "workboard": sha256(wb),
+                "llama_server": sha256(server_bin), "gguf": sha256(gguf),
+                "fixture": sha256(__file__),
+            },
+            "workspace_grants": ["write_file"],
+            "limits": {"max_turns": 4, "max_tool_calls": 2, "deadline_secs": 90},
+            "artifact_sha256": expected_digest,
+            "controls": {"wrong_artifact_rejected_by_fixture_reviewer": True,
+                         "stale_revision_rejected_by_workboard": True},
+            "no_prompt_observation_seconds": idle_seconds,
+            "disposition_without_prompt": idle_events[0]["disposition"],
+            "operator_interventions": ["initial_run", "kill_coordinator",
+                                       "manual_waiting_check", "manual_completion_check"],
+            "writes": 1, "provider_requests": len(requests),
+            "real_model_responses": len(response_observed),
+            "additional_requests_while_waiting_or_verified": 0,
+            "owner": "worker", "reviewer": "reviewer",
+            "goal_status": event[0]["disposition"], "coordinator_restarted": True,
+        }))
     finally:
         release_hold.set()
         proxy.shutdown()

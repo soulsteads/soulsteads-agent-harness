@@ -130,7 +130,11 @@ pub fn steering_target(
         .records
         .iter()
         .filter_map(|(_, record)| match record {
-            Record::DelegationEnvelope { policy_sha256, .. } => Some(policy_sha256),
+            Record::DelegationEnvelope { policy_sha256, .. }
+            | Record::GoalTeamBound {
+                delegation_sha256: policy_sha256,
+                ..
+            } => Some(policy_sha256),
             _ => None,
         });
     if policies.next() != Some(&policy.identity()) || policies.next().is_some() {
@@ -441,6 +445,20 @@ pub fn inspect(
                 }
                 envelope = Some(
                     json!({"max_requests":max_requests,"max_tools":max_tools,"deadline_ms":deadline_ms,"policy_sha256":policy_sha256,"source":parent.sources[i]}),
+                );
+            }
+            Record::GoalTeamBound {
+                binding,
+                delegation_sha256,
+            } => {
+                if envelope.is_some()
+                    || delegation_sha256 != &policy.identity()
+                    || binding.version != 2
+                {
+                    return Err(invalid("goal team envelope policy mismatch or duplicate"));
+                }
+                envelope = Some(
+                    json!({"max_requests":binding.max_requests,"max_tools":binding.max_tools,"deadline_ms":binding.deadline_ms,"policy_sha256":delegation_sha256,"source":parent.sources[i]}),
                 );
             }
             Record::DelegationCharge {

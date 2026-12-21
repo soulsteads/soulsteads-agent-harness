@@ -17,9 +17,11 @@ untrusted workloads.
 Normal foreground cancellation and command-job owner cleanup terminate the
 harness's owned process group, not processes outside that group. This is not
 a completeness guarantee following a crash or forcible kill, and says nothing
-about effects that already occurred. The packaged Linux CI target is x86-64;
-macOS source-build checks do not validate an installer. Windows is outside
-this matrix.
+about effects that already occurred. The packaged Linux CI target is x86-64.
+The native arm64 macOS package workflow runs the isolation fixture against
+the checksum-verified archive's extracted CLI, not the debug binary. Check
+the specific package-smoke result and binary hash before relying on it.
+Windows is outside this matrix.
 
 ## Verify the candidate you will run
 
@@ -47,7 +49,7 @@ explicitly enabled. An explicit unconfined profile provides comparison
 controls. The runnable profiles exercise ordinary subprocess cancellation
 with a parent and a child; on macOS or unsupported Linux, requesting
 Landlock must fail before even contacting the fixture provider. Neither passing
-that control nor a source build certifies a macOS release binary.
+that control nor a source build certifies a later macOS release binary.
 
 This fixture does not certify the optional trusted launcher, command jobs,
 external tools, crash recovery, or isolation against untrusted workloads.
