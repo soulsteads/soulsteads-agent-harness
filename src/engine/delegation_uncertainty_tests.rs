@@ -75,6 +75,7 @@ fn engine(home: &Path, agent: &str) -> Engine {
         before_stop: None,
         goal: None,
         goal_reviewer: None,
+        workboard: None,
     }
 }
 fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
@@ -94,7 +95,10 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         )
         .unwrap();
     Ctx {
+        goal_team: None,
         goal_progress: None,
+        acp_cancellation: None,
+        goal_view: None,
         child: None,
         jobs: None,
         budget: None,
@@ -114,6 +118,7 @@ fn context<'a>(e: &'a Engine, session: &str) -> Ctx<'a> {
         provider_requests: 0,
         provider_failure: None,
         context_limit: None,
+        workboard_budget: None,
         usage: Default::default(),
     }
 }
@@ -249,7 +254,7 @@ async fn retained_uncertainty(
     let mut ctx = context(&parent, "parent-session");
     let policy: DelegationConfig = serde_json::from_value(json!({"enabled":true,"children_root":root.join("children"),
         "instructions":"derived diagnostic only","tools":[],"max_requests":1,"max_tool_calls":12,"deadline_secs":30,"max_output_tokens":128})).unwrap();
-    ctx.budget = Budget::open(Some(&policy), &[], &ctx.journal, false).unwrap();
+    ctx.budget = Budget::open(Some(&policy), &[], &ctx.journal, false, None).unwrap();
     admit(&mut ctx);
     ctx.journal
         .append(&Record::ChildStarted {

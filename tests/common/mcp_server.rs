@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -51,6 +51,8 @@ pub struct TestServer {
     pub alias_pair: bool,
     pub catalog_variant: Option<Arc<AtomicUsize>>,
     pub tool_calls_seen: Option<Arc<AtomicUsize>>,
+    pub tool_list_offsets: Option<Arc<Mutex<Vec<usize>>>>,
+    pub echo_description: Option<String>,
     /// Tools per `tools/list` page (0 = all in one page).
     pub page: usize,
     /// Extra dummy tools `dummy_0..dummy_N` (pagination / tool-count cap).
@@ -71,6 +73,8 @@ pub struct TestServer {
     pub skills_bad_bytes: bool,
     /// Return a large plain-text resource while advertising the ordinary small manifest.
     pub skills_large_reply: bool,
+    /// Peer-authored error text surfaced by a failed resource read.
+    pub skills_read_error: Option<&'static str>,
     /// Benign finite delay before answering `resources/read` (deadline tests).
     pub skills_read_delay_ms: u64,
     /// Optional lifecycle witness for an in-process delayed resource read.
@@ -116,6 +120,8 @@ impl TestServer {
             alias_pair: false,
             catalog_variant: None,
             tool_calls_seen: None,
+            tool_list_offsets: None,
+            echo_description: None,
             page: g("MCPT_PAGE").and_then(|v| v.parse().ok()).unwrap_or(0),
             extra: g("MCPT_EXTRA").and_then(|v| v.parse().ok()).unwrap_or(0),
             bad: g("MCPT_BAD").is_some(),
@@ -130,6 +136,7 @@ impl TestServer {
             skills_unlisted: g("MCPT_SKILLS_UNLISTED").is_some(),
             skills_bad_bytes: g("MCPT_SKILLS_BAD_BYTES").is_some(),
             skills_large_reply: g("MCPT_SKILLS_LARGE_REPLY").is_some(),
+            skills_read_error: None,
             skills_read_delay_ms: g("MCPT_SKILLS_READ_DELAY_MS")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
@@ -213,6 +220,9 @@ impl TestServer {
                 text(),
             ),
         ];
+        if let Some(description) = &self.echo_description {
+            v[0].description = Some(Cow::Owned(description.clone()));
+        }
         if self.alias_pair {
             v.push(t("read-item", "Dash fixture", text()));
             v.push(t("read_item", "Underscore fixture", text()));
@@ -222,6 +232,7 @@ impl TestServer {
         }
         if self.bad {
             v.push(t("bad name!", "invalid charset", none()));
+            v.push(t("café", "invalid tool name", none()));
             v.push(t("x".repeat(80).leak(), "name too long", none()));
             v.push(t("dup", "first", none()));
             v.push(t("dup", "second", none()));
@@ -256,7 +267,7 @@ impl TestServer {
                 "---\nname: remote-skill\ndescription: Remote test skill.\n---\nTAMPERED-SKILL-BODY\n",
             ),
             "skill://remote-skill/SKILL.md" => Some(
-                "---\nname: remote-skill\ndescription: Remote test skill.\n---\nREMOTE-SKILL-BODY\n",
+                "---\nname: remote-skill\ndescription: Remote test skill.\n---\n\tleading code\r\n\tsecond code line\r\nREMOTE-SKILL-BODY\r\n\r\n- first item  \r\n- second item\r\n\r\n```text\r\n\tindented example\r\n```\r\ncontrol\u{7}example\rnext\r\n",
             ),
             "skill://remote-extra/SKILL.md" => Some(
                 "---\nname: remote-extra\ndescription: Another remote test skill.\n---\nREMOTE-EXTRA-BODY\n",
@@ -404,43 +415,65 @@ impl ServerHandler for TestServer {
         _: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
         let mut all = self.tools();
-        let mut revoked = false;
-        if let Some(mode) = &self.catalog_variant {
-            match mode.load(Ordering::SeqCst) {
-                1 => all.retain(|t| t.name != "echo"),
-                2 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
-                    t.input_schema =
-                        Self::schema(json!({"different":{"type":"number"}}), &["different"]);
-                }),
-                3 => revoked = true,
-                4 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
-                    t.input_schema = Self::schema(
-                        json!({"text":{"type":"string","description":"x".repeat(17000)}}),
-                        &["text"],
-                    );
-                }),
-                5 => all.push(all.iter().find(|t| t.name == "echo").unwrap().clone()),
-                _ => {}
+        let mode = self
+            .catalog_variant
+            .as_ref()
+            .map_or(0, |variant| variant.load(Ordering::SeqCst));
+        match mode {
+            1 => all.retain(|t| t.name != "echo"),
+            2 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                t.input_schema =
+                    Self::schema(json!({"different":{"type":"number"}}), &["different"]);
+            }),
+            4 => all.iter_mut().filter(|t| t.name == "echo").for_each(|t| {
+                t.input_schema = Self::schema(
+                    json!({"text":{"type":"string","description":"x".repeat(17000)}}),
+                    &["text"],
+                );
+            }),
+            5 => all.push(all.iter().find(|t| t.name == "echo").unwrap().clone()),
+            // The early prefix no longer contains this tool. The changed
+            // advertised definition now appears on the last page.
+            8 => {
+                let position = all.iter().position(|tool| tool.name == "echo").unwrap();
+                let mut tool = all.remove(position);
+                tool.description = Some(Cow::Borrowed("changed on the terminal page"));
+                all.push(tool);
             }
+            10 => all.extend((0..48).map(|n| {
+                Tool::new(
+                    format!("late_{n}"),
+                    "extra late page fixture",
+                    Self::schema(json!({}), &[]),
+                )
+            })),
+            _ => {}
         }
         let start: usize = request
             .and_then(|r| r.cursor)
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
+        if let Some(offsets) = &self.tool_list_offsets {
+            offsets.lock().unwrap().push(start);
+        }
         let page = if self.page == 0 { all.len() } else { self.page };
         let end = (start + page).min(all.len());
         let mut r = ListToolsResult::with_all_items(all[start.min(end)..end].to_vec());
         if end < all.len() {
-            r.next_cursor = Some(end.to_string());
+            r.next_cursor = Some(if mode == 7 && start >= 64 { start } else { end }.to_string());
         }
-        std::future::ready(if revoked {
-            Err(ErrorData::invalid_request(
-                "tools permission withdrawn",
-                None,
-            ))
-        } else {
+        async move {
+            if mode == 9 && start >= 96 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if mode == 3 || (mode == 6 && start >= 96) {
+                return Err(ErrorData::invalid_request(
+                    "tools permission withdrawn",
+                    None,
+                ));
+            }
             Ok(r)
-        })
+        }
     }
 
     fn list_skills(
@@ -521,6 +554,7 @@ impl ServerHandler for TestServer {
     ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + MaybeSendFuture + '_ {
         let bytes = Self::skill_bytes(&request.uri, self.skills_bad_bytes);
         let large_reply = self.skills_large_reply;
+        let read_error = self.skills_read_error;
         let delay = self.skills_read_delay_ms;
         let started = self.skills_read_started.clone();
         let cancelled = self.skills_read_cancelled.clone();
@@ -554,6 +588,9 @@ impl ServerHandler for TestServer {
                         return Err(ErrorData::internal_error("test resource read cancelled", None));
                     }
                 }
+            }
+            if let Some(error) = read_error {
+                return Err(ErrorData::internal_error(error, None));
             }
             bytes
                 .map(|text| {

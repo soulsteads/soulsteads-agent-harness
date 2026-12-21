@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-[[ $# == 2 ]] || { echo 'usage: package-linux-amd64.sh RELEASE_BINARY NEW_OUTPUT_DIRECTORY' >&2; exit 2; }
+[[ $# == 2 || $# == 3 ]] || {
+  echo 'usage: package-linux-amd64.sh RELEASE_BINARY NEW_OUTPUT_DIRECTORY [amd64|arm64]' >&2
+  exit 2
+}
+arch=${3:-amd64}
+case "$arch" in
+  amd64) machine='Advanced Micro Devices X86-64'; loader='ld-linux-x86-64.so.2' ;;
+  arm64) machine='AArch64'; loader='ld-linux-aarch64.so.1' ;;
+  *) echo "unsupported Debian architecture: $arch" >&2; exit 2 ;;
+esac
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 binary=$(realpath -- "$1")
 dist=$2
@@ -22,31 +31,38 @@ PY
 # Match the published floor and the Debian control dependency list. Refuse new
 # libraries or a raised ABI requirement instead of creating a misleading .deb.
 header=$(readelf -hW "$binary")
-[[ $header =~ Class:[[:space:]]+ELF64 && $header =~ Machine:[[:space:]]+Advanced\ Micro\ Devices\ X86-64 ]] || {
-  echo 'expected a Linux amd64 ELF binary' >&2; exit 1;
+observed=$(sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p' <<< "$header")
+[[ $header =~ Class:[[:space:]]+ELF64 && $observed == "$machine" ]] || {
+  echo "expected a Linux $arch ELF binary" >&2; exit 1;
 }
 libs=$(readelf -dW "$binary" | awk '/\(NEEDED\)/ {gsub(/[\[\]]/, "", $NF); print $NF}')
 grep -Fxq libc.so.6 <<< "$libs"
-if grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2)$' <<< "$libs"; then
+if grep -Fxv -e libc.so.6 -e libm.so.6 -e libgcc_s.so.1 -e "$loader" <<< "$libs"; then
   echo 'unexpected shared library dependency' >&2; exit 1
 fi
-floor=$(readelf -VW "$binary" | awk '/Name: GLIBC_/ {sub(/^GLIBC_/, "", $3); print $3}' | sort -V | tail -n 1)
-[[ $floor =~ ^[0-9]+(\.[0-9]+)+$ ]] && dpkg --compare-versions "$floor" le 2.39 || {
-  echo "unsupported glibc requirement: ${floor:-unknown}" >&2; exit 1;
-}
+abi=$(readelf -VW "$binary")
+floor=$(awk '/Name: GLIBC_[0-9]/ {sub(/^GLIBC_/, "", $3); print $3}
+             /Name: GLIBC_ABI_DT_RELR/ {print "2.36"}' <<< "$abi" | sort -V | tail -n 1)
+if [[ ! $floor =~ ^[0-9]+(\.[0-9]+)+$ ]] || ! dpkg --compare-versions "$floor" le 2.39; then
+  echo "unsupported glibc requirement: ${floor:-unknown}" >&2
+  exit 1
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -- "$dist"
 dist=$(realpath -- "$dist")
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
-archive="$name-$version-linux-amd64.tar.gz"
-deb="${name}_${version}_amd64.deb"
+archive="$name-$version-linux-$arch.tar.gz"
+deb="${name}_${version}_${arch}.deb"
 install -Dm755 "$binary" "$work/archive/$name"
 install -m644 "$repo/LICENSE" "$work/archive/LICENSE"
 notices=(NOTICE)
 if [[ -f "$repo/THIRD-PARTY-NOTICES" ]]; then
   notices+=(THIRD-PARTY-NOTICES)
+  if [[ -f "$repo/THIRD-PARTY-NOTICES.sha256" ]]; then
+    notices+=(THIRD-PARTY-NOTICES.sha256)
+  fi
 fi
 for notice in "${notices[@]}"; do
   install -m644 "$repo/$notice" "$work/archive/$notice"
@@ -63,7 +79,7 @@ Package: $name
 Version: $version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $arch
 Maintainer: Soulsteads <soulsteads@gmail.com>
 Homepage: https://github.com/soulsteads/soulsteads-agent-harness
 Bugs: https://github.com/soulsteads/soulsteads-agent-harness/issues

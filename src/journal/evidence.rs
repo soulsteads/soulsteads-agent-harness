@@ -265,14 +265,14 @@ impl EvidenceSnapshot {
 }
 
 impl SessionStore {
-    /// Reads only a bounded prefix through the existing private-state boundary.
+    /// Reads bounded, non-overlapping windows through the private-state boundary.
     /// A final line without a newline is never evidence, even if it parses.
     /// Engine callers hold the session lock; diagnostic callers get a bounded
     /// observation only. Nothing here repairs tails or reconciles effects.
     pub fn freeze_evidence(&self, session_id: &str) -> Result<EvidenceSnapshot, HarnessError> {
         let mut records = Vec::new();
         let (coverage, file) =
-            self.visit_evidence_windows(session_id, true, |record, offset, raw| {
+            self.visit_evidence_windows(session_id, true, |record, _, offset, raw| {
                 let Some(row) = project(record, offset, raw, &self.agent_id, session_id, None)
                 else {
                     return Ok(false);
@@ -292,7 +292,7 @@ impl SessionStore {
     pub(crate) fn visit_evidence_prefix(
         &self,
         session_id: &str,
-        visit: impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
+        visit: impl FnMut(Record, u128, usize, &[u8]) -> Result<bool, HarnessError>,
     ) -> Result<Coverage, HarnessError> {
         self.visit_evidence_windows(session_id, false, visit)
             .map(|(coverage, _)| coverage)
@@ -302,7 +302,7 @@ impl SessionStore {
         &self,
         session_id: &str,
         include_recent: bool,
-        mut visit: impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
+        mut visit: impl FnMut(Record, u128, usize, &[u8]) -> Result<bool, HarnessError>,
     ) -> Result<(Coverage, File), HarnessError> {
         let path = self.path(session_id)?;
         let mut file = crate::private::open_read(&self.home, &path)?;
@@ -366,7 +366,7 @@ impl SessionStore {
                         "duplicate evidence session header".into(),
                     ));
                 }
-                if visit(line.record, offset, raw)? {
+                if visit(line.record, line.ts_ms, offset, raw)? {
                     coverage.admitted_records += 1;
                 } else {
                     coverage.excluded_records += 1;
@@ -404,7 +404,7 @@ fn visit_recent(
     suffix: &[u8],
     start: u64,
     prefix_end: u64,
-    visit: &mut impl FnMut(Record, usize, &[u8]) -> Result<bool, HarnessError>,
+    visit: &mut impl FnMut(Record, u128, usize, &[u8]) -> Result<bool, HarnessError>,
 ) -> Result<Option<RecentCoverage>, HarnessError> {
     let Some(end) = suffix.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
         return Ok(None);
@@ -455,7 +455,7 @@ fn visit_recent(
                     "duplicate evidence session header".into(),
                 ));
             }
-            if visit(line.record, absolute + offset, raw)? {
+            if visit(line.record, line.ts_ms, absolute + offset, raw)? {
                 recent.admitted_records += 1;
             } else {
                 recent.excluded_records += 1;
@@ -478,7 +478,7 @@ mod tests {
         bytes.extend_from_slice(middle);
         bytes.extend_from_slice(b"\nincomplete final record");
         let mut calls = 0;
-        let found = visit_recent(&bytes, 300, 100, &mut |record, offset, raw| {
+        let found = visit_recent(&bytes, 300, 100, &mut |record, _, offset, raw| {
             calls += 1;
             assert_eq!(offset, 300 + local_offset);
             assert_eq!(raw, middle);

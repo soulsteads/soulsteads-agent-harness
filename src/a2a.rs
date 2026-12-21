@@ -18,6 +18,7 @@ mod receipts;
 mod reconcile;
 pub(crate) use client::reconcile_configured_task;
 pub(crate) use client::valid_task_state;
+pub(crate) mod workboard;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{
     SendTool, TaskTool, GET_TOOL, MIN_SEND_OUTPUT, MIN_TASK_OUTPUT, SEND_TOOL, WAIT_TOOL,
@@ -118,6 +119,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -149,8 +153,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -498,6 +502,32 @@ fn agent_message(task: &str, ctx: &str, suffix: &str, text: &str) -> Value {
 /// statuses map truthfully: only `completed` is COMPLETED; `uncertain` and
 /// interrupted (never finished, no live run) work is FAILED with an explicit
 /// note, never COMPLETED.
+/// Reconstruct the exact part shape emitted by `parse_send`.
+fn user_history_parts(
+    text: &str,
+    boundaries: &[crate::journal::A2aTextPartBoundary],
+    clean: impl Fn(&str) -> String,
+) -> Option<Vec<Value>> {
+    let mut end = 0;
+    let mut parts = Vec::with_capacity(boundaries.len());
+    for span in boundaries {
+        // The writer inserts a newline only after accumulated text is nonempty.
+        let start = if end == 0 {
+            0
+        } else if text.as_bytes().get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            return None;
+        };
+        if span.start != start {
+            return None;
+        }
+        parts.push(json!({"text": clean(text.get(start..span.end)?)}));
+        end = span.end;
+    }
+    (end == text.len() && !parts.is_empty()).then_some(parts)
+}
+
 fn build_task(
     task_id: &str,
     ctx: &str,
@@ -592,6 +622,11 @@ fn build_task(
                     status.clone(),
                     Some(format!("The run stopped at a configured limit{}.", safe.map(|s| format!(" ({s})")).unwrap_or_default())),
                 ),
+                "blocked" if reason.as_deref() == Some(workboard::NOT_VERIFIED) => (
+                    *ts,
+                    status.clone(),
+                    Some("Workboard did not confirm a new evidence submission and any required independent approval. Delivery was not reported as complete.".into()),
+                ),
                 "blocked" => (
                     *ts,
                     status.clone(),
@@ -647,12 +682,19 @@ fn build_task(
         if r.starts_with("finish_reason=") {
             task["metadata"]["soulsteads"]["reason"] = json!(r);
         }
+        if r == workboard::VERIFIED || r == workboard::NOT_VERIFIED {
+            task["metadata"]["soulsteads"]["workboardDeliveryVerified"] =
+                json!(r == workboard::VERIFIED && state == "TASK_STATE_COMPLETED");
+        }
     }
     if let Some(c) = &ctxlim {
         task["metadata"]["soulsteads"]["contextLimit"] = json!(c);
     }
     let completed = state == "TASK_STATE_COMPLETED";
-    let final_text = final_text.filter(|t| completed && !t.is_empty());
+    let leases = workboard::LeaseOutputFilter::from_records(recs);
+    let final_text = final_text
+        .filter(|t| completed && !t.is_empty())
+        .map(|t| leases.clean(t));
     if with_artifacts {
         if let Some(t) = &final_text {
             task["artifacts"] = json!([{"artifactId": format!("{task_id}-result"), "name": "result",
@@ -664,28 +706,16 @@ fn build_task(
         let parts = a2a
             .as_ref()
             .and_then(|m| {
-                let spans = &m.text_part_boundaries;
-                if spans.is_empty()
-                    || spans.iter().any(|span| {
-                        span.start > span.end
-                            || span.end > u.len()
-                            || !u.is_char_boundary(span.start)
-                            || !u.is_char_boundary(span.end)
-                    })
-                {
-                    return None;
-                }
-                Some(Value::Array(
-                    spans
-                        .iter()
-                        .map(|span| json!({"text": &u[span.start..span.end]}))
-                        .collect(),
-                ))
+                user_history_parts(&u, &m.text_part_boundaries, |part| {
+                    leases.clean(part.to_owned())
+                })
             })
-            .unwrap_or_else(|| json!([{"text": u}]));
+            .map(Value::Array)
+            .unwrap_or_else(|| json!([{"text": leases.clean(u)}]));
         let message_id = a2a
             .as_ref()
             .and_then(|m| m.message_id.clone())
+            .map(|id| leases.clean(id))
             .unwrap_or_else(|| format!("{task_id}-user"));
         hist.push(
             json!({"messageId": message_id, "contextId": ctx, "taskId": task_id,
@@ -819,6 +849,7 @@ fn refused(e: &HarnessError) -> RpcErr {
 struct SendReq {
     text: String,
     a2a_user_message: crate::journal::A2aUserMessage,
+    workboard: Option<workboard::Binding>,
     context_id: Option<String>,
     task_id: Option<String>,
     return_immediately: bool,
@@ -981,6 +1012,12 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .map(str::to_string)
     };
     let cfg = params.get("configuration").unwrap_or(&Value::Null);
+    let workboard = workboard::Binding::parse(
+        st.cfg.workboard.as_ref(),
+        m.get("metadata")
+            .and_then(|v| v["soulsteads"].get("workboard")),
+    )
+    .map_err(invalid)?;
     Ok(SendReq {
         text,
         a2a_user_message: crate::journal::A2aUserMessage {
@@ -990,6 +1027,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
                 .map(str::to_owned),
             text_part_boundaries,
         },
+        workboard,
         context_id: protojson_field(message, "contextId", "context_id")?
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -1194,6 +1232,7 @@ async fn execute(
     entry: Arc<Entry>,
     text: String,
     a2a_user_message: crate::journal::A2aUserMessage,
+    workboard: Option<workboard::Binding>,
     started: oneshot::Sender<String>,
 ) -> Result<RunOutcome, HarnessError> {
     let sink = Arc::new(EntrySink {
@@ -1212,7 +1251,7 @@ async fn execute(
     let result = async {
         // `ask` tools: no interactive approver exists over A2A, so the default
         // fail-closed DenyAsk applies (no `approver` is supplied).
-        let engine = build_engine_with(
+        let mut engine = build_engine_with(
             &st.loaded,
             &st.home,
             sink,
@@ -1223,6 +1262,24 @@ async fn execute(
                 mcp: host.clone(),
             },
         )?;
+        if let Some(binding) = &workboard {
+            let verified = tokio::time::timeout(
+                Duration::from_secs(
+                    st.cfg
+                        .request_timeout_secs
+                        .min(engine.policy.limits.deadline_secs),
+                ),
+                binding.admit(&engine, &entry.cancel),
+            )
+            .await
+            .unwrap_or(false);
+            if !verified || entry.cancel.is_cancelled() {
+                return Err(HarnessError::SessionInvalid(
+                    "Workboard issue and starting revision could not be verified".into(),
+                ));
+            }
+        }
+        engine.workboard = workboard;
         let mk = |session_id: Option<String>| RunRequest {
             task: text.clone(),
             session_id,
@@ -1230,26 +1287,14 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // A2A never runs checkpoint inference before admission. Explicit model
-        // context can trigger compaction only after complete active tool rounds.
-        if entry.fresh {
-            engine
-                .run_a2a_new_session(
-                    entry.context_id.clone(),
-                    mk(None),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
+        let (resume, fresh) = if entry.fresh {
+            (None, Some(entry.context_id.clone()))
         } else {
-            engine
-                .run_a2a_resume(
-                    mk(Some(entry.context_id.clone())),
-                    a2a_user_message,
-                    entry.cancel.clone(),
-                )
-                .await
-        }
+            (Some(entry.context_id.clone()), None)
+        };
+        engine
+            .run_a2a(mk(resume), fresh, a2a_user_message, entry.cancel.clone())
+            .await
     }
     .await;
     if let Some(h) = &host {
@@ -1393,16 +1438,25 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
         r.active_by_context.insert(ctx.clone(), entry.clone());
     }
     {
-        let (st2, e2, text, a2a_user_message) = (
+        let (st2, e2, text, a2a_user_message, workboard) = (
             st.clone(),
             entry.clone(),
             req.text.clone(),
             req.a2a_user_message.clone(),
+            req.workboard.clone(),
         );
         let mut runs = st.runs.lock().unwrap();
         while runs.try_join_next().is_some() {}
         runs.spawn(async move {
-            let r = execute(st2.clone(), e2.clone(), text, a2a_user_message, started_tx).await;
+            let r = execute(
+                st2.clone(),
+                e2.clone(),
+                text,
+                a2a_user_message,
+                workboard,
+                started_tx,
+            )
+            .await;
             let task = {
                 // the task id is whatever the sink registered for this entry
                 let reg = st2.reg.lock().unwrap();
@@ -1418,7 +1472,12 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
     let started = tokio::select! {
         biased;
         t = started_rx => t.ok(),
-        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => None,
+        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => {
+            if req.workboard.is_some() {
+                entry.cancel.cancel();
+            }
+            None
+        },
     };
     match started {
         Some(task_id) => Ok(Admitted { task_id, entry, rx }),
@@ -1857,7 +1916,7 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
     {
         return Err(rerr(
             E_SERVER,
-            "BLOCKING_WAIT_TIMEOUT",
+            BLOCKING_WAIT_TIMEOUT,
             "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
         )
         .meta("taskId", adm.task_id)
@@ -2039,4 +2098,162 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         root,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod user_history_tests {
+    use super::*;
+    use crate::journal::A2aTextPartBoundary;
+
+    fn project(text: &str, spans: &[(usize, usize)]) -> Option<Vec<Value>> {
+        let spans: Vec<_> = spans
+            .iter()
+            .map(|&(start, end)| A2aTextPartBoundary { start, end })
+            .collect();
+        user_history_parts(text, &spans, str::to_owned)
+    }
+
+    #[test]
+    fn history_requires_the_exact_separator_order_and_coverage() {
+        for spans in [
+            vec![(0, 2), (4, 6)],
+            vec![(2, 6), (0, 2)],
+            vec![(0, 2), (0, 6)],
+            vec![(0, 2), (3, 5)],
+            vec![(1, 6)],
+            vec![(0, 1), (3, 6)],
+            vec![(0, 2), (3, 7)],
+            vec![],
+        ] {
+            assert!(project("é\nabc", &spans).is_none(), "{spans:?}");
+        }
+        assert!(project("éxabc", &[(0, 2), (3, 6)]).is_none());
+    }
+
+    #[test]
+    fn history_preserves_empty_parts_unicode_and_embedded_newlines() {
+        let text = "é\n\n\na\n\n";
+        let spans = [(0, 0), (0, 0), (0, 3), (4, 4), (5, 7), (8, 8)];
+        assert_eq!(
+            project(text, &spans).unwrap(),
+            ["", "", "é\n", "", "a\n", ""].map(|part| json!({"text": part}))
+        );
+        assert_eq!(project("", &[(0, 0)]).unwrap(), [json!({"text": ""})]);
+        assert!(project("", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod workboard_output_tests {
+    use super::*;
+
+    #[test]
+    fn workboard_lease_is_hidden_in_a2a_artifact_and_history() {
+        let run = "test-run".to_string();
+        let token = uuid::Uuid::new_v4().to_string();
+        let unrelated_id = uuid::Uuid::new_v4().to_string();
+        let records = vec![
+            (
+                1,
+                Record::RunStarted {
+                    run_id: run.clone(),
+                    system_sha256: String::new(),
+                },
+            ),
+            (
+                2,
+                Record::ToolAttempt {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"issue_claim","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                3,
+                Record::ToolResult {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: format!(
+                        "{}\n[structuredContent] {{}}",
+                        json!({"claimed":{"key":"DEMO-1","lease":{"token":token,"expires_at":1}}})
+                    ),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+            (
+                4,
+                Record::AssistantMessage {
+                    run_id: run.clone(),
+                    content: Some(format!("Lease {token}; report {unrelated_id}")),
+                    tool_calls: vec![],
+                    attempt_ids: vec![],
+                    check_id: None,
+                },
+            ),
+            (
+                5,
+                Record::RunFinished {
+                    run_id: run.clone(),
+                    status: "completed".into(),
+                    reason: None,
+                    provider_failure: None,
+                    context_limit: None,
+                },
+            ),
+        ];
+        let task = build_task(&run, "context", &records, false, None, true).unwrap();
+        assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+        for field in ["artifacts", "history"] {
+            let public = task[field].to_string();
+            assert!(
+                !public.contains(&token),
+                "workboard lease escaped into {field}"
+            );
+            assert!(public.contains(&unrelated_id));
+            assert!(public.contains("[redacted Workboard lease]"));
+        }
+    }
+
+    #[test]
+    fn workboard_event_arrays_do_not_hide_normal_a2a_text() {
+        let run_id = "test-run".to_owned();
+        let records = vec![
+            (
+                1,
+                Record::ToolAttempt {
+                    run_id: run_id.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"events","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                2,
+                Record::ToolResult {
+                    run_id,
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: "[]\n[structuredContent] {\"result\":[]}".into(),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+        ];
+        let filter = workboard::LeaseOutputFilter::from_records(&records);
+        assert_eq!(
+            filter.clean("No issue events yet.".into()),
+            "No issue events yet."
+        );
+    }
 }

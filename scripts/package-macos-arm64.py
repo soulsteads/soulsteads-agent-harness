@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a normalized, checksummed native macOS arm64 CLI archive."""
+"""Create a normalized, checksummed native macOS CLI archive."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release_binary", type=pathlib.Path)
     parser.add_argument("new_output_directory", type=pathlib.Path)
+    parser.add_argument("--arch", choices=("arm64", "x86_64"), default="arm64")
     args = parser.parse_args()
 
     source = args.release_binary
@@ -38,8 +39,8 @@ def main() -> None:
     source = source.resolve(strict=True)
     archs = set(subprocess.run([os.environ.get("LIPO", "/usr/bin/lipo"), "-archs", str(source)], check=True,
                                text=True, stdout=subprocess.PIPE).stdout.split())
-    if archs != {"arm64"}:
-        raise SystemExit(f"expected an arm64-only macOS binary, got {sorted(archs)}")
+    if archs != {args.arch}:
+        raise SystemExit(f"expected an {args.arch}-only macOS binary, got {sorted(archs)}")
 
     dist = args.new_output_directory
     if dist.exists() or dist.is_symlink():
@@ -51,10 +52,12 @@ def main() -> None:
         raise SystemExit("SOURCE_DATE_EPOCH must be a nonnegative integer")
     epoch = int(epoch_text)
     ver = version()
-    archive_name = f"{NAME}-{ver}-macos-arm64.tar.gz"
+    archive_name = f"{NAME}-{ver}-macos-{args.arch}.tar.gz"
     files = [(NAME, source, 0o755), ("LICENSE", ROOT / "LICENSE", 0o644), ("NOTICE", ROOT / "NOTICE", 0o644)]
     if (ROOT / "THIRD-PARTY-NOTICES").is_file():
         files.append(("THIRD-PARTY-NOTICES", ROOT / "THIRD-PARTY-NOTICES", 0o644))
+        if (ROOT / "THIRD-PARTY-NOTICES.sha256").is_file():
+            files.append(("THIRD-PARTY-NOTICES.sha256", ROOT / "THIRD-PARTY-NOTICES.sha256", 0o644))
 
     archive = dist / archive_name
     with archive.open("wb") as raw:

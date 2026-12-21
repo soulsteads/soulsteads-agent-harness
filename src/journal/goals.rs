@@ -47,6 +47,7 @@ pub enum Reason {
     ReviewerPending,
     ReviewerChanged,
     ReviewerStopped,
+    ReviewerReadbackUnavailable,
     NoActionableWork,
     PermissionRequired,
     ReadbackUnavailable,
@@ -72,7 +73,7 @@ impl Reason {
                 "peer_changed" | "peer_context_changed" => Self::ReviewerChanged,
                 "parent_cancelled" => Self::ReviewerStopped,
                 "dispatch_unknown" => Self::UnknownEffect,
-                _ => Self::ReadbackUnavailable,
+                _ => Self::ReviewerReadbackUnavailable,
             };
         }
         match reason.split_once(':').map_or(reason, |(prefix, _)| prefix) {
@@ -80,7 +81,7 @@ impl Reason {
             "goal_reviewer_pending" => Self::ReviewerPending,
             "goal_reviewer_changed" => Self::ReviewerChanged,
             "goal_reviewer_blocked" => Self::ReviewerStopped,
-            "goal_reviewer_evidence_invalid" => Self::ReadbackUnavailable,
+            "goal_reviewer_evidence_invalid" => Self::ReviewerReadbackUnavailable,
             "goal_no_actionable_work" | "goal_no_progress" => Self::NoActionableWork,
             "goal_permission_required" => Self::PermissionRequired,
             "goal_evidence_unavailable" | "goal_evidence_stale" | "goal_wrong_identity" => {
@@ -144,8 +145,6 @@ pub struct Progress {
     pub disposition: Disposition,
     pub revision: u64,
     pub reason: Option<Reason>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<ReviewerProgress>,
 }
 
@@ -158,7 +157,6 @@ impl Progress {
             disposition: Disposition::Runnable,
             revision: 0,
             reason: None,
-
             reviewer: None,
         }
     }
@@ -306,9 +304,15 @@ pub fn progress_iter<'a>(
     let mut goal: Option<Progress> = None;
     for record in records {
         match record {
-            Record::GoalBound { binding } => {
+            Record::GoalBound { binding } | Record::GoalTeamBound { binding, .. } => {
+                let valid_mode = match record {
+                    Record::GoalTeamBound {
+                        delegation_sha256, ..
+                    } => binding.version == 2 && valid_digest(delegation_sha256),
+                    _ => binding.version == 1,
+                };
                 if goal.is_some()
-                    || binding.version != 1
+                    || !valid_mode
                     || uuid::Uuid::parse_str(&binding.goal_id).is_err()
                     || binding.verifier_sha256.len() != 64
                     || !binding
@@ -341,8 +345,37 @@ pub fn progress_iter<'a>(
                 .reviewer_observed(attempt_id, state)?,
             Record::GoalReserved { resource, ordinal } => goal
                 .as_mut()
+                .filter(|progress| progress.binding.version == 1)
                 .ok_or_else(|| invalid("goal reservation precedes the binding"))?
                 .reserve(*resource, *ordinal)?,
+            Record::DelegationCharge {
+                session_id,
+                run_id,
+                resource,
+                ordinal,
+            } if goal
+                .as_ref()
+                .is_some_and(|progress| progress.binding.version == 2) =>
+            {
+                if !super::is_harness_id(session_id) || !super::is_harness_id(run_id) {
+                    return Err(invalid("goal team charge lacks session or run identity"));
+                }
+                let kind = match resource.as_str() {
+                    "request" => Resource::ModelRequest,
+                    "tool" => Resource::ToolCall,
+                    _ => return Err(invalid("unknown goal team resource")),
+                };
+                goal.as_mut()
+                    .expect("team binding")
+                    .reserve(kind, *ordinal)?;
+            }
+            Record::DelegationEnvelope { .. }
+                if goal
+                    .as_ref()
+                    .is_some_and(|progress| progress.binding.version == 2) =>
+            {
+                return Err(invalid("goal team has a second resource envelope"));
+            }
             Record::GoalDisposition {
                 disposition,
                 revision,
@@ -355,6 +388,10 @@ pub fn progress_iter<'a>(
         }
     }
     Ok(goal)
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn invalid(message: &str) -> HarnessError {
@@ -384,6 +421,14 @@ mod tests {
             ("goal_reviewer_pending: waiting", Reason::ReviewerPending),
             ("goal_awaiting_review: waiting", Reason::IndependentReview),
             ("goal_reviewer_blocked: stopped", Reason::ReviewerStopped),
+            (
+                "goal_reviewer_evidence_invalid: excluded detail",
+                Reason::ReviewerReadbackUnavailable,
+            ),
+            (
+                "goal_evidence_unavailable: excluded detail",
+                Reason::ReadbackUnavailable,
+            ),
             (
                 "goal_reviewer: peer_context_changed: excluded detail",
                 Reason::ReviewerChanged,
@@ -453,6 +498,62 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.requests_reserved, 0);
         assert_eq!(reopened.next_reservation(Resource::ToolCall), Some(2));
+    }
+
+    #[test]
+    fn a_goal_team_has_one_ledger_across_owners_and_keeps_charges_after_waiting() {
+        let Record::GoalBound { mut binding } = bound() else {
+            unreachable!()
+        };
+        binding.version = 2;
+        binding.max_requests = 3;
+        let team = Record::GoalTeamBound {
+            binding,
+            delegation_sha256: "b".repeat(64),
+        };
+        let charge = |session_id: &str, resource: &str, ordinal| Record::DelegationCharge {
+            session_id: session_id.into(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            resource: resource.into(),
+            ordinal,
+        };
+        let parent = uuid::Uuid::new_v4().to_string();
+        let child = uuid::Uuid::new_v4().to_string();
+        let waiting = Record::GoalDisposition {
+            disposition: Disposition::Waiting,
+            revision: 1,
+            reason: None,
+        };
+        let running = Record::GoalDisposition {
+            disposition: Disposition::Runnable,
+            revision: 2,
+            reason: None,
+        };
+        let rows = [
+            team,
+            charge(&parent, "request", 1),
+            charge(&child, "request", 2),
+            charge(&child, "tool", 1),
+            waiting,
+        ];
+        let continuation = charge(&parent, "request", 3);
+        assert!(progress(&[rows.to_vec(), vec![continuation.clone()]].concat()).is_err());
+        let resumed = [rows.to_vec(), vec![running, continuation]].concat();
+        let state = progress(&resumed).unwrap().unwrap();
+        assert_eq!((state.requests_reserved, state.tools_reserved), (3, 1));
+        assert!(progress(&[resumed.clone(), vec![charge(&child, "request", 4)]].concat()).is_err());
+        let duplicate = Record::GoalReserved {
+            resource: Resource::ToolCall,
+            ordinal: 2,
+        };
+        assert!(progress(&[resumed, vec![duplicate]].concat()).is_err());
+        assert!(
+            progress(&[bound(), charge(&parent, "request", 1)])
+                .unwrap()
+                .unwrap()
+                .requests_reserved
+                == 0
+        );
     }
 }
 

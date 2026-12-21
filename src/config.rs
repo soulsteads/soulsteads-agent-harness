@@ -66,6 +66,10 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -82,7 +86,7 @@ pub struct Config {
     pub hooks: HooksConfig,
     /// Optional authoritative goal check; does not grant tools.
     #[serde(default)]
-    pub goal: Option<crate::goal::WorkboardGoalConfig>,
+    pub goal: Option<crate::goal::GoalConfig>,
     #[serde(default)]
     pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
@@ -106,6 +110,9 @@ pub struct HooksConfig {
     pub before_stop: Option<BeforeStopConfig>,
     #[serde(default)]
     pub before_tool: BeforeToolConfig,
+    /// Enables the explicit offline approval evaluator, never the run loop.
+    #[serde(default)]
+    pub approval_shadow: Option<crate::approval_shadow::ShadowConfig>,
 }
 
 /// Approval floors keyed by the harness's tool effect classification. Omission
@@ -587,6 +594,16 @@ pub struct A2aConfig {
     /// Seconds a request may take to arrive, and a blocking `SendMessage` may
     /// wait for a terminal result before signaling a blocking wait timeout.
     pub request_timeout_secs: u64,
+    /// Dedicated Workboard listener: every inbound task must bind a project issue.
+    pub workboard: Option<A2aWorkboardConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aWorkboardConfig {
+    pub server: String,
+    pub project: String,
+    pub require_approval: bool,
 }
 
 impl Default for A2aConfig {
@@ -603,6 +620,7 @@ impl Default for A2aConfig {
             max_contexts: 1000,
             max_streams: 8,
             request_timeout_secs: 120,
+            workboard: None,
         }
     }
 }
@@ -834,12 +852,10 @@ pub struct McpServerConfig {
     /// The startup catalog remains the maximum set offered to this model.
     #[serde(default)]
     pub refresh_before_call: bool,
-    /// Offer a compact selector instead of all admitted schemas on the model wire.
-    #[serde(default)]
-    pub defer_tools: bool,
-    /// Explicitly opt this stdio server into the non-interactive 2026-07-28
-    /// Tasks extension. The client never advertises Tasks for HTTP or legacy
-    /// negotiation, and task state is foreground-only (never persisted).
+    /// Offer schemas on demand. An explicit false opts into eager exposure.
+    pub defer_tools: Option<bool>,
+    /// Opt an operator-managed stdio server into foreground MCP Tasks.
+    /// Requires modern negotiation, and task state never persists.
     #[serde(default)]
     pub tasks: bool,
     #[serde(skip)]
@@ -851,6 +867,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(crate) fn defers_tools(&self) -> bool {
+        self.defer_tools.unwrap_or(true)
+    }
+
     pub fn validate(&self) -> Result<(), HarnessError> {
         let bad = |m: String| HarnessError::mcp(&self.name, "mcp_invalid_config", m);
         let n = &self.name;
@@ -880,9 +900,11 @@ impl McpServerConfig {
                 return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
             }
         }
-        if self.tasks && !matches!(self.transport, McpTransport::Stdio) {
+        if self.tasks
+            && (self.source != McpSource::Operator || self.transport != McpTransport::Stdio)
+        {
             return Err(bad(
-                "tasks is currently supported only for transport = \"stdio\"".into(),
+                "tasks requires an operator-configured stdio MCP server".into(),
             ));
         }
         match self.transport {
@@ -981,14 +1003,12 @@ impl McpServerConfig {
         if self.skills {
             canon["skills"] = serde_json::json!(true);
         }
-        if self.defer_tools {
+        if self.defer_tools == Some(true) {
             canon["defer_tools"] = serde_json::json!(true);
         }
         if self.refresh_before_call {
             canon["refresh_before_call"] = serde_json::json!(true);
         }
-        // The foreground task protocol is a per-server grant. Omission stays
-        // byte-for-byte compatible with existing tool-only session identities.
         if self.tasks {
             canon["tasks"] = serde_json::json!(true);
         }
@@ -1216,7 +1236,10 @@ pub struct Limits {
     /// Seconds one MCP `tools/call` may take before it is abandoned as an
     /// unknown-effect attempt.
     pub mcp_call_timeout_secs: u64,
+    /// Maximum admitted tools per server. Admission considers the initial
+    /// pages through the first page that brings the advertised count over it.
     pub mcp_max_tools_per_server: usize,
+    /// Maximum pages in one MCP catalog scan, including guard verification.
     pub mcp_max_list_pages: usize,
     pub mcp_max_description_bytes: usize,
     pub mcp_max_schema_bytes: usize,
@@ -1355,9 +1378,14 @@ pub struct Grants {
 pub struct Loaded {
     pub config: Config,
     pub config_dir: PathBuf,
+    /// Digest of the bytes parsed by this load, used to pin a supervised invocation.
+    pub config_sha256: String,
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
+    /// In-memory identity of the exact config bytes loaded from one descriptor.
+    /// Never written to a journal, where its inputs could include credentials.
+    pub source_sha256: String,
 }
 
 impl Config {
@@ -1420,7 +1448,9 @@ impl Config {
         Ok(Loaded {
             config,
             config_dir: dir,
+            config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
+            source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
         })
     }
 
@@ -1439,7 +1469,27 @@ impl Config {
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
-            if let Some(alias) = &goal.independent_reviewer {
+            if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))
+                && (self.grants.workspace.is_none()
+                    || self.grants.tools.is_empty()
+                    || self
+                        .grants
+                        .tools
+                        .iter()
+                        .any(|tool| !crate::goal::local_goal_file_tool(tool))
+                    || !self.mcp_servers.is_empty()
+                    || !self.plugins.is_empty()
+                    || self.delegation.as_ref().is_some_and(|d| d.enabled))
+            {
+                return Err(HarnessError::Config(
+                    "local [goal] requires only scoped file tools, with no MCP, plugins or delegation".into(),
+                ));
+            }
+
+            if let Some(board) = goal.workboard().filter(|board| board.delegate_group) {
+                crate::goal::team::validate(self, board)?;
+            }
+            if let Some(alias) = goal.independent_reviewer() {
                 if !self.a2a_peers.contains_key(alias)
                     || !self.grants_a2a_send()
                     || !self.grants_a2a_get()
@@ -1593,6 +1643,25 @@ impl Config {
             )));
         }
         self.a2a.validate()?;
+        if let Some(board) = &self.a2a.workboard {
+            if !self.a2a.enabled
+                || !crate::a2a::workboard::valid_project(&board.project)
+                || !self.mcp_servers.iter().any(|server| {
+                    server.name == board.server
+                        && server
+                            .tools
+                            .get("workboard_execute")
+                            .copied()
+                            .unwrap_or(server.default_approval)
+                            == crate::policy::ApprovalMode::Allow
+                })
+                || self.hooks.before_tool.unknown.is_some()
+            {
+                return Err(HarnessError::Config(
+                    "a2a.workboard requires an enabled listener, a Workboard project key, and a configured MCP server with workboard_execute already allowed without approval".into(),
+                ));
+            }
+        }
         if self.a2a_peers.len() > 8 || self.a2a_peers.keys().any(|name| !valid_a2a_alias(name)) {
             return Err(HarnessError::Config(
                 "a2a_peers admits up to 8 names of 1–64 characters from [a-z0-9_-]".into(),
@@ -1600,6 +1669,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()

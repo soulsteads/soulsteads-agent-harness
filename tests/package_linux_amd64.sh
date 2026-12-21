@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Verify the exact files the CI job will make available for download.
 set -euo pipefail
-[[ $# == 2 ]] || { echo 'usage: package_linux_amd64.sh DISTRIBUTION VERSION' >&2; exit 2; }
+[[ $# == 2 || $# == 3 ]] || { echo 'usage: package_linux_amd64.sh DISTRIBUTION VERSION [amd64|arm64]' >&2; exit 2; }
 dist=$(realpath -- "$1")
 version=$2
+arch=${3:-amd64}
+[[ $arch == amd64 || $arch == arm64 ]]
 name=soulsteads-harness
-archive="$name-$version-linux-amd64.tar.gz"
-deb="${name}_${version}_amd64.deb"
+archive="$name-$version-linux-$arch.tar.gz"
+deb="${name}_${version}_${arch}.deb"
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -19,13 +21,16 @@ sha256sum --check --strict SHA256SUMS
 notices=(NOTICE)
 if [[ -f "$repo/THIRD-PARTY-NOTICES" ]]; then
   notices+=(THIRD-PARTY-NOTICES)
+  if [[ -f "$repo/THIRD-PARTY-NOTICES.sha256" ]]; then
+    notices+=(THIRD-PARTY-NOTICES.sha256)
+  fi
 fi
 tar -tzf "$archive" | sort | diff - <(printf '%s\n' LICENSE "$name" "${notices[@]}" | sort)
 mkdir "$work/tar"
 tar -xzf "$archive" -C "$work/tar"
 [[ $(dpkg-deb -f "$deb" Package) == "$name" ]]
 [[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
-[[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
+[[ $(dpkg-deb -f "$deb" Architecture) == "$arch" ]]
 [[ $(dpkg-deb -f "$deb" Depends) == 'libc6 (>= 2.39), libgcc-s1, ca-certificates' ]]
 # Check the stored metadata before extracting: extraction modes can be affected
 # by the verifier's own umask, and an existing directory can mask a bad mode.
