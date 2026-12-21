@@ -120,7 +120,7 @@ async fn kill_while_a_tool_is_in_flight_then_show_and_resume_refuse_replay() {
     .await;
     let s = Setup::new(d.path(), &fake.url);
     let toml = format!(
-        "{}\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"deny\"\n[mcp_servers.env]\nMCPT_DIR = \"{}\"\n[mcp_servers.tools]\nwrite_note = \"allow\"\nspawn_child = \"allow\"\n",
+        "{}\n[[mcp_servers]]\nname = \"srv\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"deny\"\ndefer_tools = false\n[mcp_servers.env]\nMCPT_DIR = \"{}\"\n[mcp_servers.tools]\nwrite_note = \"allow\"\nspawn_child = \"allow\"\n",
         s.toml(),
         example_bin().display(),
         notes.display()

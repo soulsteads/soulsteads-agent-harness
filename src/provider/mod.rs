@@ -157,6 +157,10 @@ impl WorkingRun {
         }
     }
 
+    pub(crate) fn requires_tool_history(&self) -> bool {
+        self.responses.bytes() != 0
+    }
+
     pub(crate) fn message_budget(&self, max: usize) -> usize {
         if max == 0 {
             0
@@ -164,6 +168,23 @@ impl WorkingRun {
             max.saturating_sub(self.responses.bytes()).max(1)
         }
     }
+}
+
+// The engine scopes this to a single provider future. No retry metadata escapes
+// into public diagnostics or another in-flight request.
+tokio::task_local! {
+    static ROUTER_ADMISSION_DELAY: std::cell::Cell<Option<std::time::Duration>>;
+}
+
+pub(crate) async fn capture_router_admission_delay<T>(
+    attempt: impl std::future::Future<Output = T>,
+) -> (T, Option<std::time::Duration>) {
+    ROUTER_ADMISSION_DELAY
+        .scope(std::cell::Cell::new(None), async {
+            let result = attempt.await;
+            (result, ROUTER_ADMISSION_DELAY.with(std::cell::Cell::take))
+        })
+        .await
 }
 
 #[async_trait]

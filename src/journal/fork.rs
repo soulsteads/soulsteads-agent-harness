@@ -114,7 +114,7 @@ impl SessionStore {
         }
         if records
             .iter()
-            .any(|r| matches!(r, Record::GoalBound { .. }))
+            .any(|r| matches!(r, Record::GoalBound { .. } | Record::GoalTeamBound { .. }))
         {
             return Err(invalid(
                 "durable goal sessions cannot be forked; start a new goal instead",

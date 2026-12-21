@@ -52,8 +52,9 @@ session in a new ACP process starts with `provider.model` again.
 
 Configure your client to launch
 `soulsteads-harness --config agent.toml --home STATE_DIR acp`.
-The ACP v1 transport uses stdio. Standard output carries protocol frames.
-[A Neovim example](EDITORS.md) shows the adapter configuration.
+The default transport is ACP v1 stdio. Standard output carries protocol frames.
+[A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
+also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 
 - `session/new` and `session/prompt` use the configured workspace and grants.
   Each connection has a session slot limit and each session admits one
@@ -68,16 +69,84 @@ The ACP v1 transport uses stdio. Standard output carries protocol frames.
   unknown-effect checks. Resolve interrupted effects through the CLI.
 - `session/cancel` cancels the local wait and owned turn cleanup. This does
   not promise remote cancellation or rollback of an already started effect.
-- Client-supplied `mcpServers` are denied by default. With
+- Client-supplied `mcpServers` are denied by default on stdio. With
   `[acp] client_mcp_servers = "allow"`, only absolute stdio commands are
   admitted, up to eight. Every supplied server can run with your OS
   privileges, and each of its tools requires approval. Its configuration
   is pinned when the session is loaded or resumed. Only enable this for
   trusted clients and servers.
 
+### ACP over WebSocket
+
+A native client opens an HTTP/1.1 WebSocket upgrade at `/acp` and sends a
+single `Authorization: Bearer TOKEN` header. Use `ws://` for an explicit
+loopback bind or `wss://` with the listener certificate and standard client
+hostname verification. The upgrade returns `101` and a unique
+`Acp-Connection-Id` for diagnostics. Any `Origin` header or query string
+causes refusal. The bearer is the authority for this listener and its
+session home. A connection ID and a session ID are routing identifiers.
+
+Start each socket with the usual ACP v1 `initialize` request. Send one
+UTF-8 JSON-RPC object per WebSocket text message. WebSocket fragmentation
+is supported within the 4 MiB message limit. Binary messages are ignored.
+A JSON array receives one `-32600` error with a null ID. For WebSocket
+requests and callback responses, IDs may be strings of up to 256 UTF-8
+bytes or signed 64-bit integers. A request ID must be unique for the life of
+the socket. Explicit `null` IDs, values outside this profile and invalid
+message envelopes are refused before dispatch. Omit the ID for notifications.
+The client handles ordinary ACP updates,
+server-initiated permission requests and prompt responses on that same
+socket. The server uses WebSocket ping/pong and closes stalled peers. The
+listener caps concurrent connections, outstanding requests and queued output.
+
+Send the exact canonical directory configured in `grants.workspace` as
+`cwd` in session requests. An omitted `session/list` filter still uses that
+directory. Send an empty `mcpServers` list. One live socket can attach a
+given session at a time. On disconnect, Harness cancels the owned turn and
+drains local cleanup before releasing the attachment. Reconnect, initialize
+again and explicitly send `session/load` to see journal updates, or
+`session/resume` to attach without history. Start a fresh prompt only as a
+deliberate action. A disconnected socket's pending callbacks, requests and
+updates have no delivery replay. Check the journal and any external effects
+before deciding whether to continue. An interrupted Workboard goal can only
+continue through explicit `/retry`. An accepted `session/cancel` or
+permission cancellation stays in force after reconnect. See
+[listener setup](OPERATIONS.md#serve-acp-over-websocket).
+
+This is an ACP v1 custom transport aligned with the WebSocket portion of the
+[remote transport proposal](https://agentclientprotocol.com/rfds/streamable-http-websocket-transport).
+The published [ACP v1 transport spec](https://agentclientprotocol.com/protocol/v1/transports)
+defines stdio. For URL mode, use a native WebSocket client that can attach the
+authorization header and send ACP v1. The browser WebSocket API, stdio-only
+editors and the current Messaging ACP subprocess adapter have no direct
+listener support. Streamable HTTP and SSE are outside this listener's wire
+contract.
+
+### Retry a Workboard goal
+
+Harness announces `retry` via `session/update` with
+`sessionUpdate: "available_commands_update"` after a successful
+`session/new`, `session/load` or `session/resume` when foreground Workboard
+review is configured. The announcement describes what the backend supports.
+Eligibility is checked at invocation time against the session journal and
+the current Workboard state. Losing a WebSocket while a goal waits for
+review stops its local turn. When an exact receipt is already recorded and
+effects are known, reconnect and use this command to reattach to the same
+goal under its original deadline and cumulative allowance.
+
+Through an authorized ACP connection, attach to the original Harness session
+using its original workspace and grants. Then send a `session/prompt` with
+exactly one text block containing `/retry`. The command runs under the ordinary
+single-active-prompt and `session/cancel` rules. It sends no command text to the
+model, and an unconfigured Harness returns an unsupported error. Prompt text
+embedding the word or containing other blocks follows ordinary prompt handling.
+Other ACP backends define their own commands. Clients should offer this
+operator action only when connected to a Harness that announces it and should
+preserve the original session ID. See [Retry a Workboard goal](OPERATIONS.md#retry-a-workboard-goal).
+
 ### Same-connection corrections
 
-Set `[acp] steering = true` to let a local stdio client steer its own active
+Set `[acp] steering = true` to let an ACP client steer its own active
 prompt turns. This is a Soulsteads extension to ACP v1. When enabled,
 `initialize` advertises `agentCapabilities._meta["soulsteads/steer"]` with
 `version: 1`, `maxBytes: 8192`, `maxQueued: 8` and `statusEntries: 64`.
@@ -109,6 +178,30 @@ still bound to a previous run.
 python3 tests/fixtures/acp_corrections.py "$(command -v soulsteads-harness)" /tmp/acp-corrections
 ```
 
+### Foreground goal status
+
+On the first ACP v1 `initialize`, a client can opt in by setting
+`clientCapabilities._meta["soulsteads/goal-status"]` to `{"version":1}`.
+Harness acknowledges under the same key in `agentCapabilities._meta`.
+The capability applies to that connection. It is independent of steering.
+
+While an attached prompt runs a durable goal, `_soulsteads/goal-status`
+notifications report bounded verifier facts at goal decision points.
+Each notification identifies the session, run and goal. Order them by
+the increasing per-run `ordinal`. The durable goal revision, Workboard issue
+revision and submission revision track separate changes. The configured
+issue and worker are available before the first Workboard observation.
+Only accepted observations carry an observation timestamp or submission.
+Workboard approval and Harness verification of the approved files appear
+as separate fields.
+
+When the run settles, the same terminal view accompanies its response
+under `result._meta["soulsteads/goal-status"]` or
+`error.data["soulsteads/goal-status"]`. Clients can apply that terminal view
+before retiring the turn and ignore a duplicate ordinal. The extension
+has no lookup request. For local journal inspection, use
+`soulsteads-harness goal-status SESSION`.
+
 ## MCP client
 
 Use `[[mcp_servers]]` to attach an operator-configured stdio server or a
@@ -117,32 +210,62 @@ Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
 names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
 OAuth, sampling, elicitation, or prompt browsing surface.
-For operator-configured servers, opt into `refresh_before_call = true` to
-recheck the exact advertised definition on the same bounded MCP connection
-immediately before sending each call. A removed, changed, duplicate or
-inaccessible definition is not dispatched. The startup catalog and its
-approval modes stay fixed; newly listed tools are never picked up mid-run.
-This is a best-effort check against server drift, not an atomic server-side
-assertion: use this only with servers you trust to execute the listed tool.
-Omit the option to retain the existing direct-mode behavior.
+On-demand loading checks the advertised definition before dispatch. In eager
+mode, set `refresh_before_call = true` to enable this check. The startup
+catalog and approval rules stay fixed for the connection. Definition checks
+are best-effort because the MCP server can still change between a list and a
+call. Use servers you trust to execute their advertised tools.
 
-### Deferred tool schemas
+### On-demand tool schemas
 
-Set `defer_tools = true` on an operator-configured server to send only
-`mcp_discover__SERVER` initially. The selector lists the names of already
-authorized tools, with an optional page offset. To load one schema, select
-its exact namespaced name. The exact schema appears on the next model
-request, not in the response that asked to select it. A guessed tool or a
-call in that same response does not dispatch. Up to eight selections
-(up to 32 KiB total) are scoped to the current run; a new or resumed run
-starts with none. Unselected provider schemas remain off the wire.
+Harness loads MCP tool schemas on demand by default, including for small
+catalogs, installed plugins, and ACP client-supplied servers the operator has
+allowed. It initially sends one selector, `mcp_discover`, for the deferred
+catalog. With a single deferred server explicitly set to `defer_tools = true`,
+the selector keeps the existing name `mcp_discover__SERVER`.
+Built-in Harness tools are offered as usual. Set `defer_tools = false` on an
+operator `[[mcp_servers]]` entry or `[[plugins]]` pin for a workflow that
+needs that server's granted schemas on the first request. Search and selection
+take extra model turns, which can cost more than eager loading for a small
+catalog with short schemas. Explicit `defer_tools = true` also works.
 
-The catalog does not add grants or change approvals. Selection and dispatch
-both recheck the startup definition on the configured MCP connection, so
-new, removed, revoked or changed tools do not silently replace it. Reconnect
-to review and adopt an intentional server-side catalog change. This reduces
-the model request size; it does not avoid the initial MCP
-`tools/list` needed to validate the catalog. Direct mode is unchanged.
+The model can search tool names and descriptions with a short `query` and
+optionally filter by configured `server`. Search returns up to eight exact,
+qualified names and short untrusted description excerpts, with exact names
+ranking above description matches. With no query it lists up to 24 names.
+Use `next_offset` with the same filters to page through results. To load one
+schema, call the selector again with just `tool` set to its exact qualified
+name. The model can call that tool from the next request. Calls guessed before
+exposure are refused. A run can load up to eight tool definitions totaling
+32 KiB, and a new or resumed run starts with no selections.
+
+The same tool approval and account rules apply. Selection and dispatch
+recheck the advertised definition on the configured MCP connection. A removed,
+changed, duplicate, or inaccessible definition prevents dispatch. Deferred
+calls also validate their arguments locally against the selected input schema
+before approval or execution. Reconnect after an intentional catalog change.
+
+The Harness keeps MCP `tools/list` catalog admission separate from
+verification. In `[limits]`, `mcp_max_tools_per_server` defaults to 64.
+The Harness admits at most that many permitted definitions from the initial
+pages through the page that first exceeds that advertised count. Raise the
+admission limit for a trusted server when you need eligible tools beyond
+those initial pages. A terminal catalog can advertise more than 64 entries
+and still serve the default admitted subset.
+
+On-demand loading and eager mode with `refresh_before_call = true` scan
+through the terminal page to confirm uniqueness and the exact definition.
+Later pages can disqualify a duplicate and never grant another tool.
+`mcp_max_list_pages` in `[limits]` bounds each scan to 16 pages by default.
+If startup fails after the server returns its first catalog page, the
+affected guarded server's tools stay unavailable and other connected servers
+can still serve tools. A failure on the first `tools/list` request aborts
+startup before model inference.
+Discovery and the CLI report the affected server and whether to check access,
+fix pagination, or adjust the relevant scan limit before reconnecting.
+Selection and dispatch also refuse if a server stops returning a complete
+catalog. The provider continues to receive only the selector and selected
+schemas for deferred tools.
 
 ### Experimental inline file upload (operator-only)
 
@@ -196,8 +319,8 @@ extensions), because this CLI accepts no filename. MIME acceptance and size are
 likewise checked before that call; a required SHA-256 digest uses unpadded
 base64url.
 
-The route is not registered as a model tool and is unavailable through ACP,
-sessions, journals, plugins, or ordinary MCP calls. `ask` still requires
+Only the `mcp-upload` connection advertises the Files extension. Model and
+ACP sessions and plugins cannot dispatch inline uploads. `ask` still requires
 `--ask-tty` or explicit `--approve-ask`; otherwise it is denied. A success is
 only an explicit modern `complete` result with `isError: false`, yielding the
 stable non-content receipt (origin, tool, argument, byte count). It is a peer
@@ -250,7 +373,8 @@ Tasks are off by default. Set `tasks = true` only on a trusted operator-managed
 `[[mcp_servers]]` entry. The Harness advertises the SEP-2663 extension only for
 that entry's initial modern negotiation; it never injects Tasks on the
 2025-11-25 resolver fallback and requires the negotiated server declaration
-before polling. On Streamable HTTP, the existing transport starts each
+before polling. OAuth-qualified slots cannot enable Tasks. On Streamable HTTP,
+the existing transport starts each
 foreground `tools/call`, `tasks/get`, and best-effort `tasks/cancel` at the
 configured endpoint with the configured authorization and modern request
 metadata. `tasks/get` and `tasks/cancel` route through `Mcp-Name: <taskId>`.
@@ -261,10 +385,11 @@ call/parent deadline. The opaque task ID, status messages, and task errors are
 never exposed or journaled. Each poll must echo the original task ID before its
 interval, state, or terminal result is accepted. Completed results must decode
 as the original `tools/call` result before ordinary tool-result mapping. Failed
-or cancelled tasks are ordinary tool failures; `input_required` never receives
-invented user/model input, requests best-effort `tasks/cancel`, and remains an
-unknown-effect attempt because an acknowledgement is intent, not proof the
-remote work stopped. A parent cancellation/deadline can drop the polling future
+or cancelled tasks are ordinary tool failures. Unexpected response types after
+dispatch on an opted-in connection keep the effect unknown. For `input_required`,
+Harness sends no input, requests best-effort `tasks/cancel`, and retains the
+unknown-effect attempt. Acknowledgement records only a request to stop the
+remote work. A parent cancellation or deadline can drop the polling future
 at the Engine guard, so it makes no remote-cancellation claim. There is no task
 persistence, detach, restart/recovery handle, or automatic replay.
 
@@ -296,14 +421,90 @@ literal loopback address and a bearer `token_env` reference. A send needs
 operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
 It does not inherit the coordinator's conversation or tools. A successful
 response contains a task ID, a peer-reported state, a peer-context hash for
-reconciliation and optional bounded untrusted text. With `return_immediately = true` the coordinator can return
-while the peer is still working. A lost or unusable receipt means uncertainty.
-The harness never resends automatically.
+reconciliation and optional bounded untrusted text. With `return_immediately = true`,
+the coordinator can return while the peer is still working. If a blocking send
+receives a correlated `BLOCKING_WAIT_TIMEOUT` from a Harness peer, `a2a_send`
+records a working receipt that `a2a_get_task` or `a2a_wait` can follow.
+A lost or unusable receipt means uncertainty. The harness never resends
+automatically.
+
+For optional task preferences, label peers you have already configured:
+
+```toml
+[a2a_preferences]
+research = "local-reader"
+second_opinion = "reviewer"
+```
+
+The names are your own hints, not fixed roles. Set the model in each peer's
+own configuration. Harness shows these preferences when offering
+`a2a_send`; the agent must still select an actual peer alias, and the
+operator still approves that exact destination and brief. Omit the table to
+keep the previous schema. It does not add peers, change anyone's grants,
+check which model the peer serves, or send the whole session. A lost
+receipt cannot trigger a fallback or resend.
+
+For a local check with two trusted GGUF models and a local llama.cpp binary:
+
+```sh
+python3 -B tests/fixtures/real_a2a_preferences.py   /path/to/soulsteads-harness /path/to/llama-server   /path/to/qwen3-4b.gguf /path/to/qwen2.5-0.5b.gguf
+```
+
+The fixture uses disposable workspaces and loopback only. It requires
+the selected alias to follow the changed preference, the receiver's task
+to belong to that peer, and no unapproved dispatch. It reports independent
+read and answer checks separately: successful routing does not make a
+peer's answer true.
+
+If the model requests a peer that is not configured or has no usable
+credential, the send is refused before approval or contact. An explicit
+selection of a different configured peer still needs approval for that
+request; the preference does not replace either choice. Changing a hint does
+not make a send with an unknown result recoverable or authorize an automatic
+retry to another peer.
+
+For a separate end-to-end patch trial, use the same pinned local model in
+both the team and single-agent runs:
+
+```sh
+python3 -B tests/fixtures/real_a2a_patch.py \
+  /path/to/soulsteads-harness /path/to/llama-server /path/to/qwen3-4b.gguf \
+  --logs ./local-patch-trial
+```
+
+The fixture creates two disposable Git repositories per arm. The two team
+leads take turns coordinating: a peer makes the one-file change and a
+different, read-only peer checks the resulting bytes. It grades the exact
+diff, one write, two original sends and matching receipts, independent review
+and the absence of any commit by an agent. A claimed completion does not pass
+the grader on its own. Logs include the synthetic journals, diffs, and
+provider usage in the requested new directory. The fixture uses loopback,
+a shared per-case request limit, and synthetic approval in its disposable
+workspaces only. Do not use its blanket fixture approval for a real repo.
+It does not run model-generated code, merge patches, or require network
+accounts. Treat the numbers as two small controlled trials, not as evidence
+that delegation is generally faster or cheaper.
+
+To check artifact qualification rather than just delegation, run the same
+command with `--review-controls` and a separate logs directory. Both cases
+give a read-only reviewer the exact Git diff and a smoke receipt that checks
+only the requested key. A separate, trusted verifier compares the exact
+expected bytes and Git state. It must reject an unrelated change even if
+both models report success, and it must reject a later edit after a valid
+review. A completed model task is not permission to accept or merge a patch.
+The trial records both verdicts, including whether the reviewer actually
+spotted the defect. A successful control run means the verifier behaved as
+expected, not that the reviewer caught every defect. This is a test-only
+fixture, not an automatic merge or completion gate in the Harness.
 
 A coordinator may also be granted `a2a_get_task` or `a2a_wait`. Those are
 separate read-only tools. Before contacting a peer, the harness requires a
 successful `a2a_send` receipt in the active session journal for that task ID
-and the same configured peer. A resumed session can use its earlier receipts.
+and the same configured peer. A resumed session can use its earlier receipts
+only when they record the original task context. Each returned snapshot must
+match that context as well as the task ID. An old receipt without a context
+binding remains visible in offline inspection but cannot authorize a model
+read; an unexpected context reports a read error, with no new send.
 The harness denies reads if it cannot validate the complete journal within
 its evidence limits. Keep the harness home outside the agent workspace.
 If the coordinator grants `run_command` or command jobs, it must set
@@ -374,6 +575,52 @@ send, task read/list, subscription and cancellation. A task is one run in
 a server-owned context. Lost working runs can be reported as failed after
 restart. They do not resume automatically. TLS, public listening, push
 notifications, extended cards and other protocol bindings are unsupported.
+
+#### Workboard-backed delivery
+
+Run a dedicated listener for tasks that must leave submission evidence on
+Workboard. In its config, name the existing trusted Workboard MCP server:
+
+```toml
+[a2a.workboard]
+server = "board"
+project = "DEMO"
+require_approval = false
+```
+
+The named server must already allow `workboard_execute` without approval.
+If the Harness rejects the Workboard command schema at discovery, set
+`mcp_max_schema_bytes = 65536` in the listener's `[limits]`. Workboard
+publishes all commands in one schema, which can exceed the default limit.
+The verifier issues only `issue_get`; it cannot claim, submit, approve, or
+transition an issue. This setting does not grant the agent any new tools.
+
+For `a2a_send`, pass `workboard: {"issueKey":"DEMO-1","afterRevision":4}`
+separately from the brief. Direct A2A callers put the object in
+`message.metadata.soulsteads.workboard`. Put the issue and the requested work
+in the brief as well; metadata is not model input. A Workboard listener
+requires the binding on every send, and a listener without this setting
+rejects an explicit binding. The initial read requires the exact current
+revision before the agent runs.
+
+Before recording successful completion, the Harness reads the same issue
+again. It requires a newer submission from the assignee with evidence
+references. If `require_approval` is true, the board must also have an
+independent approval for that exact submission. A rejected review is not
+accepted even when approval is optional. This is a point-in-time board check,
+not proof that this run authored the submission and not verification of
+external artifacts or later changes to the issue. If the check fails, the
+Harness reports failure without a result artifact.
+The journal and A2A task preserve the terminal outcome; reads do not retry
+the work or re-evaluate later board changes. Coordinator receipts expose the
+peer's claim as `peer_workboard_delivery_verified`, not as an independent
+verification by the coordinator. Keep approval off for standalone worker
+runs that must return before a reviewer starts.
+
+When A2A renders task history or a result artifact, it redacts exact
+Workboard lease values from that context's recorded tool exchanges. The
+private journal and model tool context still retain those values so the
+worker can use its lease. This is not a general secret scanner.
 
 ## Installable MCP plugins
 

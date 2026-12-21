@@ -41,6 +41,20 @@ impl Engine {
             ));
         }
         let records = self.store.records(sid)?;
+        // A manual checkpoint does not participate in the durable goal's
+        // cumulative reservation or persisted deadline. Keep both checkpoint
+        // entry points closed until that accounting is proven. The journal
+        // check also covers an operator reopening with a different config.
+        if self.goal.is_some()
+            || records
+                .iter()
+                .any(|record| matches!(record, Record::GoalBound { .. }))
+        {
+            return Err(HarnessError::Unsupported(
+                "compaction is not admitted for durable goal sessions".into(),
+            ));
+        }
+
         if self.delegation.is_some()
             || records.iter().any(|r| {
                 matches!(
@@ -159,14 +173,7 @@ impl Engine {
                 done.status = stop_reason(stop);
             }
             Ok(Err(e)) => {
-                done.diagnostic = ProviderDiagnostic::from_error(
-                    &e,
-                    1,
-                    &reservation.endpoint_sha256,
-                    &reservation.model,
-                    false,
-                    None,
-                );
+                record_provider_failure(&mut done, &reservation, &e);
             }
             Ok(Ok(resp)) => {
                 done.prompt_tokens = resp.usage.prompt_tokens;
@@ -531,14 +538,7 @@ impl Engine {
         match response {
             Err(stop) => done.status = stop_reason(stop),
             Ok(Err(e)) => {
-                done.diagnostic = ProviderDiagnostic::from_error(
-                    &e,
-                    1,
-                    &reservation.endpoint_sha256,
-                    &reservation.model,
-                    false,
-                    None,
-                )
+                record_provider_failure(&mut done, &reservation, &e);
             }
             Ok(Ok(resp)) => {
                 done.prompt_tokens = resp.usage.prompt_tokens;
@@ -583,6 +583,31 @@ impl Engine {
             return Err(HarnessError::SessionInvalid("semantic summary failed/cancelled/truncated/non-reducing or returned tools; original session retained, no retry performed".into()));
         }
         selected.ok_or_else(|| HarnessError::SessionInvalid("completed summary missing".into()))
+    }
+}
+
+fn record_provider_failure(done: &mut Completion, reservation: &Reservation, error: &HarnessError) {
+    done.diagnostic = ProviderDiagnostic::from_error(
+        error,
+        1,
+        &reservation.endpoint_sha256,
+        &reservation.model,
+        false,
+        None,
+    );
+    if let HarnessError::Provider {
+        facts: Some(facts), ..
+    } = error
+    {
+        // A refusal remains failed, but its reported usage still counts.
+        if let Some(usage) = &facts.usage {
+            done.prompt_tokens = usage.prompt_tokens;
+            done.completion_tokens = usage.completion_tokens;
+            done.served_model = done
+                .diagnostic
+                .as_ref()
+                .and_then(|d| d.served_model.clone());
+        }
     }
 }
 
