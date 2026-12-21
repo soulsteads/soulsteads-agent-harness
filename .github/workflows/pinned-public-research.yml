@@ -40,7 +40,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
         with:
           workspaces: . -> target
-          key: harness-research-dev-1.100.0-${{ hashFiles('Cargo.lock') }}
+          key: harness-research-dev-1.100.0
           cache-bin: 'false'
           cache-workspace-crates: 'false'
           save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
