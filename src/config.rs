@@ -66,6 +66,10 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -82,7 +86,7 @@ pub struct Config {
     pub hooks: HooksConfig,
     /// Optional authoritative goal check; does not grant tools.
     #[serde(default)]
-    pub goal: Option<crate::goal::WorkboardGoalConfig>,
+    pub goal: Option<crate::goal::GoalConfig>,
     #[serde(default)]
     pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
@@ -106,6 +110,9 @@ pub struct HooksConfig {
     pub before_stop: Option<BeforeStopConfig>,
     #[serde(default)]
     pub before_tool: BeforeToolConfig,
+    /// Enables the explicit offline approval evaluator, never the run loop.
+    #[serde(default)]
+    pub approval_shadow: Option<crate::approval_shadow::ShadowConfig>,
 }
 
 /// Approval floors keyed by the harness's tool effect classification. Omission
@@ -794,35 +801,6 @@ pub struct McpOAuthSlotConfig {
     pub tool: String,
 }
 
-/// Explicit, bounded opt-in for the draft `io.modelcontextprotocol/files`
-/// inline-upload extension. It intentionally admits no paths, filenames,
-/// targets, or out-of-band transfer.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InlineFilesConfig {
-    /// Must be true to expose the operator-only `mcp-upload` CLI route.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Local decoded-byte ceiling for the one stdin-provided inline file.
-    pub max_inline_bytes: usize,
-}
-
-pub const MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
-
-impl InlineFilesConfig {
-    fn validate(&self) -> Result<(), String> {
-        if !self.enabled {
-            return Err("inline_files.enabled must be true when the table is present".into());
-        }
-        if !(1..=MAX_INLINE_FILE_BYTES).contains(&self.max_inline_bytes) {
-            return Err(format!(
-                "inline_files.max_inline_bytes must be 1..={MAX_INLINE_FILE_BYTES}"
-            ));
-        }
-        Ok(())
-    }
-}
-
 /// One operator-configured (or ACP-client-supplied) MCP server.
 ///
 /// A stdio server is an arbitrary subprocess run with the operator's OS
@@ -874,18 +852,8 @@ pub struct McpServerConfig {
     /// The startup catalog remains the maximum set offered to this model.
     #[serde(default)]
     pub refresh_before_call: bool,
-    /// Offer a compact selector instead of all admitted schemas on the model wire.
-    #[serde(default)]
-    pub defer_tools: bool,
-    /// Explicitly opt this server into the non-interactive 2026-07-28 Tasks
-    /// extension. Task state is foreground-only (never persisted), and legacy
-    /// negotiation never advertises the extension.
-    #[serde(default)]
-    pub tasks: bool,
-    /// Explicit operator-only draft inline upload route. The bytes come from
-    /// the CLI's bounded stdin reader; this configuration never accepts paths.
-    #[serde(default)]
-    pub inline_files: Option<InlineFilesConfig>,
+    /// Offer schemas on demand. An explicit false opts into eager exposure.
+    pub defer_tools: Option<bool>,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -895,6 +863,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(crate) fn defers_tools(&self) -> bool {
+        self.defer_tools.unwrap_or(true)
+    }
+
     pub fn validate(&self) -> Result<(), HarnessError> {
         let bad = |m: String| HarnessError::mcp(&self.name, "mcp_invalid_config", m);
         let n = &self.name;
@@ -914,8 +886,6 @@ impl McpServerConfig {
                 || self.header_name.is_some()
                 || self.header_value_env.is_some()
                 || self.skills
-                || self.tasks
-                || self.inline_files.is_some()
                 || self.default_approval != ApprovalMode::Deny
                 || self.tools.len() != 1
                 || !matches!(
@@ -923,7 +893,7 @@ impl McpServerConfig {
                     Some(ApprovalMode::Ask | ApprovalMode::Allow)
                 )
             {
-                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants, remote skills, inline files, and MCP tasks are excluded".into()));
+                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
             }
         }
         match self.transport {
@@ -991,19 +961,6 @@ impl McpServerConfig {
                 }
             }
         }
-        if let Some(files) = &self.inline_files {
-            if self.source != McpSource::Operator {
-                return Err(bad(
-                    "inline_files is only available to operator-configured MCP servers".into(),
-                ));
-            }
-            if self.transport != McpTransport::Stdio {
-                return Err(bad(
-                    "inline_files is limited to operator-configured stdio MCP servers".into(),
-                ));
-            }
-            files.validate().map_err(bad)?;
-        }
         for k in self.env.keys().chain(self.env_pass.iter()) {
             if k.is_empty() || k.contains('=') || k.contains('\0') {
                 return Err(bad(format!("invalid environment variable name `{k}`")));
@@ -1035,22 +992,11 @@ impl McpServerConfig {
         if self.skills {
             canon["skills"] = serde_json::json!(true);
         }
-        if self.defer_tools {
+        if self.defer_tools == Some(true) {
             canon["defer_tools"] = serde_json::json!(true);
         }
         if self.refresh_before_call {
             canon["refresh_before_call"] = serde_json::json!(true);
-        }
-        // The foreground task protocol is a per-server grant. Omission stays
-        // byte-for-byte compatible with existing tool-only session identities.
-        if self.tasks {
-            canon["tasks"] = serde_json::json!(true);
-        }
-        if let Some(files) = &self.inline_files {
-            canon["inline_files"] = serde_json::json!({
-                "enabled": files.enabled,
-                "max_inline_bytes": files.max_inline_bytes,
-            });
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
@@ -1276,7 +1222,10 @@ pub struct Limits {
     /// Seconds one MCP `tools/call` may take before it is abandoned as an
     /// unknown-effect attempt.
     pub mcp_call_timeout_secs: u64,
+    /// Maximum admitted tools per server. Admission considers the initial
+    /// pages through the first page that brings the advertised count over it.
     pub mcp_max_tools_per_server: usize,
+    /// Maximum pages in one MCP catalog scan, including guard verification.
     pub mcp_max_list_pages: usize,
     pub mcp_max_description_bytes: usize,
     pub mcp_max_schema_bytes: usize,
@@ -1415,9 +1364,14 @@ pub struct Grants {
 pub struct Loaded {
     pub config: Config,
     pub config_dir: PathBuf,
+    /// Digest of the bytes parsed by this load, used to pin a supervised invocation.
+    pub config_sha256: String,
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
+    /// In-memory identity of the exact config bytes loaded from one descriptor.
+    /// Never written to a journal, where its inputs could include credentials.
+    pub source_sha256: String,
 }
 
 impl Config {
@@ -1480,7 +1434,9 @@ impl Config {
         Ok(Loaded {
             config,
             config_dir: dir,
+            config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
+            source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
         })
     }
 
@@ -1499,7 +1455,27 @@ impl Config {
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
-            if let Some(alias) = &goal.independent_reviewer {
+            if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))
+                && (self.grants.workspace.is_none()
+                    || self.grants.tools.is_empty()
+                    || self
+                        .grants
+                        .tools
+                        .iter()
+                        .any(|tool| !crate::goal::local_goal_file_tool(tool))
+                    || !self.mcp_servers.is_empty()
+                    || !self.plugins.is_empty()
+                    || self.delegation.as_ref().is_some_and(|d| d.enabled))
+            {
+                return Err(HarnessError::Config(
+                    "local [goal] requires only scoped file tools, with no MCP, plugins or delegation".into(),
+                ));
+            }
+
+            if let Some(board) = goal.workboard().filter(|board| board.delegate_group) {
+                crate::goal::team::validate(self, board)?;
+            }
+            if let Some(alias) = goal.independent_reviewer() {
                 if !self.a2a_peers.contains_key(alias)
                     || !self.grants_a2a_send()
                     || !self.grants_a2a_get()
@@ -1679,6 +1655,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()

@@ -10,6 +10,7 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod approval_shadow;
 pub mod beneath;
 pub mod config;
 pub mod engine;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod followup;
 pub mod goal;
+pub mod goal_worker;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
@@ -27,6 +29,8 @@ pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
+#[cfg(target_os = "linux")]
+pub mod process_lifetime;
 pub mod provider;
 pub mod reasoning;
 #[cfg(target_os = "linux")]
@@ -115,48 +119,6 @@ pub fn effective_mcp_configs(
         .collect()
 }
 
-/// Select exactly one effective operator-configured MCP origin without starting
-/// any peer. CLI routes that name an origin use this before accepting input so
-/// their cwd/path resolution and trusted-launch refusal stay identical to the
-/// general MCP connector.
-pub fn selected_operator_mcp_config(
-    loaded: &config::Loaded,
-    origin: &str,
-    workspace: Option<&Path>,
-) -> Result<config::McpServerConfig, HarnessError> {
-    if loaded.config.trusted_launch.is_some() {
-        return Err(HarnessError::Config(
-            "[trusted_launch] MCP connections are unavailable".into(),
-        ));
-    }
-    let mut selected: Vec<_> = effective_mcp_configs(loaded, &[], workspace)
-        .into_iter()
-        .filter(|config| config.source == config::McpSource::Operator && config.name == origin)
-        .collect();
-    if selected.len() != 1 {
-        return Err(HarnessError::Config(
-            "mcp-upload requires enabled inline_files for the exact operator-selected origin"
-                .into(),
-        ));
-    }
-    let selected = selected.pop().expect("length checked above");
-    selected.validate()?;
-    Ok(selected)
-}
-
-/// Start exactly one selected operator-configured MCP origin. General engine
-/// and ACP callers keep using [`connect_mcp`], which intentionally starts all
-/// configured peers.
-pub async fn connect_selected_operator_mcp(
-    loaded: &config::Loaded,
-    origin: &str,
-    workspace: Option<&Path>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<mcp::McpHost, HarnessError> {
-    let selected = selected_operator_mcp_config(loaded, origin, workspace)?;
-    mcp::McpHost::connect(&[selected], &loaded.config.limits, cancel).await
-}
-
 /// Start the MCP servers for one run or ACP session. The caller owns the host
 /// and MUST call `shutdown().await` on every exit path.
 pub async fn connect_mcp(
@@ -183,6 +145,31 @@ pub async fn connect_mcp(
     }
     let cfgs = effective_mcp_configs(loaded, client, workspace);
     mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
+}
+
+/// Connect the one operator-pinned stdio Workboard server for a supervised CLI
+/// goal. The server dies with its native Harness owner, including on SIGKILL.
+#[cfg(target_os = "linux")]
+pub async fn connect_supervised_workboard(
+    loaded: &config::Loaded,
+    workspace: Option<&Path>,
+    executable: &std::fs::File,
+    database_identity: (u64, u64),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    use std::os::fd::AsRawFd;
+    let mut cfgs = effective_mcp_configs(loaded, &[], workspace);
+    if let [cfg] = cfgs.as_mut_slice() {
+        // Keep the configured identity in the Engine. Exec the exact verified
+        // native binary even if an installer replaces the path during startup.
+        cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+    }
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
 }
 
 /// Resolve a client-supplied directory to a workspace the operator's config
@@ -276,9 +263,17 @@ fn build_engine_from(
         }
         launch.admit(home)?;
     }
+    let local_goal = matches!(cfg.goal, Some(goal::GoalConfig::LocalArtifact(_)));
+    if local_goal && (opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some())
+    {
+        return Err(HarnessError::Config(
+            "local [goal] does not admit workspace overrides or client MCP".into(),
+        ));
+    }
     let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
         (Some(ws), false) => {
             let ws = tools::Workspace::new(
@@ -302,6 +297,16 @@ fn build_engine_from(
             }
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
+            if local_goal {
+                let config_path = loaded.config_file.canonicalize()?;
+                if config_path.starts_with(ws.root()) || workspace_overlaps_home(ws.root(), home) {
+                    return Err(HarnessError::Config(
+                        "local goal config and session home must be outside its workspace".into(),
+                    ));
+                }
+                goal_workspace = Some(ws.clone());
+            }
+
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
@@ -332,10 +337,18 @@ fn build_engine_from(
     };
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         engine::delegation::validate_paths(d, ws_path.as_deref(), home, &loaded.config_file)?;
-        if !opts.client_mcp.is_empty() || opts.mcp.is_some() {
+        let goal_team = cfg
+            .goal
+            .as_ref()
+            .and_then(goal::GoalConfig::workboard)
+            .filter(|goal| goal.delegate_group);
+        if !opts.client_mcp.is_empty() || (opts.mcp.is_some() && goal_team.is_none()) {
             return Err(error::HarnessError::Config(
                 "delegation does not admit MCP tools in this increment".into(),
             ));
+        }
+        if let Some(goal) = goal_team {
+            goal::team::validate_paths(loaded, goal, ws_path.as_deref(), home)?;
         }
     }
     // Skills: discovered from this agent's explicit roots only.
@@ -474,7 +487,7 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
-    tool_names.extend(cfg.goal.as_ref().map(goal::WorkboardGoalConfig::identity));
+    tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
@@ -517,7 +530,18 @@ fn build_engine_from(
     if cfg.grants_a2a_wait() {
         registry.register_a2a_read(a2a::TaskTool::new(cfg, true));
     }
-    let system_pin_text = instructions::compose_system_prompt(&sources);
+    let mut system_pin_text = instructions::compose_system_prompt(&sources);
+    if let Some(goal) = cfg
+        .goal
+        .as_ref()
+        .and_then(goal::GoalConfig::workboard)
+        .filter(|goal| goal.delegate_group)
+    {
+        system_pin_text.push_str(&format!(
+            "\n\n[Harness Workboard team] Use delegate_group once for two independent scoped contributions before submitting. Only issue_get and the exact assigned epic's submission and reviewed reopen are available. For issue_submit provide key, expected_revision, summary and evidence: []; Harness attaches both native receipt digests and hashes the configured files {}. After submitting, reply so Harness can wait for the independent Workboard reviewer. Correct the existing report after a verified rejection without another group. Do not review or close your own work.\n",
+            serde_json::to_string(&goal.artifact_paths).expect("artifact paths serialize"),
+        ));
+    }
     let mut system_prompt = system_pin_text.clone();
     if let Some(set) = &skill_set {
         if !set.skills.is_empty() {
@@ -548,6 +572,23 @@ fn build_engine_from(
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }
+    if local_goal
+        && policy
+            .granted_tools
+            .iter()
+            .any(|name| !goal::local_goal_file_tool(name))
+    {
+        return Err(HarnessError::Config(
+            "local [goal] requires only scoped file tools in the effective tool policy".into(),
+        ));
+    }
+    let goal = cfg
+        .goal
+        .clone()
+        .map(|config| {
+            goal::GoalVerifier::new(config, goal_workspace, &cfg.mcp_servers, ws_path.as_deref())
+        })
+        .transpose()?;
     Ok(Engine {
         goal_reviewer: engine::goal_reviewer::Reviewer::from_config(cfg),
         session_identity_model: None,
@@ -574,7 +615,7 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal,
         before_stop: cfg
             .hooks
             .before_stop

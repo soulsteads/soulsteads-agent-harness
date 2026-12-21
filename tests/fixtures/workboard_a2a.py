@@ -50,7 +50,17 @@ def check(harness: Path, workboard: Path, root: Path) -> None:
         if last["role"] == "user" and last["content"] == done:
             steps.append("no submission")
             return {"role": "assistant", "content": "Completed."}
+        offered = {entry["function"]["name"] for entry in request.get("tools", [])}
         if last["role"] == "user" and last["content"] == submit:
+            selector = next(name for name in offered if name.startswith("mcp_discover"))
+            steps.append("discover")
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "discover", "type": "function", "function": {
+                    "name": selector, "arguments": json.dumps({"tool": "mcp__board__workboard_execute"}),
+                },
+            }]}
+        if last["role"] == "tool" and last["tool_call_id"] == "discover":
+            assert "mcp__board__workboard_execute" in offered
             steps.append("claim")
             op, fields = "issue_claim", {"project": "DEMO", "key": "DEMO-2"}
         elif last["role"] == "tool" and last["tool_call_id"] == "issue_claim":
@@ -187,7 +197,7 @@ workboard_execute = "allow"
                     assert current["review"]["submission_id"] == current["submission"]["id"]
                     assert current["review"]["approved"] is True
                     assert current["review"]["actor"] != current["submission"]["actor"]
-            assert not failures and steps == ["no submission", "claim", "submit", "review"]
+            assert not failures and steps == ["no submission", "discover", "claim", "submit", "review"]
         finally:
             proc.terminate()
             try:

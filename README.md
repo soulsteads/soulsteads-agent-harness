@@ -1,181 +1,76 @@
-# Soulsteads Harness
+<a name="soulsteads-harness"></a>
+
+# Soulsteads Agent Harness
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
-**[Install from source](#install-from-source) · [Lifecycle](docs/LIFECYCLE.md) · [All guides](docs/guide.md)**
+**Build a team of agents that can hand off work, review each other’s results, and pick up where they left off.**
+
+Run one agent for a quick question or give a larger job to a team. Harness records what the agents did so you can review their work, decide what to accept, and come back later without guessing what happened.
+
+[Build a team](#build-a-team-with-a2a) · [Try a read-only task](#run-a-read-only-task) · [Install from source](#install-from-source) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
 
-**Run model sessions with explicitly granted tools and inspectable local journals.**
+## What you can do with it
 
-A standalone CLI for running a model with explicitly granted tools in a
-local workspace. It records each session in a local journal so you can inspect
-what happened and continue in a fresh process. You supply the model endpoint.
+**Ship a small change with a second set of eyes.** Ask a lead to coordinate a clearer error message. It can hand the edit to a worker, send the result to a read-only reviewer, and bring back findings for you to act on. The reviewer can look for a missing test without being able to rewrite the patch.
 
-This source preview covers local CLI tasks, explicit tool approval, and
-session inspection and recovery on Linux x86-64. ACP, MCP, Agent Skills
-and loopback A2A are optional and have separate scope and setup. See the
-[recorded qualification and preview limits](docs/QUALIFICATION.md).
+**Pick up a release checklist tomorrow.** Ask the agent to check what’s ready and what still needs attention. If the session ends mid-task, you can return to see what actually ran and distinguish work that finished from work you still need to verify.
 
-## What you can do
+**Start with a single agent.** There’s no team to set up just to ask where a change belongs. Try one read-only task first, then add a separate worker or reviewer when the work warrants it.
 
-Soulsteads Harness runs model sessions in a local workspace using explicitly granted tools. It records sessions in a local journal so you can inspect what happened. It runs sessions; it does not manage durable agent homes or their configuration.
+## Build a team with A2A
 
-**Harness runs a session; [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) manages the files and settings an agent keeps between runs.** Use Harness when you need to connect a model to a workspace and resume the resulting session later.
+[Agent-to-Agent (A2A)](docs/PROTOCOLS.md#independent-a2a-peers) lets one agent hand a task to another and get back a task ID it can check later. The other agent runs with its own model, instructions, workspace, and permissions. It receives the brief you approve, not the lead’s whole conversation or tool access.
+
+**Why that matters:** You can give an editing agent write access and keep its reviewer read-only. The lead can get the reviewer’s status and finding even after the lead’s own session restarts, provided the original handoff was recorded. A reported completion isn’t proof the patch is correct, and an uncertain handoff isn’t silently sent again. That’s the difference between a team with clear responsibilities and one long chat where a model plays every role.
+
+[Set up a coordinator and reviewer](docs/PROTOCOLS.md#independent-a2a-peers) · [Try a built-in worker group](docs/DELEGATION.md#fixed-worker-group-with-distinct-review)
+
+## Keep longer work on track
+
+- **Resume without starting over.** After a process exits, open the session record to see what ran, what completed, and what needs checking. Resume the same session instead of replaying an action with an unknown outcome.
+- **Keep the important context.** Supported sessions can checkpoint the goal, changed files, verified results, and next step while keeping the original record. [See how checkpoints work](docs/OPERATIONS.md#context-checkpoints-and-usage).
+- **Decide what counts as done.** In the optional [Workboard goal workflow](docs/OPERATIONS.md#inspect-a-durable-goal), a goal can wait for independent review. On explicit resume, Harness checks the recorded result instead of taking an agent’s “done” at face value.
+
+**Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
+
+<a name="what-you-can-do"></a>
+
+Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoint you provide. [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) keeps an agent’s instructions and skills; [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging) brings a supported agent into chat. Neither is required.
 
 ## Try it
 
-Start with the [read-only task example](#run-a-read-only-task). It creates a disposable project and demonstrates a bounded task before you configure a real workspace. For a safe orientation without running a session, use `soulsteads-harness --help`.
+### Install Harness
 
-## Guides
+<a name="install-from-source"></a>
+<a name="what-you-can-download"></a>
 
-- [Install and verify a source build](#install-from-source)
-- [Run a read-only task](#run-a-read-only-task)
-- [Inspect sessions and recover](#inspect-and-recover)
-- [Operator guides](#operator-guides), including release and operations details
+Choose a [native release package](docs/native-releases.md) for Linux or macOS,
+or follow the [source build guide](docs/START-HERE.md#install-from-source).
+The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+remains source-only.
 
-## Install from source
+### Run a read-only task
 
-Use Linux or macOS, a current stable Rust toolchain, and a C compiler and linker
-for the TLS dependency. The preparation build used Rust and Cargo 1.100.0.
-From the extracted source directory:
+The [first task walkthrough](docs/START-HERE.md#run-a-read-only-task) uses a disposable project: give the agent permission to read one file and ask where release notes belong. It needs an installed Harness binary and a model endpoint that supports tool calls.
 
-```sh
-cargo fetch --locked
-cargo build --release --locked --offline --target-dir ../harness-target
-install -d "$HOME/.local/bin"
-install -m 755 ../harness-target/release/soulsteads-harness "$HOME/.local/bin/"
-export PATH="$HOME/.local/bin:$PATH"
-soulsteads-harness --version
-```
+### Inspect and recover
 
-Skip the fetch if you already have the locked dependencies cached. For an
-offline build, test and installed smoke check, use the
-[Linux verification command](docs/OPERATIONS.md#verify-on-linux-without-credentials).
+Use the [session walkthrough](docs/START-HERE.md#inspect-and-recover) to find the session, see what it did and continue it. For longer work, see [how to inspect a durable goal](docs/OPERATIONS.md#inspect-a-durable-goal).
 
-On macOS, run the source test suite with `cargo test --locked`. Landlock and
-delegated trusted launch require Linux. A configuration that requests either
-is refused on macOS. Native read-only and file-tool sessions use the same
-workspace grants. Use a Linux environment when you need kernel-confined
-command execution.
+### Neovim
 
-### What you can download
+Follow the [CodeCompanion setup](docs/EDITORS.md) to use Harness in Neovim.
 
-The [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
-contains source only. Download its source archive and follow the
-[matching build instructions](https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.1.0/README.md#install-from-source).
-There is no prebuilt binary or Debian package attached to the prerelease.
-
-GitHub Actions builds the Linux amd64 CLI on Ubuntu 24.04 (glibc 2.39), and
-builds and smoke-tests a checksummed native Apple Silicon macOS archive. It runs
-the locked Rust tests and verifies the Linux tarball and Debian package. The
-macOS archive is validated in CI but is not retained or published. Routine
-public CI does not publish packages. Binary distribution requires
-[separate notice review](docs/OPERATIONS.md#attach-packages-to-a-draft-release).
-
-## Run a read-only task
-
-If the Harness binary is already installed and your local server supports tool calls, run the Bash quickstart from this checkout:
-
-```bash
-HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_MODEL_ID
-```
-
-It reads one disposable sample file and removes the scratch session on exit. It does not install a model server or build the source preview. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
-
-To run the quickstart without cloning the repo:
-
-```bash
-export HARNESS_BASE_URL=http://127.0.0.1:8000/v1
-set -o pipefail
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID
-```
-
-This currently needs a separately built Harness binary. The v0.1.0 prerelease has no attached binary; a build-free installer requires a trusted binary to be published in the Harness release.
-
-For a manual run whose session you can inspect afterward, create a scratch project and config:
-
-```sh
-demo=$(mktemp -d)
-mkdir "$demo/project"
-printf 'Release notes belong in docs/.\n' > "$demo/project/notes.txt"
-
-cat > "$demo/agent.toml" <<TOML
-[agent]
-id = "reader"
-instructions = "Inspect the project using the granted tools. Cite the file you read."
-
-[provider]
-base_url_env = "HARNESS_BASE_URL"
-model = "MODEL_ID"
-# api_key_env = "HARNESS_API_KEY"
-
-[grants]
-workspace = "$demo/project"
-tools = ["read_file"]
-TOML
-```
-
-Set the actual model ID in the config and export `HARNESS_BASE_URL` with the
-base URL of an OpenAI-compatible Chat Completions endpoint that supports tool
-calls. Use the API key environment reference if your endpoint requires one.
-
-On Linux, the client loads system CA roots at startup even for a plain HTTP
-endpoint. In a minimal container, install the system CA bundle (for example,
-`ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.
-
-```sh
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
-  run 'Read notes.txt and tell me where release notes belong.'
-```
-
-The default JSONL output includes the session ID, tool outcomes, and terminal
-status. Use `run --format text` for a plain final answer or `chat` for an
-interactive session with terminal approval prompts. See the [annotated example
-config](examples/agent.example.toml) for optional grants and limits.
-
-## Inspect and recover
-
-After a cancellation or process exit, list sessions and inspect one before
-continuing. Use the same config and data home:
-
-```sh
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" sessions
-session=REPLACE_WITH_SESSION_ID
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" show --human "$session"
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
-  run --session "$session" 'Continue from the recorded evidence and check the current files.'
-```
-
-Ctrl-C cancels an active run. Completed edits stay on disk. If inspection
-reports an interrupted attempt with unknown effects, check the actual state
-before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
-uncertainty and allows continuation without replaying the attempt. See
-[recovery and operator limits](docs/OPERATIONS.md#recovery) before resuming a
-mutating task or responding to a journal error.
-
-To start a new conversation from an earlier turn without rerunning tools or
-rewinding files, see [Fork a conversation](docs/conversation-forks.md).
+<a name="guides"></a>
 
 ## Operator guides
 
-- [Architecture](docs/ARCHITECTURE.md)
-- [Tools, recovery, approvals, context and usage](docs/OPERATIONS.md)
-- [ACP, MCP, A2A and Agent Skills](docs/PROTOCOLS.md) and [Neovim setup](docs/EDITORS.md)
-- [Installable MCP plugins](docs/PROTOCOLS.md#installable-mcp-plugins)
-- [Owned child tasks](docs/DELEGATION.md), [session evidence](docs/SESSION_EVIDENCE.md), and
-  [read-only pinned web retrieval](docs/PINNED_WEB.md)
-
-File tools are confined by workspace path checks. Use the documented command
-sandbox settings for subprocesses and run only trusted MCP servers. Keep
-the harness home private. Journals can contain prompts, tool output, and
-attachment references. For support, share the version and a redacted
-diagnostic rather than a raw journal or config.
-
-Licensed under [Apache-2.0](LICENSE). Third-party components retain their own
-licenses and notices. See [distribution notes](docs/OPERATIONS.md#distribution).
+[All guides](docs/guide.md) · [Tools, approvals and recovery](docs/OPERATIONS.md) · [Preview limits and tested workflows](docs/QUALIFICATION.md) · [Read-only run status export](docs/LIFECYCLE.md)
 
 ## License
 
-See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE)

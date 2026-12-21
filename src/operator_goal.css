@@ -1,0 +1,76 @@
+:root {
+    color-scheme: light dark;
+    --background: #f6f7f3;
+    --surface: #fff;
+    --ink: #172820;
+    --muted: #42594e;
+    --edge: #c1cec6;
+    --focus: #1d5945;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --background: #141d19;
+        --surface: #1d2923;
+        --ink: #edf6ef;
+        --muted: #b8cfc0;
+        --edge: #61786a;
+        --focus: #9ce5ba;
+    }
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: var(--background);
+    color: var(--ink);
+    font: 1rem/1.5 system-ui, sans-serif;
+    overflow-wrap: anywhere;
+}
+
+main {
+    max-width: 67rem;
+    margin: auto;
+    padding: clamp(1rem, 4vw, 3rem);
+}
+
+header { border-block-end: 2px solid var(--focus); padding-block-end: 1rem; }
+h1 { font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.1; margin: .25rem 0 .5rem; }
+h2 { font-size: 1.25rem; margin: 0 0 .75rem; }
+p { margin: .4rem 0; }
+header p, dt, .timeline span { color: var(--muted); }
+header p:first-child { font-weight: 650; }
+
+.overview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+    margin-block: 1rem;
+}
+
+@media (min-width: 48rem) {
+    .overview { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+}
+
+.overview > section, .scope {
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: .5rem;
+    padding: 1rem;
+}
+
+.gap { border-inline-start: .25rem solid var(--focus); margin-block: 1rem; padding-inline-start: .75rem; }
+dl { margin: 0; }
+dl div { padding-block: .45rem; border-block-end: 1px solid var(--edge); }
+dl:last-child div:last-child { border-block-end: 0; }
+dt { font-size: .875rem; font-weight: 650; }
+dd { margin: 0; }
+.scope { margin-block-end: 1.5rem; padding-block: .25rem; }
+.scope p { padding-block-end: .75rem; }
+.timeline { list-style: none; padding: 0; margin-block-start: .75rem; }
+.timeline li { border-block-start: 1px solid var(--edge); }
+.timeline details p { padding-inline-start: 1.25rem; margin-block: 0 .75rem; }
+.timeline span { display: inline-block; font-size: .875rem; font-weight: 400; margin-inline-start: .4rem; }
+summary { cursor: pointer; font-weight: 650; min-height: 2.75rem; padding-block: .6rem; }
+summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: .2rem; }

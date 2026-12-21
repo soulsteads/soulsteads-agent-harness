@@ -157,6 +157,10 @@ impl WorkingRun {
         }
     }
 
+    pub(crate) fn requires_tool_history(&self) -> bool {
+        self.responses.bytes() != 0
+    }
+
     pub(crate) fn message_budget(&self, max: usize) -> usize {
         if max == 0 {
             0
