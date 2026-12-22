@@ -18,13 +18,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Cache compiled Rust dependencies
+      - name: Cache Rust dependency downloads
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         continue-on-error: true
         with:
-          prefix-key: harness-test-macos-v1
+          prefix-key: harness-test-macos-downloads-v2
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
           cache-bin: 'false'
+          # Keep target/ fresh: Cargo failed to link or copy an rlib after a restore.
+          cache-targets: 'false'
           save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
       - run: cargo build --locked
       - name: Qualify commands and unavailable Landlock on macOS
