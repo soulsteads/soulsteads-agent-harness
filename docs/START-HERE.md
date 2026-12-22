@@ -37,25 +37,32 @@ remains source-only.
 
 ## Run a read-only task
 
-If the Harness binary is already installed and your local server supports tool calls, run the Bash quickstart from this checkout:
+This demo needs Harness and a local Chat Completions server with tool support. The script is named `install.sh`, but it only runs the demo. It does not install Harness or a model server.
+
+If you unpacked a [native release archive](native-releases.md) without adding it to your PATH, run this from the directory containing the verified executable:
+
+```bash
+export HARNESS_BIN="$PWD/soulsteads-harness"
+```
+
+If `soulsteads-harness --version` already works from any directory, skip that export. Then run the demo from the checkout:
 
 ```bash
 HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_MODEL_ID
 ```
 
-It reads one disposable sample file and removes the scratch session on exit. It does not install a model server or build the source preview. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
+Replace `YOUR_MODEL_ID` with the exact model ID your server exposes, and change port `8000` if needed. The demo reads one disposable sample file and removes the scratch session on exit. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
 
 To run the quickstart without cloning the repo:
 
 ```bash
 export HARNESS_BASE_URL=http://127.0.0.1:8000/v1
-set -o pipefail
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID)
 ```
 
 Use the verified CLI from a native release package or the source build above. The walkthrough uses an installed binary and a model endpoint you choose.
 
-For a manual run whose session you can inspect afterward, create a scratch project and config:
+For a manual run whose session you can inspect afterward, create a scratch project and config. If your executable is not on PATH, replace each `soulsteads-harness` command below with `"$HARNESS_BIN"`:
 
 ```sh
 demo=$(mktemp -d)

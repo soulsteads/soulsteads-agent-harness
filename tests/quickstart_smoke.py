@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from http.server import HTTPServer
+from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 
@@ -51,18 +52,29 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
     try:
         binary = Path(sys.argv[1]).resolve(strict=True)
         env = {**os.environ, "HARNESS_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-               "PATH": f"{binary.parent}{os.pathsep}{os.environ['PATH']}",
                "NO_PROXY": "127.0.0.1"}
         env.pop("HARNESS_API_KEY", None)
-        start = monotonic()
-        result = subprocess.run(["bash", "-s", "--", MODEL], env=env,
-                                input=Path("install.sh").read_text(),
-                                capture_output=True, text=True, timeout=45)
-        assert server.failure is None, server.failure
-        assert result.returncode == 0, result.stderr
-        assert server.turn == 2, server.turn
-        assert FINAL in result.stdout, result.stdout
-        print(f"Quickstart: real CLI, loopback fixture, read_file verified in {monotonic() - start:.2f}s")
+        env.pop("HARNESS_BIN", None)
+        script = Path("install.sh").read_text()
+
+        def quickstart(label, run_env):
+            server.turn = 0
+            server.failure = None
+            start = monotonic()
+            result = subprocess.run(["bash", "-s", "--", MODEL], env=run_env,
+                                    input=script, capture_output=True, text=True, timeout=45)
+            assert server.failure is None, server.failure
+            assert result.returncode == 0, result.stderr
+            assert server.turn == 2, server.turn
+            assert FINAL in result.stdout, result.stdout
+            print(f"Quickstart ({label}): real CLI, loopback fixture, "
+                  f"read_file verified in {monotonic() - start:.2f}s")
+
+        quickstart("PATH", {**env, "PATH": f"{binary.parent}{os.pathsep}{env['PATH']}"})
+        with TemporaryDirectory(prefix="harness archive ") as archive:
+            unpacked = Path(archive).resolve() / "soulsteads-harness"
+            unpacked.symlink_to(binary)
+            quickstart("explicit archive path", {**env, "HARNESS_BIN": str(unpacked)})
     finally:
         server.shutdown()
         worker.join()

@@ -24,8 +24,10 @@ notice files with the binary, then run `./soulsteads-harness --version` and
 `./soulsteads-harness --help`. On Linux, install a previously verified Debian
 package with `sudo apt install ./soulsteads-harness_0.2.0_amd64.deb`, substituting
 the ARM64 filename when appropriate. The packages install the CLI and notices.
-Follow the [first-task walkthrough](START-HERE.md#run-a-read-only-task) to
-configure a model endpoint and try it. Before replacing an existing CLI,
+From the extracted directory, run `export HARNESS_BIN="$PWD/soulsteads-harness"`
+so the [first-task walkthrough](START-HERE.md#run-a-read-only-task) can use the
+verified executable without changing PATH. If you installed the Debian package,
+skip that export and use the installed command. Before replacing an existing CLI,
 stop its processes and back up its private Home and session files.
 
 ## Maintainer handoff
