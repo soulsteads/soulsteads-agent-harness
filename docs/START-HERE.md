@@ -14,8 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness
 If it prints an `export PATH` command, run that in your terminal, then check
 `soulsteads-harness --version`. Alternatively, install from a
 [native archive or Debian package](native-releases.md). No background service
-is needed. If the Bash installer still pins an older release, use the native
-packages to install v0.3.0.
+is needed. To install a version other than the Bash installer's pin, use the
+packages on that version's release page once it is published.
 
 ## Set up your workspace
 
@@ -80,7 +80,8 @@ before granting additional tools.
 
 ## Try the full-screen terminal UI
 
-The full-screen UI is available in v0.3.0 and later. On v0.2.0, use plain
+The full-screen UI is in the v0.3.0 source. Until v0.3.0 packages are published,
+[build from source](#install-from-source) to try it. On v0.2.0, use plain
 `chat`; it does not support `--tui`.
 
 Use `chat --tui` in a terminal to get the conversation above a fixed multiline

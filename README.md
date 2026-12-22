@@ -41,7 +41,7 @@ Run one agent for a quick question or give a larger job to a team. Harness recor
 
 Chat with your agent, follow its tool activity, and reopen an earlier session without starting new work. Expand individual turns to see which tools ran and whether they completed. Pick up the conversation from the same composer when you're ready.
 
-*Shown: a recorded release-checklist session using the native terminal UI with an example model. The full-screen UI is available starting in v0.3.0.* [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
+*Shown: a recorded release-checklist session using the native terminal UI with an example model. The full-screen UI is in the v0.3.0 source.* [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
 
 **Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
 

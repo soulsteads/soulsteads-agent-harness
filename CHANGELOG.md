@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.3.0 (pending)
 
 ### Added
 
@@ -15,8 +15,7 @@
 
 ### Upgrade
 
-- Stop running Harness processes and back up the Harness home and session journal. Follow the [native release guide](docs/native-releases.md) to verify the download, then confirm `soulsteads-harness --version` reports `0.3.0`.
-- [Compare v0.2.0 and v0.3.0](https://github.com/soulsteads/soulsteads-agent-harness/compare/v0.2.0...v0.3.0).
+- Once v0.3.0 packages are published, stop running Harness processes and back up the Harness home and session journal. Follow the [native release guide](docs/native-releases.md) to verify the download, then confirm `soulsteads-harness --version` reports `0.3.0`.
 
 ## 0.2.0
 
