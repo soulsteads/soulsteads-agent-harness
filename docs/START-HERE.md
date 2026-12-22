@@ -4,8 +4,8 @@
 
 ## Install a release
 
-On a supported Linux or macOS machine, run the shared Bash installer with
-the `harness` selector. It verifies and installs only Harness:
+On a supported Linux or macOS machine, run the Agent Harness Bash installer.
+It verifies and installs only the published Harness CLI:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash

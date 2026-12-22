@@ -106,3 +106,25 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  published-bash-installer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install the pinned published archive and exercise first use
+        shell: bash
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/published-install.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export HOME="$scratch"
+          export SOULSTEADS_BIN_DIR="$HOME/.local/bin"
+          unset WORKBOARD_API_KEY WORKBOARD_ACTOR
+          cat scripts/install-release.sh | bash
+          binary="$SOULSTEADS_BIN_DIR/soulsteads-harness"
+          "$binary" --version | grep -F '0.2.0'
+          python3 -B tests/quickstart_smoke.py "$binary"
