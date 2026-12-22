@@ -107,6 +107,9 @@ config](../examples/agent.example.toml) for optional grants and limits.
 
 ## Try the full-screen terminal UI
 
+The full-screen UI requires a current source build. On the v0.2.0 release,
+use plain `chat`; it does not support `--tui`.
+
 Use `chat --tui` in a terminal to get the conversation above a fixed multiline
 composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
 activity, and Page Up or Page Down to scroll. The timeline shows tool names and
