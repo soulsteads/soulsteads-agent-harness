@@ -104,7 +104,9 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
                 [*command, "sessions"], env=env, capture_output=True, text=True,
                 timeout=10, check=True,
             )
-            assert listed.stdout.strip() and home.is_dir() and config.is_file(), listed.stdout
+            saved = json.loads(listed.stdout)
+            assert saved['agent_id'] == 'reader' and len(saved['sessions']) == 1, saved
+            assert home.is_dir() and config.is_file()
             print("Configured first run: own workspace read and saved session reopened")
     finally:
         server.shutdown()
