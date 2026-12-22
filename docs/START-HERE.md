@@ -14,7 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness
 If it prints an `export PATH` command, run that in your terminal, then check
 `soulsteads-harness --version`. Alternatively, install from a
 [native archive or Debian package](native-releases.md). No background service
-is needed.
+is needed. If the Bash installer still pins an older release, use the native
+packages to install v0.3.0.
 
 ## Set up your workspace
 
@@ -79,18 +80,19 @@ before granting additional tools.
 
 ## Try the full-screen terminal UI
 
-The full-screen UI requires a current source build. On the v0.2.0 release,
-use plain `chat`; it does not support `--tui`.
+The full-screen UI is available in v0.3.0 and later. On v0.2.0, use plain
+`chat`; it does not support `--tui`.
 
 Use `chat --tui` in a terminal to get the conversation above a fixed multiline
 composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
 activity, and Page Up or Page Down to scroll. The timeline shows tool names and
 status, not their output. Approval prompts show complete arguments and ask
-for a fresh, one-time decision. Plain `chat` and scripted output are unchanged.
+for a fresh, one-time decision. Plain chat and piped use do not require `--tui`.
 
 Reopen a saved session with `chat --tui --session SESSION`. The UI shows
-recent recorded turns and any unknown tool effects before starting a model or
-MCP server. Press F3/F4 to select an older/newer tool group, then F2 to expand
+recent recorded turns and tool activity before starting a model or MCP
+server. Use the session journal for the full record, including unknown tool
+effects. Press F3/F4 to select an older/newer tool group, then F2 to expand
 just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
 press Tab to complete the selected one. Use `/copy` for the latest answer or
 `/copy code` for its last code block. An answerless turn does not hide an earlier

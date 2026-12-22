@@ -1,15 +1,15 @@
 # Harness native releases
 
 Download the archive for your platform and `SHA256SUMS` from the same
-[GitHub release](https://github.com/soulsteads/soulsteads-agent-harness/releases).
-Harness v0.2.0 uses these package names.
+[GitHub release](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0).
+Harness v0.3.0 uses these package names.
 
 | Platform | Archive | Debian package |
 | --- | --- | --- |
-| Linux x86-64 | `soulsteads-harness-0.2.0-linux-amd64.tar.gz` | `soulsteads-harness_0.2.0_amd64.deb` |
-| Linux ARM64 | `soulsteads-harness-0.2.0-linux-arm64.tar.gz` | `soulsteads-harness_0.2.0_arm64.deb` |
-| macOS Intel | `soulsteads-harness-0.2.0-macos-x86_64.tar.gz` | |
-| macOS Apple Silicon | `soulsteads-harness-0.2.0-macos-arm64.tar.gz` | |
+| Linux x86-64 | `soulsteads-harness-0.3.0-linux-amd64.tar.gz` | `soulsteads-harness_0.3.0_amd64.deb` |
+| Linux ARM64 | `soulsteads-harness-0.3.0-linux-arm64.tar.gz` | `soulsteads-harness_0.3.0_arm64.deb` |
+| macOS Intel | `soulsteads-harness-0.3.0-macos-x86_64.tar.gz` | |
+| macOS Apple Silicon | `soulsteads-harness-0.3.0-macos-arm64.tar.gz` | |
 
 Verify the expected SHA-256 for your selected file before unpacking or
 installing. Use `sha256sum <filename>` on Linux or `shasum -a 256 <filename>`
@@ -22,7 +22,7 @@ CLI/session paths. It refuses command grants that require Linux Landlock.
 Extract the chosen archive into a private directory. Keep the license and
 notice files with the binary, then run `./soulsteads-harness --version` and
 `./soulsteads-harness --help`. On Linux, install a previously verified Debian
-package with `sudo apt install ./soulsteads-harness_0.2.0_amd64.deb`, substituting
+package with `sudo apt install ./soulsteads-harness_0.3.0_amd64.deb`, substituting
 the ARM64 filename when appropriate. The packages install the CLI and notices.
 For daily use, keep the extracted directory in a private, stable location
 and add it to PATH, or use the verified Debian package as described above.
