@@ -57,7 +57,7 @@ Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoi
 Install the released CLI on Linux or macOS. No clone or source build needed:
 
 ```bash
-curl -fsSL https://github.com/soulsteads/soulsteads/raw/main/install.sh -o soulsteads-install.sh && bash soulsteads-install.sh harness
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
 ```
 
 Run the printed PATH command if needed, then check `soulsteads-harness --version`.

@@ -8,7 +8,7 @@ On a supported Linux or macOS machine, run the shared Bash installer with
 the `harness` selector. It verifies and installs only Harness:
 
 ```bash
-curl -fsSL https://github.com/soulsteads/soulsteads/raw/main/install.sh -o soulsteads-install.sh && bash soulsteads-install.sh harness
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
 ```
 
 If it prints an `export PATH` command, run that in your terminal, then check
