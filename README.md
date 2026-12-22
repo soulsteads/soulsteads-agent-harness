@@ -8,7 +8,7 @@
 
 Run one agent for a quick question or give a larger job to a team. Harness records what the agents did so you can review their work, decide what to accept, and come back later without guessing what happened.
 
-[Build a team](#build-a-team-with-a2a) · [Try a read-only task](#run-a-read-only-task) · [Install from source](#install-from-source) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
+[Build a team](#build-a-team-with-a2a) · [Install Harness](#install-from-source) · [Run your first task](#run-a-read-only-task) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
@@ -47,21 +47,27 @@ This [read-only report](docs/OPERATIONS.md#inspect-a-durable-goal) shows what Ha
 
 Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoint you provide. [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) keeps an agent’s instructions and skills; [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging) brings a supported agent into chat. Neither is required.
 
-## Try it
+## Get started
 
 ### Install Harness
 
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Choose a [native release package](docs/native-releases.md) for Linux or macOS,
-or follow the [source build guide](docs/START-HERE.md#install-from-source).
+Install the released CLI on Linux or macOS. No clone or source build needed:
+
+```bash
+curl -fsSL https://github.com/soulsteads/soulsteads/raw/main/install.sh -o soulsteads-install.sh && bash soulsteads-install.sh harness
+```
+
+Run the printed PATH command if needed, then check `soulsteads-harness --version`.
+[Native packages and platform requirements](docs/native-releases.md) · [Build from source](docs/START-HERE.md#install-from-source)
 The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
 remains source-only.
 
 ### Run a read-only task
 
-The [first task walkthrough](docs/START-HERE.md#run-a-read-only-task) uses a disposable project: give the agent permission to read one file and ask where release notes belong. It needs an installed Harness binary and a model endpoint that supports tool calls.
+[Connect your model and choose your workspace](docs/START-HERE.md#set-up-your-workspace), then [run one read-only task](docs/START-HERE.md#run-a-read-only-task) on a file you choose. Your configuration and session stay in place for the next run.
 
 ### Inspect and recover
 

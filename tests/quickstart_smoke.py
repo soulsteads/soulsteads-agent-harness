@@ -75,6 +75,37 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
             unpacked = Path(archive).resolve() / "soulsteads-harness"
             unpacked.symlink_to(binary)
             quickstart("explicit archive path", {**env, "HARNESS_BIN": str(unpacked)})
+
+        # Exercise the install guide's real first run, with the provider fixture
+        # replacing only the model. The config, own workspace, and session stay
+        # on disk and are reopened by a second CLI invocation.
+        with TemporaryDirectory(prefix="harness configured ") as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "notes.txt").write_text("Release notes belong in docs/.\n")
+            config = root / "agent.toml"
+            home = root / "state"
+            config.write_text(
+                '[agent]\nid = "reader"\ninstructions = "Cite the file you read."\n'
+                f'[provider]\nbase_url_env = "HARNESS_BASE_URL"\nmodel = "{MODEL}"\n'
+                f'[grants]\nworkspace = {json.dumps(str(workspace))}\ntools = ["read_file"]\n'
+            )
+            command = [str(binary), "--config", str(config), "--home", str(home)]
+            server.turn = 0
+            server.failure = None
+            result = subprocess.run(
+                [*command, "run", "--format", "text", "Read notes.txt and cite it."],
+                env=env, capture_output=True, text=True, timeout=45, check=True,
+            )
+            assert server.failure is None, server.failure
+            assert server.turn == 2 and FINAL in result.stdout, result.stdout
+            listed = subprocess.run(
+                [*command, "sessions"], env=env, capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            assert listed.stdout.strip() and home.is_dir() and config.is_file(), listed.stdout
+            print("Configured first run: own workspace read and saved session reopened")
     finally:
         server.shutdown()
         worker.join()

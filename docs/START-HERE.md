@@ -2,6 +2,134 @@
 
 [Back to Agent Harness](../README.md) · [All guides](guide.md)
 
+## Install a release
+
+On a supported Linux or macOS machine, run the shared Bash installer with
+the `harness` selector. It verifies and installs only Harness:
+
+```bash
+curl -fsSL https://github.com/soulsteads/soulsteads/raw/main/install.sh -o soulsteads-install.sh && bash soulsteads-install.sh harness
+```
+
+If it prints an `export PATH` command, run that in your terminal, then check
+`soulsteads-harness --version`. Alternatively, install from a
+[native archive or Debian package](native-releases.md). No background service
+is needed.
+
+## Set up your workspace
+
+Harness needs the URL and exact model ID of an OpenAI-compatible Chat
+Completions server you already use. Choose a model that supports tool calls
+for the first read-only task. Harness does not download a model or create a
+provider account.
+
+In your terminal, create a private config directory and choose a separate
+directory for session data:
+
+```bash
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-harness"
+harness_home="${XDG_DATA_HOME:-$HOME/.local/share}/soulsteads-harness"
+(umask 077; mkdir -p "$config_dir" "$harness_home")
+```
+
+Use your editor to create `agent.toml` in the config directory. If the file
+already exists, keep your settings and review them instead of replacing it.
+Replace the model ID and the absolute workspace path with your own:
+
+```toml
+[agent]
+id = "reader"
+instructions = "Inspect the workspace using the granted tools. Cite any file you read."
+
+[provider]
+base_url_env = "HARNESS_BASE_URL"
+model = "YOUR_MODEL_ID"
+# api_key_env = "HARNESS_API_KEY"
+
+[grants]
+workspace = "/absolute/path/to/your/workspace"
+tools = ["read_file"]
+```
+
+In the same terminal, set `HARNESS_BASE_URL` to your server's actual
+`/v1` URL and export it. If your provider requires a key, uncomment the
+`api_key_env` line and supply the key privately through that environment
+variable, not in the config or in shell history.
+
+On Linux, Harness loads system CA roots at startup even for a plain HTTP
+endpoint. In a minimal container, install the system CA bundle (for example
+`ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.
+
+## Run a read-only task
+
+Choose a real file in the workspace you're willing to send to your model.
+Replace `README.md` below with that file's relative path:
+
+```bash
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  run --format text 'Read README.md and tell me what this project is for. Cite the file you read.'
+```
+
+A successful run prints an answer grounded in the file you chose. The
+configuration and journal stay in the directories above. Use `chat` instead
+of `run` for a conversation or see [inspect and recover](#inspect-and-recover)
+to reopen a recorded session. Ctrl+C cancels an active task; there is no
+service to stop. See the [annotated configuration](../examples/agent.example.toml)
+before granting additional tools.
+
+## Try the full-screen terminal UI
+
+The full-screen UI requires a current source build. On the v0.2.0 release,
+use plain `chat`; it does not support `--tui`.
+
+Use `chat --tui` in a terminal to get the conversation above a fixed multiline
+composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
+activity, and Page Up or Page Down to scroll. The timeline shows tool names and
+status, not their output. Approval prompts show complete arguments and ask
+for a fresh, one-time decision. Plain `chat` and scripted output are unchanged.
+
+Reopen a saved session with `chat --tui --session SESSION`. The UI shows
+recent recorded turns and any unknown tool effects before starting a model or
+MCP server. Press F3/F4 to select an older/newer tool group, then F2 to expand
+just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
+press Tab to complete the selected one. Use `/copy` for the latest answer or
+`/copy code` for its last code block. An answerless turn does not hide an earlier
+answer. Copy does not use the clipped display text: exact source is retained up
+to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
+Clipboard copy requires an OSC 52-capable
+terminal and does not include transcript borders or tool activity.
+
+## Inspect and recover
+
+After a cancellation or process exit, list sessions and inspect one before
+continuing. Use the same config and data home:
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" sessions
+session=REPLACE_WITH_SESSION_ID
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" show --human "$session"
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  run --session "$session" 'Continue from the recorded evidence and check the current files.'
+```
+
+Ctrl-C cancels an active run. Completed edits stay on disk. If inspection
+reports an interrupted attempt with unknown effects, check the actual state
+before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
+uncertainty and allows continuation without replaying the attempt. See
+[recovery and operator limits](../docs/OPERATIONS.md#recovery) before resuming a
+mutating task or responding to a journal error.
+
+To start a new conversation from an earlier turn without rerunning tools or
+rewinding files, see [Fork a conversation](../docs/conversation-forks.md).
+
+For a session with a durable goal, inspect its recorded decisions, remaining
+budget and verification in the terminal or export a private local browser
+report. [Inspect a durable goal](../docs/OPERATIONS.md#inspect-a-durable-goal)
+
+After unexpected process loss during a receipt-backed Workboard review, reopen
+the original session with `chat --session SESSION_ID` and enter `/retry`.
+Harness checks the current review before doing more work. [Retry a Workboard goal](../docs/OPERATIONS.md#retry-a-workboard-goal)
+
 ## Install from source
 
 Use Linux or macOS, a current stable Rust toolchain, and a C compiler and linker
@@ -35,128 +163,20 @@ packages. Verify the checksum before installing and keep the shipped notice
 files with the executable. The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
 remains source-only.
 
-## Run a read-only task
+## Optional developer smoke check
 
-This demo needs Harness and a local Chat Completions server with tool support. The script is named `install.sh`, but it only runs the demo. It does not install Harness or a model server.
-
-If you unpacked a [native release archive](native-releases.md) without adding it to your PATH, run this from the directory containing the verified executable:
-
-```bash
-export HARNESS_BIN="$PWD/soulsteads-harness"
-```
-
-If `soulsteads-harness --version` already works from any directory, skip that export. Then run the demo from the checkout:
+The repository's `install.sh` is an isolated smoke check, **not a Harness
+installer**. It uses an already installed Harness, a loopback Chat
+Completions test provider with tool support, and a disposable workspace.
+From the checkout, run:
 
 ```bash
-HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_MODEL_ID
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_FIXTURE_MODEL_ID
 ```
 
-Replace `YOUR_MODEL_ID` with the exact model ID your server exposes, and change port `8000` if needed. The demo reads one disposable sample file and removes the scratch session on exit. Set `HARNESS_API_KEY` privately only if your endpoint requires it.
-
-To run the quickstart without cloning the repo:
-
-```bash
-export HARNESS_BASE_URL=http://127.0.0.1:8000/v1
-(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash -s -- YOUR_MODEL_ID)
-```
-
-Use the verified CLI from a native release package or the source build above. The walkthrough uses an installed binary and a model endpoint you choose.
-
-For a manual run whose session you can inspect afterward, create a scratch project and config. If your executable is not on PATH, replace each `soulsteads-harness` command below with `"$HARNESS_BIN"`:
-
-```sh
-demo=$(mktemp -d)
-mkdir "$demo/project"
-printf 'Release notes belong in docs/.\n' > "$demo/project/notes.txt"
-
-cat > "$demo/agent.toml" <<TOML
-[agent]
-id = "reader"
-instructions = "Inspect the project using the granted tools. Cite the file you read."
-
-[provider]
-base_url_env = "HARNESS_BASE_URL"
-model = "MODEL_ID"
-# api_key_env = "HARNESS_API_KEY"
-
-[grants]
-workspace = "$demo/project"
-tools = ["read_file"]
-TOML
-```
-
-Set the actual model ID in the config and export `HARNESS_BASE_URL` with the
-base URL of an OpenAI-compatible Chat Completions endpoint that supports tool
-calls. Use the API key environment reference if your endpoint requires one.
-
-On Linux, the client loads system CA roots at startup even for a plain HTTP
-endpoint. In a minimal container, install the system CA bundle (for example,
-`ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.
-
-```sh
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
-  run 'Read notes.txt and tell me where release notes belong.'
-```
-
-The default JSONL output includes the session ID, tool outcomes, and terminal
-status. Use `run --format text` for a plain final answer or `chat` for an
-interactive session with terminal approval prompts. In chat, use `/help` to
-find commands, `/status` to check your model, workspace, session and last turn,
-and `/stop` or Ctrl-C to cancel an active turn. See the [annotated example
-config](../examples/agent.example.toml) for optional grants and limits.
-
-## Try the full-screen terminal UI
-
-The full-screen UI requires a current source build. On the v0.2.0 release,
-use plain `chat`; it does not support `--tui`.
-
-Use `chat --tui` in a terminal to get the conversation above a fixed multiline
-composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
-activity, and Page Up or Page Down to scroll. The timeline shows tool names and
-status, not their output. Approval prompts show complete arguments and ask
-for a fresh, one-time decision. Plain `chat` and scripted output are unchanged.
-
-Reopen a saved session with `chat --tui --session SESSION`. The UI shows
-recent recorded turns and any unknown tool effects before starting a model or
-MCP server. Press F3/F4 to select an older/newer tool group, then F2 to expand
-just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
-press Tab to complete the selected one. Use `/copy` for the latest answer or
-`/copy code` for its last code block. An answerless turn does not hide an earlier
-answer. Copy does not use the clipped display text: exact source is retained up
-to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
-Clipboard copy requires an OSC 52-capable
-terminal and does not include transcript borders or tool activity.
-
-## Inspect and recover
-
-After a cancellation or process exit, list sessions and inspect one before
-continuing. Use the same config and data home:
-
-```sh
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" sessions
-session=REPLACE_WITH_SESSION_ID
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" show --human "$session"
-soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
-  run --session "$session" 'Continue from the recorded evidence and check the current files.'
-```
-
-Ctrl-C cancels an active run. Completed edits stay on disk. If inspection
-reports an interrupted attempt with unknown effects, check the actual state
-before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
-uncertainty and allows continuation without replaying the attempt. See
-[recovery and operator limits](../docs/OPERATIONS.md#recovery) before resuming a
-mutating task or responding to a journal error.
-
-To start a new conversation from an earlier turn without rerunning tools or
-rewinding files, see [Fork a conversation](../docs/conversation-forks.md).
-
-For a session with a durable goal, inspect its recorded decisions, remaining
-budget and verification in the terminal or export a private local browser
-report. [Inspect a durable goal](../docs/OPERATIONS.md#inspect-a-durable-goal)
-
-After unexpected process loss during a receipt-backed Workboard review, reopen
-the original session with `chat --session SESSION_ID` and enter `/retry`.
-Harness checks the current review before doing more work. [Retry a Workboard goal](../docs/OPERATIONS.md#retry-a-workboard-goal)
+If the verified executable is only in an unpacked archive, set
+`HARNESS_BIN` to its absolute path first. The check cleans up its scratch
+session and does not affect your real configuration.
 
 ## Operator guides
 
