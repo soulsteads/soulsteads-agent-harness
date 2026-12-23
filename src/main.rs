@@ -23,6 +23,7 @@ use soulsteads_harness::{
     RunRequest, RunStatus,
 };
 mod chat_input;
+mod terminal_config;
 mod terminal_ui;
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -1077,13 +1078,42 @@ async fn main() -> ExitCode {
                 }
             }
     );
-    let Some(cfg_path) = cli.config.clone() else {
-        return fail(
-            &HarnessError::Config("--config (or SOULSTEADS_HARNESS_CONFIG) is required".into()),
-            jsonl,
-        );
+    let first_run_allowed = matches!(
+        &cli.cmd,
+        Cmd::Chat {
+            tui: true,
+            session: None,
+            ..
+        }
+    );
+    let (cfg_path, first_run, create_parent) = match cli.config.clone() {
+        Some(path) => {
+            let missing = first_run_allowed
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            (path, missing, false)
+        }
+        None if first_run_allowed => {
+            let path = home.join("llm-profile.toml");
+            if !std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return fail(&HarnessError::Config("A first profile already exists or is unavailable; use --config with the saved path instead.".into()), jsonl);
+            }
+            (path, true, true)
+        }
+        None => {
+            return fail(
+                &HarnessError::Config("--config (or SOULSTEADS_HARNESS_CONFIG) is required".into()),
+                jsonl,
+            )
+        }
     };
-    let mut loaded = match Config::load_for_home(&cfg_path, &home) {
+    let mut loaded = match if first_run {
+        terminal_config::first_run(&cfg_path)
+    } else {
+        Config::load_for_home(&cfg_path, &home)
+    } {
         Ok(l) => l,
         Err(e) => return fail(&e, jsonl),
     };
@@ -1492,6 +1522,8 @@ async fn main() -> ExitCode {
                 approve_ask,
                 allow_instruction_change,
                 allow_grants_change,
+                first_run,
+                create_parent,
             )
             .await
         }
@@ -2738,6 +2770,7 @@ async fn prepare(
 
 const CHAT_HELP: &str = r"Chat commands
 
+  /config               Set up a new local LLM profile (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /compact              Summarize older context
@@ -2774,6 +2807,8 @@ async fn chat(
     approve_ask: bool,
     mut allow_instruction_change: bool,
     mut allow_grants_change: bool,
+    first_run: bool,
+    create_parent: bool,
 ) -> ExitCode {
     if tui && !terminal_ui::View::supported() {
         return fail(
@@ -2865,21 +2900,58 @@ async fn chat(
         }
     });
     let mut ack: Vec<String> = vec![];
-    // Opening a saved TUI is an inspect-only action. Don't initialize the
-    // engine or start MCP transports until the operator actually submits work.
-    if let (Some(ui), Some(id)) = (&view, &session) {
-        let store = SessionStore::new(&home, &loaded.config.agent.id);
-        let summary = ui.restore_history(&store, id);
+    let mut config_wizard = terminal_config::Wizard::new(first_run, create_parent);
+    let needs_model_setup =
+        terminal_config::needs_setup(&loaded.config.provider, sel.model.as_deref());
+    // Opening a TUI, including configuration, is an inspect-only action.
+    // Don't initialize the engine or start MCP until the operator submits work.
+    if let Some(ui) = view.as_ref() {
+        let summary = if let Some(id) = session.as_deref() {
+            let store = SessionStore::new(&home, &loaded.config.agent.id);
+            ui.restore_history(&store, id)
+        } else if needs_model_setup {
+            "LLM setup is needed. Use /config to create an endpoint profile.".into()
+        } else {
+            format!(
+                "Agent: {} · Model: {} · no session yet",
+                terminal_safe(&loaded.config.agent.id, false),
+                terminal_safe(
+                    sel.model
+                        .as_deref()
+                        .or(loaded.config.provider.model.as_deref())
+                        .unwrap_or("(not set)"),
+                    false
+                )
+            )
+        };
         let model = sel
             .model
             .as_deref()
             .or(loaded.config.provider.model.as_deref())
             .unwrap_or("default model");
         let label = format!("{} · {model}", loaded.config.agent.id);
-        if let Err(e) = ui.open(&label, "Saved session · no work started", Some(id)) {
+        if let Err(e) = ui.open(
+            &label,
+            if session.is_some() {
+                "Saved session · no work started"
+            } else if needs_model_setup {
+                "LLM setup · no work started"
+            } else {
+                "New chat · no work started"
+            },
+            session.as_deref(),
+        ) {
             return fail(
                 &HarnessError::Io(format!("cannot open terminal UI: {e}")),
                 false,
+            );
+        }
+        if needs_model_setup {
+            ui.notice("LLM setup is needed. Use /config to create an endpoint profile.".into());
+        }
+        if first_run {
+            ui.notice(
+                "First profile: no tools, workspace grants or MCP servers will be enabled.".into(),
             );
         }
         loop {
@@ -2907,8 +2979,13 @@ async fn chat(
             };
             let t = line.trim();
             let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+            if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
+                ui.notice("Finish with /config save or /config cancel first.".into());
+                continue;
+            }
             match command {
                 "" => {}
+                "/config" => ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())),
                 "/exit" | "/quit" => {
                     ui.close();
                     return ExitCode::SUCCESS;
@@ -2920,7 +2997,7 @@ async fn chat(
                     ui.notice(format!("{summary}\nNo turn started in this chat."));
                 }
                 "/status" => ui.notice("usage: /status".into()),
-                "/session" => ui.notice(format!("Session: {}", terminal_safe(id, false))),
+                "/session" => ui.notice(format!("Session: {}", terminal_safe(session.as_deref().unwrap_or("(none yet)"), false))),
                 "/stop" if arguments.is_empty() => {
                     ui.notice("No turn is running in this chat.".into());
                 }
@@ -2938,6 +3015,7 @@ async fn chat(
                 "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
                     ui.notice("usage: /skill <name> <task>".into());
                 }
+                "/retry" | "/compact" | "/skill" if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
                 "/retry" | "/compact" | "/skill" => {
                     input.restore_next(line);
                     break;
@@ -2946,6 +3024,7 @@ async fn chat(
                     "unknown command {}; {CHAT_HELP}",
                     terminal_safe(c, false)
                 )),
+                _ if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
                 _ => {
                     input.restore_next(line);
                     break;
@@ -3071,6 +3150,10 @@ async fn chat(
             continue;
         }
         let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+        if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
+            notice!("Finish with /config save or /config cancel first.");
+            continue;
+        }
         let mut skill = None;
         let mut retry = None;
         let mut task = line.as_str();
@@ -3078,6 +3161,17 @@ async fn chat(
             "/exit" | "/quit" => break,
             "/help" => {
                 notice!("{CHAT_HELP}");
+                continue;
+            }
+            "/config" => {
+                if view.is_some() {
+                    notice!(
+                        "{}",
+                        config_wizard.command(arguments, &loaded, &home, sel.model.as_deref())
+                    );
+                } else {
+                    notice!("Use chat --tui for local LLM profile setup.");
+                }
                 continue;
             }
             "/status" => {

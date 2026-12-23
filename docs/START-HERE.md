@@ -102,6 +102,44 @@ to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
 
+### Configure an LLM from the terminal
+
+Type `/config` in the native TUI. It displays the current model and endpoint
+origin without credentials. You can start with `chat --tui` without a config;
+the first profile starts with no tools, workspace grants or MCP servers and
+is saved in your Harness data home. If you provide a missing `--config` path,
+its existing parent directory is used. The TUI also opens if an existing
+configuration is missing its model, endpoint or credential environment variable.
+Opening the TUI does not launch MCP or model work until a chat turn is submitted. Then enter the setup commands shown in chat:
+
+```
+/config endpoint http://127.0.0.1:8000/v1
+/config model your-model-id
+/config key-env none
+/config save
+```
+
+For a credentialed server, specify its **environment variable name** instead
+of `none` (not the API key itself); export it on the host before restarting.
+Credential references require HTTPS or literal HTTP loopback. For the
+Responses API, also select `/config kind openai-responses` and supply an
+explicit environment reference. No existing provider credentials or
+provider-specific options are carried across.
+
+`/config cancel` discards the draft. Save creates a new private config
+alongside the current config (or the first profile at the chosen path) without
+changing the original or starting a connection. Other existing configuration,
+including grants, stays the same. Exit and
+start **a new session** using the path shown in the TUI:
+
+```sh
+soulsteads-harness --config NEW_PROFILE_PATH --home YOUR_HOME chat --tui
+```
+
+Keep your previous workspace selection if you had narrowed it. Do not resume
+an old session using the new profile; old sessions remain pinned to their
+original endpoint and model.
+
 ## Inspect and recover
 
 After a cancellation or process exit, list sessions and inspect one before

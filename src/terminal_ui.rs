@@ -104,6 +104,7 @@ impl Tool {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Command guide"),
+    ("/config", "Set up a new local LLM profile"),
     (
         "/copy",
         "Copy latest answer; /copy code copies its last code block",

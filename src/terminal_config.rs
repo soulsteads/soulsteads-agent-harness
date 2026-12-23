@@ -1,0 +1,412 @@
+//! Owner-operated local LLM profile setup. Never mutates the active engine,
+//! reuses the old credential reference, or sends requests while configuring.
+use soulsteads_harness::{
+    config::{Config, Loaded, ProviderConfig},
+    instructions::sha256_hex,
+    private,
+};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+const FIRST_PROFILE: &str =
+    "[agent]\nid = 'local'\ninstructions = 'You are a helpful assistant.'\n";
+
+/// A first-run draft is only an in-memory, no-tools configuration.
+pub(crate) fn first_run(path: &Path) -> Result<Loaded, soulsteads_harness::error::HarnessError> {
+    let config: Config = toml::from_str(FIRST_PROFILE).expect("static no-tools profile");
+    config.validate()?;
+    let digest = sha256_hex(FIRST_PROFILE.as_bytes());
+    Ok(Loaded {
+        config,
+        config_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        config_sha256: digest.clone(),
+        config_file: path.to_path_buf(),
+        source_sha256: digest,
+    })
+}
+
+const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
+
+#[derive(Default)]
+pub(crate) struct Wizard {
+    draft: Option<Draft>,
+    first_run: bool,
+    create_parent: bool,
+}
+
+struct Draft {
+    endpoint: Option<String>,
+    model: Option<String>,
+    kind: &'static str,
+    key: Option<String>,
+    // An explicit choice is required: do not inherit the old credential.
+    key_set: bool,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            model: None,
+            kind: "openai-compat",
+            key: None,
+            key_set: false,
+        }
+    }
+}
+
+fn endpoint(input: &str) -> Option<reqwest::Url> {
+    if input.len() > 2048 || input.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let u = reqwest::Url::parse(input).ok()?;
+    if !matches!(u.scheme(), "http" | "https")
+        || !u.has_host()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return None;
+    }
+    Some(u)
+}
+
+fn loopback(u: &reqwest::Url) -> bool {
+    u.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+fn model_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/:-".contains(&b))
+}
+
+fn env_name(s: &str) -> bool {
+    s.len() <= 128
+        && s.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn safe_origin(raw: &str) -> String {
+    endpoint(raw)
+        .map(|u| format!("{} (path omitted)", u.origin().ascii_serialization()))
+        .unwrap_or_else(|| "(not set or hidden for privacy)".into())
+}
+
+pub(crate) fn needs_setup(p: &ProviderConfig, override_model: Option<&str>) -> bool {
+    p.resolve_base_url().is_err()
+        || override_model.filter(|m| !m.trim().is_empty()).is_none() && p.resolve_model().is_err()
+        || p.api_key_env
+            .as_ref()
+            .is_some_and(|name| std::env::var(name).map_or(true, |v| v.trim().is_empty()))
+}
+
+impl Wizard {
+    pub(crate) fn new(first_run: bool, create_parent: bool) -> Self {
+        Self {
+            draft: None,
+            first_run,
+            create_parent,
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub(crate) fn command(
+        &mut self,
+        args: &str,
+        loaded: &Loaded,
+        home: &Path,
+        model_override: Option<&str>,
+    ) -> String {
+        let args = args.trim();
+        if args.is_empty() {
+            let current = &loaded.config.provider;
+            let active_endpoint = current
+                .resolve_base_url()
+                .map(|u| safe_origin(&u))
+                .unwrap_or_else(|_| "(not set)".into());
+            let current_model = model_override
+                .or(current.model.as_deref())
+                .filter(|m| model_id(m))
+                .unwrap_or("(not set or hidden)");
+            let key_status = match &current.api_key_env {
+                Some(name) if std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) => {
+                    "environment reference set"
+                }
+                Some(_) => "environment reference missing",
+                None => "none",
+            };
+            let draft = self.draft.get_or_insert_with(Draft::default);
+            return format!("Current: {}; {current_model}; {active_endpoint}; credential: {key_status}\n{GUIDE}\n{}", current.kind.as_deref().filter(|k| matches!(*k, "openai-compat" | "openai-responses")).unwrap_or("openai-compat"), draft.summary());
+        }
+        if args == "cancel" {
+            self.draft = None;
+            return "LLM setup cancelled. Nothing changed.".into();
+        }
+        let Some(draft) = self.draft.as_mut() else {
+            return "Start with /config before entering setup options.".into();
+        };
+        let (cmd, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        let value = value.trim();
+        match cmd {
+            "endpoint" => {
+                let Some(url) = endpoint(value) else {
+                    return "Enter an HTTP(S) base URL without credentials, query or fragment."
+                        .into();
+                };
+                draft.endpoint = Some(url.to_string().trim_end_matches('/').to_string());
+            }
+            "model" => {
+                if !model_id(value) {
+                    return "Enter a model ID (letters, numbers, . _ / : -).".into();
+                }
+                draft.model = Some(value.into());
+            }
+            "kind" => {
+                draft.kind = match value {
+                    "openai-compat" => "openai-compat",
+                    "openai-responses" => "openai-responses",
+                    _ => return "Use /config kind openai-compat or openai-responses.".into(),
+                };
+            }
+            "key-env" => {
+                draft.key = if value == "none" {
+                    None
+                } else if env_name(value) {
+                    Some(value.into())
+                } else {
+                    return "Enter an uppercase environment-variable name, or none. Never enter the key itself.".into();
+                };
+                draft.key_set = true;
+            }
+            "save" if value.is_empty() => {
+                match draft.save(loaded, home, self.first_run, self.create_parent) {
+                    Ok(path) => {
+                        self.draft = None;
+                        return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
+                    }
+                    Err(note) => return note.into(),
+                }
+            }
+            _ => return GUIDE.into(),
+        }
+        format!(
+            "{}\nUse /config save to create a separate private profile, or /config cancel.",
+            draft.summary()
+        )
+    }
+}
+
+impl Draft {
+    fn summary(&self) -> String {
+        format!(
+            "Draft · {} · endpoint {} · model {} · key {}",
+            self.kind,
+            self.endpoint
+                .as_deref()
+                .map(safe_origin)
+                .unwrap_or_else(|| "(not set)".into()),
+            self.model.as_deref().unwrap_or("(not set)"),
+            if !self.key_set {
+                "(choose NAME or none)"
+            } else if self.key.is_some() {
+                "explicit environment reference"
+            } else {
+                "none"
+            }
+        )
+    }
+
+    fn save(
+        &self,
+        loaded: &Loaded,
+        home: &Path,
+        first_run: bool,
+        create_parent: bool,
+    ) -> Result<PathBuf, &'static str> {
+        let (Some(base), Some(model)) = (&self.endpoint, &self.model) else {
+            return Err("Set both endpoint and model before saving.");
+        };
+        if !self.key_set {
+            return Err("Choose /config key-env NAME or /config key-env none first.");
+        }
+        if self.kind == "openai-responses" && self.key.is_none() {
+            return Err("OpenAI Responses requires an explicit credential environment variable.");
+        }
+        let url = endpoint(base).ok_or("Invalid endpoint.")?;
+        if self.key.is_some() && url.scheme() != "https" && !loopback(&url) {
+            return Err("Credential references require HTTPS or a loopback HTTP endpoint.");
+        }
+        // Use the exact originally loaded config, not a changed on-disk file.
+        let mut source = String::new();
+        if first_run {
+            match std::fs::symlink_metadata(&loaded.config_file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("The intended first profile already exists or is unavailable. Reopen with an explicit config."),
+            }
+            source.push_str(FIRST_PROFILE);
+        } else {
+            std::fs::File::open(&loaded.config_file)
+                .map_err(|_| "Could not read the original config.")?
+                .take(1024 * 1024 + 1)
+                .read_to_string(&mut source)
+                .map_err(|_| "Could not read the original config.")?;
+        }
+        if source.len() > 1024 * 1024 || sha256_hex(source.as_bytes()) != loaded.source_sha256 {
+            return Err(
+                "Original config changed or is too large. Reopen it before creating a profile.",
+            );
+        }
+        let mut table: toml::Table =
+            toml::from_str(&source).map_err(|_| "Original config could not be parsed.")?;
+        // Do not transfer old provider-specific knobs or its credential reference.
+        let mut provider = toml::Table::new();
+        provider.insert("kind".into(), self.kind.into());
+        provider.insert("base_url".into(), base.clone().into());
+        provider.insert("model".into(), model.clone().into());
+        if let Some(key) = &self.key {
+            provider.insert("api_key_env".into(), key.clone().into());
+        }
+        table.insert("provider".into(), toml::Value::Table(provider));
+        let contents =
+            toml::to_string_pretty(&table).map_err(|_| "Could not encode the new profile.")?;
+        let parent = loaded
+            .config_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if first_run && create_parent {
+            private::create_dir_all(parent)
+                .map_err(|_| "Could not create the first profile directory.")?;
+        }
+        let parent = parent
+            .canonicalize()
+            .map_err(|_| "Could not open the original config directory.")?;
+        let id = uuid::Uuid::new_v4();
+        let target = if first_run {
+            parent.join(
+                loaded
+                    .config_file
+                    .file_name()
+                    .ok_or("Invalid first profile filename.")?,
+            )
+        } else {
+            parent.join(format!("llm-{id}.toml"))
+        };
+        let temp = parent.join(format!(".llm-{id}.tmp"));
+        let mut file = private::create_new(&parent, &temp, false)
+            .map_err(|_| "Could not create the private profile.")?;
+        let result = (|| {
+            file.write_all(contents.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| "Could not write the private profile.")?;
+            let mut checked = Config::load_for_home(&temp, home).map_err(|_| {
+                "The new profile does not pass config validation; nothing was saved."
+            })?;
+            checked.config_file = target.clone();
+            soulsteads_harness::check_command_authority(&checked, home, None).map_err(|_| {
+                "The new profile conflicts with the existing command authority; nothing was saved."
+            })?;
+            private::rename_new(&parent, &temp, &target).map_err(|_| {
+                "Could not publish the private profile without replacing an existing file."
+            })?;
+            Ok(target)
+        })();
+        if result.is_err() {
+            private::remove_quiet(&parent, &temp);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_references_only_the_explicit_credential_and_leaves_original_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original.toml");
+        let home = root.path().join("home");
+        let text = "[agent]\nid = 'fixture'\ninstructions = 'test'\n[provider]\nbase_url = 'https://example.invalid/v1'\nmodel = 'old'\napi_key_env = 'OLD_MODEL_KEY'\n";
+        std::fs::write(&original, text).unwrap();
+        let loaded = Config::load_for_home(&original, &home).unwrap();
+        let mut wizard = Wizard::default();
+        wizard.command("", &loaded, &home, None);
+        assert!(wizard
+            .command(
+                "endpoint https://user:password@example.invalid/v1",
+                &loaded,
+                &home,
+                None
+            )
+            .contains("without credentials"));
+        wizard.command("endpoint https://example.invalid/v1", &loaded, &home, None);
+        wizard.command("model new-model", &loaded, &home, None);
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("Choose"));
+        wizard.command("key-env NEW_MODEL_KEY", &loaded, &home, None);
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("LLM profile saved"));
+        assert!(!wizard.active());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), text);
+        let profile = std::fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("llm-"))
+            .unwrap();
+        let cfg = Config::load_for_home(&profile, &home).unwrap();
+        assert_eq!(
+            cfg.config.provider.api_key_env.as_deref(),
+            Some("NEW_MODEL_KEY")
+        );
+        assert_eq!(cfg.config.provider.model.as_deref(), Some("new-model"));
+        assert!(!std::fs::read_to_string(&profile)
+            .unwrap()
+            .contains("OLD_MODEL_KEY"));
+    }
+
+    #[test]
+    fn rejects_plain_remote_credentials_and_changed_original() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original.toml");
+        let home = root.path().join("home");
+        std::fs::write(
+            &original,
+            "[agent]\nid = 'fixture'\ninstructions = 'test'\n",
+        )
+        .unwrap();
+        let loaded = Config::load_for_home(&original, &home).unwrap();
+        let mut wizard = Wizard::default();
+        wizard.command("", &loaded, &home, None);
+        wizard.command("endpoint http://example.invalid/v1", &loaded, &home, None);
+        wizard.command("model new-model", &loaded, &home, None);
+        wizard.command("key-env NEW_MODEL_KEY", &loaded, &home, None);
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("require HTTPS"));
+        wizard.command("endpoint https://example.invalid/v1", &loaded, &home, None);
+        std::fs::write(&original, "[agent]\nid = 'changed'\n").unwrap();
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("Original config changed"));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}

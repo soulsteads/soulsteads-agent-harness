@@ -103,6 +103,86 @@ impl Pty {
     fn text(&self) -> Vec<u8> {
         self.out.lock().unwrap().clone()
     }
+    // Ratatui sends only changed cells, so a visible word may be split across
+    // several cursor-positioned writes. Replay the CSI subset used by these
+    // ASCII fixture screens instead of requiring contiguous wire bytes.
+    fn rendered_text(&self) -> String {
+        let mut grid = vec![vec![' '; 96]; 28];
+        let mut row = 0usize;
+        let mut col = 0usize;
+        let bytes = self.text();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.next() != Some('[') {
+                    continue;
+                }
+                let mut params = String::new();
+                let mut op = None;
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        op = Some(ch);
+                        break;
+                    }
+                    params.push(ch);
+                }
+                let mut values = params.split(';');
+                let n = values
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let m = values
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                match op {
+                    Some('H' | 'f') => {
+                        row = (n - 1).min(27);
+                        col = (m - 1).min(95);
+                    }
+                    Some('A') => row = row.saturating_sub(n),
+                    Some('B') => row = (row + n).min(27),
+                    Some('C') => col = (col + n).min(95),
+                    Some('D') => col = col.saturating_sub(n),
+                    Some('G') => col = (n - 1).min(95),
+                    Some('J') if params == "2" => grid.iter_mut().for_each(|line| line.fill(' ')),
+                    Some('K') => grid[row][col.min(95)..].fill(' '),
+                    _ => {}
+                }
+            } else if c == '\r' {
+                col = 0;
+            } else if c == '\n' {
+                row = (row + 1).min(27);
+            } else if !c.is_control() {
+                if col >= 96 {
+                    row = (row + 1).min(27);
+                    col = 0;
+                }
+                grid[row][col] = c;
+                col += 1;
+            }
+        }
+        grid.into_iter()
+            .map(|line| line.into_iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn wait_for_rendered(&self, needle: &str, secs: u64) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            if self.rendered_text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("rendered PTY screen:\n{}", self.rendered_text());
+        false
+    }
+
     fn wait_for(&self, needle: &str, secs: u64) -> bool {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(secs) {
@@ -163,11 +243,34 @@ fn spawn_terminal_session(
     tui: bool,
     session: Option<&str>,
 ) -> Child {
+    spawn_terminal_optional_config(
+        pty,
+        Some(cfg),
+        home,
+        terminal_stdin,
+        terminal_stderr,
+        tui,
+        session,
+    )
+}
+
+fn spawn_terminal_optional_config(
+    pty: &Pty,
+    cfg: Option<&std::path::Path>,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+    terminal_stderr: bool,
+    tui: bool,
+    session: Option<&str>,
+) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
-    c.arg("--config")
-        .arg(cfg)
-        .arg("--home")
+    if let Some(cfg) = cfg {
+        c.arg("--config").arg(cfg);
+    } else {
+        c.env_remove("SOULSTEADS_HARNESS_CONFIG");
+    }
+    c.arg("--home")
         .arg(home)
         .arg("chat")
         .stdin(Stdio::piped())
@@ -887,4 +990,135 @@ async fn slash_stop_at_permission_prompt_cancels_without_approving_the_tool() {
     let wire = fake.requests.lock().unwrap();
     assert_eq!(wire.len(), 2);
     assert!(wire.iter().all(|r| !r.contains("/stop")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_config_creates_new_profile_without_sending_or_mutating_original() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("New endpoint answered."))]).await;
+    let mut setup = Setup::new(d.path(), &srv.url);
+    // The original profile cannot prepare the engine. TUI still opens.
+    setup.provider_extra = "api_key_env = \"SOULSTEADS_CONFIG_TEST_UNUSED_4D91\"";
+    let cfg = setup.config_path();
+    let original = std::fs::read(&cfg).unwrap();
+    let home = setup.home();
+
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &cfg, &home, true, true, true);
+    assert!(pty.wait_for_rendered("LLM setup is needed", 10));
+    pty.type_bytes(b"/help\r");
+    assert!(pty.wait_for_rendered("Set up a new local LLM profile", 5));
+    pty.type_bytes(b"/con");
+    assert!(pty.wait_for_rendered("Tab complete", 5));
+    pty.type_bytes(b"\t\r");
+    assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
+    pty.type_bytes(b"/config cancel\r");
+    assert!(pty.wait_for_rendered("Nothing changed", 5));
+    assert_eq!(std::fs::read(&cfg).unwrap(), original);
+    assert!(srv.requests.lock().unwrap().is_empty());
+
+    pty.type_bytes(b"/config\r");
+    std::thread::sleep(Duration::from_millis(150));
+    pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
+    pty.type_bytes(b"/config model configured-model\r");
+    pty.type_bytes(b"/config key-env none\r");
+    pty.type_bytes(b"/config save\r");
+    assert!(pty.wait_for_rendered("LLM profile saved", 10));
+    assert!(pty.wait_for_rendered("Current session unchanged", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(&cfg).unwrap(), original);
+    assert!(srv.requests.lock().unwrap().is_empty());
+
+    let profiles: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("llm-"))
+        .collect();
+    assert_eq!(profiles.len(), 1);
+    let profile = &profiles[0];
+    assert_eq!(
+        profile.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let old: toml::Table = toml::from_str(std::str::from_utf8(&original).unwrap()).unwrap();
+    let new: toml::Table = toml::from_str(&std::fs::read_to_string(profile).unwrap()).unwrap();
+    assert_eq!(new["agent"], old["agent"]);
+    assert_eq!(new["grants"], old["grants"]);
+    assert_eq!(new["provider"]["model"].as_str(), Some("configured-model"));
+    assert!(new["provider"].get("api_key_env").is_none());
+
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, profile, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"Test the configured endpoint\r");
+    assert!(pty.wait_for_rendered("New endpoint", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    let journals: Vec<_> =
+        std::fs::read_dir(home.join("agents").join(setup.agent).join("sessions"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|v| v == "jsonl"))
+            .collect();
+    assert_eq!(journals.len(), 1);
+    let journal = &journals[0];
+    let original_journal = std::fs::read(journal).unwrap();
+    assert!(!String::from_utf8_lossy(&original_journal).contains("/config"));
+    let session = journal.file_stem().unwrap().to_str().unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, profile, &home, true, true, true, Some(session));
+    assert!(pty.wait_for_rendered("New endpoint", 10));
+    pty.type_bytes(b"/config\r");
+    assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
+    pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
+    pty.type_bytes(b"/config model another-model\r");
+    pty.type_bytes(b"/config key-env none\r");
+    pty.type_bytes(b"/config save\r");
+    assert!(pty.wait_for_rendered("LLM profile saved", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(journal).unwrap(), original_journal);
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_save() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("First profile works."))]).await;
+    let home = d.path().join("new-home");
+    let pty = open_pty();
+    let child = spawn_terminal_optional_config(&pty, None, &home, true, true, true, None);
+    assert!(pty.wait_for_rendered("First profile:", 10));
+    assert!(!home.exists());
+    pty.type_bytes(b"/config\r");
+    assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
+    pty.type_bytes(b"/config cancel\r");
+    assert!(pty.wait_for_rendered("Nothing changed", 5));
+    assert!(!home.exists());
+    pty.type_bytes(b"/config\r");
+    pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
+    pty.type_bytes(b"/config model first-model\r/config key-env none\r/config save\r");
+    assert!(pty.wait_for_rendered("LLM profile saved", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert!(srv.requests.lock().unwrap().is_empty());
+    let path = home.join("llm-profile.toml");
+    let config = soulsteads_harness::config::Config::load_for_home(&path, &home).unwrap();
+    assert!(config.config.grants.workspace.is_none());
+    assert!(config.config.grants.tools.is_empty());
+    assert!(config.config.mcp_servers.is_empty());
+
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &path, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"Hello first profile\r");
+    assert!(pty.wait_for_rendered("First profile works", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
