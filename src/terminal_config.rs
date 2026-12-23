@@ -27,6 +27,25 @@ pub(crate) fn first_run(path: &Path) -> Result<Loaded, soulsteads_harness::error
     })
 }
 
+/// Produce a copyable POSIX-shell command only for safely displayable paths.
+pub(crate) fn first_profile_relaunch(path: &Path, home: &Path) -> Option<String> {
+    fn quoted(path: &Path) -> Option<String> {
+        let absolute = std::path::absolute(path).ok()?;
+        let raw = absolute.to_str()?;
+        if raw.chars().any(char::is_control)
+            || soulsteads_harness::interactive::terminal_safe(raw, false) != raw
+        {
+            return None;
+        }
+        Some(format!("'{}'", raw.replace('\'', "'\\''")))
+    }
+    Some(format!(
+        "soulsteads-harness --config {} --home {} chat --tui",
+        quoted(path)?,
+        quoted(home)?
+    ))
+}
+
 const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
 
 #[derive(Default)]

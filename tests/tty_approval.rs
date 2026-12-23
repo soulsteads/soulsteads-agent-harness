@@ -1090,7 +1090,7 @@ async fn tui_config_creates_new_profile_without_sending_or_mutating_original() {
 async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_save() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("First profile works."))]).await;
-    let home = d.path().join("new-home");
+    let home = d.path().join("new home's data");
     let pty = open_pty();
     let child = spawn_terminal_optional_config(&pty, None, &home, true, true, true, None);
     assert!(pty.wait_for_rendered("First profile:", 10));
@@ -1112,6 +1112,39 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     assert!(config.config.grants.workspace.is_none());
     assert!(config.config.grants.tools.is_empty());
     assert!(config.config.mcp_servers.is_empty());
+
+    // The original bare invocation must give a copyable explicit relaunch
+    // path without starting the provider or mutating the saved profile.
+    let original = std::fs::read(&path).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_optional_config(&pty, None, &home, true, false, true, None);
+    let (status, err) = finish(child, 10);
+    assert_eq!(status, Some(2));
+    let quote = |p: &std::path::Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
+    let expected = format!(
+        "soulsteads-harness --config {} --home {} chat --tui",
+        quote(&path),
+        quote(&home)
+    );
+    assert!(err.lines().any(|line| line == expected), "{err:?}");
+    for (flag, value) in [
+        ("--workspace", home.to_str().unwrap()),
+        ("--model", "explicit-model"),
+    ] {
+        let repeat = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .env_remove("SOULSTEADS_HARNESS_CONFIG")
+            .arg("--home")
+            .arg(&home)
+            .args(["chat", "--tui", flag, value])
+            .output()
+            .unwrap();
+        assert_eq!(repeat.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&repeat.stderr);
+        assert!(err.contains("retain any workspace or model selection"));
+        assert!(!err.contains("soulsteads-harness --config"));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(srv.requests.lock().unwrap().is_empty());
 
     let pty = open_pty();
     let child = spawn_terminal(&pty, &path, &home, true, true, true);

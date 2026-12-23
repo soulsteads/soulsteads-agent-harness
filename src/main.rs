@@ -1095,12 +1095,22 @@ async fn main() -> ExitCode {
         }
         None if first_run_allowed => {
             let path = home.join("llm-profile.toml");
-            if !std::fs::symlink_metadata(&path)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return fail(&HarnessError::Config("A first profile already exists or is unavailable; use --config with the saved path instead.".into()), jsonl);
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path, true, true),
+                Ok(metadata) if metadata.is_file() => {
+                    // A bare restart may offer a complete command. If the
+                    // operator supplied a selection, never suggest a command
+                    // which silently drops that restriction or override.
+                    if matches!(&cli.cmd, Cmd::Chat { sel, .. } if sel.workspace.is_none() && sel.model.is_none()) {
+                        if let Some(command) = terminal_config::first_profile_relaunch(&path, &home) {
+                            eprintln!("A first profile already exists. Start a new TUI session with:");
+                            eprintln!("{command}");
+                        }
+                    }
+                    return fail(&HarnessError::Config("A first profile already exists. Select it explicitly with --config and the same --home; retain any workspace or model selection.".into()), jsonl);
+                }
+                _ => return fail(&HarnessError::Config("The first profile path is unavailable; check it or select an explicit config.".into()), jsonl),
             }
-            (path, true, true)
         }
         None => {
             return fail(

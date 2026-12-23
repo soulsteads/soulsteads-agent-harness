@@ -136,8 +136,11 @@ start **a new session** using the path shown in the TUI:
 soulsteads-harness --config NEW_PROFILE_PATH --home YOUR_HOME chat --tui
 ```
 
-Keep your previous workspace selection if you had narrowed it. Do not resume
-an old session using the new profile; old sessions remain pinned to their
+If you start again with only `chat --tui`, Harness prints an explicit
+relaunch command for the saved first profile rather than guessing which
+profile to use. If you supplied model or workspace overrides, retain those
+when selecting the config. Do not resume an old session using the new profile;
+old sessions remain pinned to their
 original endpoint and model.
 
 ## Inspect and recover
