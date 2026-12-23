@@ -1,6 +1,8 @@
 //! Validate standalone refusal output on the non-streaming Responses path.
 
-use super::{credential_echo, invalid, unsupported, HarnessError, Value};
+use super::{
+    credential_echo, invalid, response_usage, safe_served_model, unsupported, HarnessError, Value,
+};
 
 pub(super) fn check(response: &Value, key: &str) -> Result<(), HarnessError> {
     // The ordinary decoder owns failed/incomplete responses and all output
@@ -43,10 +45,20 @@ pub(super) fn check(response: &Value, key: &str) -> Result<(), HarnessError> {
     if refusal.contains(key) {
         return Err(credential_echo());
     }
-    Err(HarnessError::provider(
+    // The envelope and its reported usage have been validated. Keep numeric
+    // accounting on the typed failure, without turning the refusal into an
+    // assistant completion or recording its content.
+    Err(HarnessError::provider_at(
+        "response_validation",
         "response_refusal",
         "Responses returned a standalone refusal",
-    ))
+    )
+    .with_served_model(
+        response["model"]
+            .as_str()
+            .and_then(|model| safe_served_model(model, Some(key))),
+    )
+    .with_usage(response_usage(response)))
 }
 
 // A refusal accepts request echoes for the adapter's plain text and direct

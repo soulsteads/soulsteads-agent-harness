@@ -20,6 +20,8 @@ CALL = {
 }
 COMMON = {
     "standalone": "response_refusal", "credential": "credential_echo",
+    "zero-usage": "response_refusal", "partial-usage": "response_refusal",
+    "missing-usage": "response_refusal",
     "mixed-text": "unsupported_response", "mixed-call": "unsupported_response",
     "multiple-parts": "unsupported_response", "wrong-role": "malformed_response",
     "incomplete-message": "malformed_response", "missing-message-id": "malformed_response",
@@ -85,6 +87,17 @@ def refusal(case):
         completed["tools"] = [False]
     if case == "invalid-usage":
         completed["usage"] = {"input_tokens": []}
+    if case == "zero-usage":
+        completed["usage"] = {
+            "input_tokens": 0, "output_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+    if case == "partial-usage":
+        completed["usage"] = {"input_tokens": 17,
+                              "input_tokens_details": {"cached_tokens": 3}}
+    if case == "missing-usage":
+        completed.pop("usage")
     if case == "invalid-text-format":
         completed["text"] = {"format": False}
     return completed
@@ -205,8 +218,31 @@ max_model_response_bytes = 65536
                 "assistant_delta", "assistant_message", "tool_proposed", "tool_attempt", "tool_result",
             }
             assert not {r["kind"] for r in records} & {
-                "assistant_message", "tool_attempt", "tool_result", "model_usage",
+                "assistant_message", "tool_attempt", "tool_result",
             }
+            usage_rows = [r for r in records if r["kind"] == "model_usage"]
+            if not stream and expected == "response_refusal":
+                expected_usage = refusal(case).get("usage", {})
+                usage, = usage_rows
+                assert usage["ordinal"] == 1 and usage.get("check_id") is None
+                assert usage["prompt_tokens"] == expected_usage.get("input_tokens")
+                assert usage["completion_tokens"] == expected_usage.get("output_tokens")
+                details = usage.get("details", {})
+                assert details.get("cached_input_tokens") == expected_usage.get("input_tokens_details", {}).get("cached_tokens")
+                assert details.get("reasoning_output_tokens") == expected_usage.get("output_tokens_details", {}).get("reasoning_tokens")
+                summary = json.loads(show.stdout)["usage"]["worker"]
+                assert summary["requests"] == 1
+                assert summary["unknown_requests"] == int("input_tokens" not in expected_usage or "output_tokens" not in expected_usage)
+                assert summary["prompt_tokens"] == expected_usage.get("input_tokens", 0)
+                assert summary["completion_tokens"] == expected_usage.get("output_tokens", 0)
+                breakdown = summary.get("reported_breakdowns", {})
+                assert breakdown.get("cached_input_reported", 0) == int("cached_input_tokens" in details)
+                assert breakdown.get("reasoning_output_reported", 0) == int("reasoning_output_tokens" in details)
+                assert breakdown.get("cached_input_tokens", 0) == details.get("cached_input_tokens", 0)
+                assert breakdown.get("reasoning_output_tokens", 0) == details.get("reasoning_output_tokens", 0)
+                assert diag["stage"] == "response_validation"
+            else:
+                assert not usage_rows
             return {"kind": diag["kind"], "stage": diag["stage"], "requests": len(peer.requests)}
         finally:
             peer.shutdown()

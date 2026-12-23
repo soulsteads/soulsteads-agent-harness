@@ -441,25 +441,29 @@ fn decode_with_replay(
     } else {
         "tool_calls"
     };
-    let usage = &response["usage"];
     *item = reasoning;
     Ok(ModelResponse {
         content,
         tool_calls,
         finish_reason: Some(finish.into()),
-        usage: Usage {
-            details: super::UsageDetails::from_wire(
-                usage,
-                "input_tokens_details",
-                "output_tokens_details",
-            ),
-            prompt_tokens: usage["input_tokens"].as_u64(),
-            completion_tokens: usage["output_tokens"].as_u64(),
-        },
+        usage: response_usage(response),
         served_model: response["model"]
             .as_str()
             .and_then(|m| safe_served_model(m, Some(key))),
     })
+}
+
+fn response_usage(response: &Value) -> Usage {
+    let usage = &response["usage"];
+    Usage {
+        details: super::UsageDetails::from_wire(
+            usage,
+            "input_tokens_details",
+            "output_tokens_details",
+        ),
+        prompt_tokens: usage["input_tokens"].as_u64(),
+        completion_tokens: usage["output_tokens"].as_u64(),
+    }
 }
 
 fn text_message(item: &Value) -> Result<String, HarnessError> {
@@ -594,6 +598,52 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn standalone_refusal_retains_reported_usage_without_inventing_counts() {
+        let mut response = json!({"object":"response","id":"resp_test","status":"completed",
+            "model":"reported-model", "output":[{"type":"message","id":"msg_test","role":"assistant","status":"completed",
+                "content":[{"type":"refusal","refusal":"private refusal bytes"}]}]});
+        for (wire, expected) in [
+            (
+                json!({"input_tokens":0,"output_tokens":0,
+                    "input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}),
+                Usage {
+                    prompt_tokens: Some(0),
+                    completion_tokens: Some(0),
+                    details: UsageDetails {
+                        cached_input_tokens: Some(0),
+                        reasoning_output_tokens: Some(0),
+                    },
+                },
+            ),
+            (
+                json!({"input_tokens":17}),
+                Usage {
+                    prompt_tokens: Some(17),
+                    ..Default::default()
+                },
+            ),
+            (Value::Null, Usage::default()),
+        ] {
+            response["usage"] = wire;
+            let error = parse_response(&serde_json::to_vec(&response).unwrap(), "fixture-key")
+                .expect_err("refusal is not a completion");
+            assert!(!error.to_string().contains("private refusal bytes"));
+            let HarnessError::Provider {
+                kind,
+                facts: Some(facts),
+                ..
+            } = error
+            else {
+                panic!("expected typed provider failure");
+            };
+            assert_eq!(kind, "response_refusal");
+            assert_eq!(facts.stage, "response_validation");
+            assert_eq!(facts.usage, Some(expected));
+            assert_eq!(facts.served_model.as_deref(), Some("reported-model"));
+        }
     }
 
     #[test]
