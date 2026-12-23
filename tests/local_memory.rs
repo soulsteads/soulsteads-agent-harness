@@ -3,6 +3,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
+use soulsteads_harness::{instructions::sha256_hex, provider::Message};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const MARKER: &str = "ORCHARD_UNIQUE_NOTE";
@@ -225,6 +226,115 @@ async fn memory_only_sends_to_https_or_direct_numeric_http_loopback() {
     }
     assert_eq!(requests(&model).len(), 2);
     assert!(requests(&proxy).is_empty());
+}
+
+#[tokio::test]
+async fn compacted_history_keeps_recall_ephemeral_and_regular_tool_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(calls_body(&[(
+            "first",
+            "read_file",
+            r#"{"path":"old.txt"}"#,
+        )])),
+        ok(text_body("Earlier evidence read.")),
+        ok(calls_body(&[(
+            "recent",
+            "read_file",
+            r#"{"path":"new.txt"}"#,
+        )])),
+        ok(text_body("Recent evidence read.")),
+        ok(text_body(
+            "Earlier evidence from old.txt was read successfully.",
+        )),
+        ok(calls_body(&[
+            ("recall", "memory_recall", QUERY),
+            ("ordinary", "read_file", r#"{"path":"new.txt"}"#),
+        ])),
+        ok(text_body("Lookups completed.")),
+        ok(text_body("Done after reopen.")),
+    ])
+    .await;
+    let mut s = Setup::new(dir.path(), &server.url);
+    let extra = config(&s);
+    s.extra_toml = &extra;
+    s.tools = &["memory_recall", "read_file"];
+    memory(dir.path(), s.agent, "project");
+    fs::write(
+        s.workspace().join("old.txt"),
+        "historical evidence\n".repeat(200),
+    )
+    .unwrap();
+    fs::write(s.workspace().join("new.txt"), "ORDINARY_TOOL_EVIDENCE").unwrap();
+
+    let first = cli(&s, &[]).await;
+    assert!(first.status.success(), "{first:?}");
+    let sid = std::str::from_utf8(&first.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|row| row["session_id"].as_str().map(str::to_owned))
+        .unwrap();
+    let second = cli(&s, &["--session", &sid]).await;
+    assert!(second.status.success(), "{second:?}");
+    let checkpoint = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(s.config_path())
+        .arg("--home")
+        .arg(s.home())
+        .args(["context", "compact", "--session", &sid])
+        .output()
+        .await
+        .unwrap();
+    assert!(checkpoint.status.success(), "{checkpoint:?}");
+
+    let active = cli(&s, &["--session", &sid, "--approve-ask"]).await;
+    assert!(active.status.success(), "{active:?}");
+    let wire = requests(&server);
+    assert_eq!(wire.len(), 7);
+    assert!(wire[6].to_string().contains(MARKER));
+    assert!(wire[6].to_string().contains("ORDINARY_TOOL_EVIDENCE"));
+    let raw = fs::read_to_string(s.session_path(&sid)).unwrap();
+    assert!(
+        !raw.contains(MARKER),
+        "raw recall must not enter the journal"
+    );
+    let recorded: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let snapshot = recorded
+        .iter()
+        .rev()
+        .find(|r| r["kind"] == "compaction_used")
+        .unwrap();
+    let messages = snapshot["messages"].as_array().unwrap();
+    for (id, expected) in [
+        ("recall", "Memory recall result omitted"),
+        ("ordinary", "ORDINARY_TOOL_EVIDENCE"),
+    ] {
+        let result = messages.iter().find(|m| m["tool_call_id"] == id).unwrap();
+        assert!(result["content"].as_str().unwrap().contains(expected));
+    }
+    assert_eq!(
+        snapshot["messages_sha256"],
+        sha256_hex(
+            &serde_json::to_vec(
+                &serde_json::from_value::<Vec<Message>>(snapshot["messages"].clone()).unwrap()
+            )
+            .unwrap()
+        )
+    );
+
+    let reopened = cli(&s, &["--session", &sid]).await;
+    assert!(reopened.status.success(), "{reopened:?}");
+    let wire = requests(&server);
+    assert_eq!(wire.len(), 8);
+    assert!(!wire[7].to_string().contains(MARKER));
+    assert!(wire[7]
+        .to_string()
+        .contains("retrieved text was not recorded"));
+    assert!(wire[7].to_string().contains("ORDINARY_TOOL_EVIDENCE"));
 }
 
 #[test]

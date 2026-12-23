@@ -293,8 +293,9 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         evidence: Vec<String>,
     },
-    /// Actual selected working request history, recorded only for compacted
-    /// sessions. System instructions remain current and are recorded by hash.
+    /// Selected working request history, recorded only for compacted sessions.
+    /// Run-local memory tool payloads and remote skills are omitted. System
+    /// instructions remain current and are recorded by hash.
     CompactionUsed {
         run_id: String,
         turn: u32,

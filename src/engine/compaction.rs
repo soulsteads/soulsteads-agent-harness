@@ -8,6 +8,35 @@ pub(super) struct CheckpointBudget<'a> {
     pub ordinals: &'a mut u32,
 }
 
+/// A working request may include run-local memory excerpts. They are not
+/// durable tool evidence, so the selected-history snapshot must not record
+/// them either. Match call IDs within each assistant round (IDs can recur).
+pub(super) fn omit_local_memory_results(history: &mut [Message]) {
+    let mut recall_ids = std::collections::BTreeSet::new();
+    for message in history {
+        match message {
+            Message::Assistant { tool_calls, .. } => {
+                recall_ids.clear();
+                recall_ids.extend(
+                    tool_calls
+                        .iter()
+                        .filter(|call| call.name == crate::tools::local_memory::NAME)
+                        .map(|call| call.id.clone()),
+                );
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => {
+                if recall_ids.contains(tool_call_id) {
+                    *content = "Memory recall result omitted from checkpoint evidence; see recorded tool outcome.".into();
+                }
+            }
+            _ => recall_ids.clear(),
+        }
+    }
+}
+
 impl Engine {
     /// Explicit operator operation. Exactly one tool-free request under the
     /// session writer lock; no retry, fallback, checker or task completion.
@@ -289,11 +318,8 @@ impl Engine {
             Err(e) => return skip(&e.to_string()),
         };
         let attempts = attempts(&records);
-        if attempts.last().is_some_and(|a| !a.finished) {
-            return skip("an earlier compaction request has no recorded result; inspect it and run `context compact` explicitly");
-        }
-        if attempts.iter().rev().take_while(|a| !a.completed).count() >= 2 {
-            return skip("two consecutive compaction attempts produced no summary; run `context compact` explicitly");
+        if let Some(reason) = automatic_attempt_refusal(&attempts) {
+            return skip(reason);
         }
         let plan = match compaction::plan(&records) {
             Ok(p) => p,
@@ -382,8 +408,12 @@ impl Engine {
             }
         }
         compaction::select(&records, &state.messages)?;
+        let attempts = attempts(&records);
+        if let Some(reason) = automatic_attempt_refusal(&attempts) {
+            return Err(HarnessError::SessionInvalid(reason.into()));
+        }
         let plan = compaction::plan(&records)?;
-        if active_attempt_covers(&records, plan.covered_records) {
+        if active_attempt_covers_attempts(&attempts, plan.covered_records) {
             return Err(HarnessError::SessionInvalid(
                 "this coverage already failed; no automatic retry (run `context compact` explicitly)"
                     .into(),
@@ -694,8 +724,16 @@ fn attempts(records: &[Record]) -> Vec<Attempt> {
     out
 }
 
-fn active_attempt_covers(records: &[Record], covered_records: usize) -> bool {
-    active_attempt_covers_attempts(&attempts(records), covered_records)
+/// Automatic attempts must share the same fail-closed history gate at a
+/// resumed run and at a completed tool-round boundary.
+fn automatic_attempt_refusal(previous: &[Attempt]) -> Option<&'static str> {
+    if previous.last().is_some_and(|a| !a.finished) {
+        Some("an earlier compaction request has no recorded result; inspect it and run `context compact` explicitly")
+    } else if previous.iter().rev().take_while(|a| !a.completed).count() >= 2 {
+        Some("two consecutive compaction attempts produced no summary; run `context compact` explicitly")
+    } else {
+        None
+    }
 }
 
 fn active_attempt_covers_attempts(attempts: &[Attempt], covered_records: usize) -> bool {
@@ -706,7 +744,44 @@ fn active_attempt_covers_attempts(attempts: &[Attempt], covered_records: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{active_attempt_covers_attempts, active_combined_trigger, active_trigger, Attempt};
+    use super::{
+        active_attempt_covers_attempts, active_combined_trigger, active_trigger,
+        automatic_attempt_refusal, Attempt,
+    };
+
+    #[test]
+    fn automatic_gate_blocks_unfinished_and_repeated_failures_across_coverage() {
+        let attempts = [
+            Attempt {
+                covered_records: 12,
+                finished: true,
+                completed: false,
+            },
+            Attempt {
+                covered_records: 18,
+                finished: true,
+                completed: false,
+            },
+            Attempt {
+                covered_records: 24,
+                finished: true,
+                completed: true,
+            },
+            Attempt {
+                covered_records: 30,
+                finished: false,
+                completed: false,
+            },
+        ];
+        assert!(automatic_attempt_refusal(&attempts[..1]).is_none());
+        assert!(automatic_attempt_refusal(&attempts[..2])
+            .unwrap()
+            .contains("two consecutive"));
+        assert!(automatic_attempt_refusal(&attempts[..3]).is_none());
+        assert!(automatic_attempt_refusal(&attempts)
+            .unwrap()
+            .contains("no recorded result"));
+    }
 
     #[test]
     fn model_only_checkpoint_rearms_after_real_growth_despite_fixed_overhead() {

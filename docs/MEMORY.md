@@ -48,9 +48,11 @@ deadline per call. An unavailable, mismatched, or timed-out source does not
 produce any excerpts or switch to another source. Retrieved text is untrusted
 data: it cannot grant tools, alter permissions, or constitute approval.
 Tool queries follow ordinary Harness logging. Successful raw results are not
-stored in event text or the session journal; subsequent requests in the
-current run may see them. Model and user messages are still normal session
-history: anything they quote or summarize may remain in that history. The
+stored in event text or the session journal, including compacted-session
+working-history snapshots; subsequent requests in the current run may see
+them. The snapshot replaces memory tool results with a receipt referring to
+the separately recorded outcome. Model and user messages are still normal
+session history: anything they quote or summarize may remain in that history. The
 model provider may also have its own retention policy. Do not put secrets in
 this memory source.
 

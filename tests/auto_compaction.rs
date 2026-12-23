@@ -530,6 +530,68 @@ async fn failed_in_run_compaction_retries_once_for_new_coverage_after_the_next_c
 }
 
 #[tokio::test]
+async fn in_run_checkpointing_suspends_after_two_failed_attempts() {
+    let d = tempfile::tempdir().unwrap();
+    let fail = || Step {
+        status: 500,
+        delay_ms: 0,
+        body: "fixture summary unavailable".into(),
+    };
+    let srv = start(vec![
+        ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
+        ok(text_body("First round complete.")),
+        ok(calls_body(&[("b", "read_file", r#"{"path":"old.txt"}"#)])),
+        ok(text_body("Correction retained.")),
+        ok(calls_body(&[("c", "read_file", r#"{"path":"new.txt"}"#)])),
+        fail(),
+        ok(calls_body(&[("d", "read_file", r#"{"path":"new.txt"}"#)])),
+        fail(),
+        ok(calls_body(&[("e", "read_file", r#"{"path":"new.txt"}"#)])),
+        ok(text_body("Worker continues with original evidence.")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "auto_compact_bytes = 8192";
+    std::fs::write(s.workspace().join("old.txt"), "old\n".repeat(500)).unwrap();
+    std::fs::write(s.workspace().join("new.txt"), "17.50\n".repeat(1200)).unwrap();
+    let (e, sink) = s.engine();
+
+    let sid = go(&e, None, "Original task: preserve the exact amount.").await;
+    go(
+        &e,
+        Some(&sid),
+        "Correction: pending review is not completion.",
+    )
+    .await;
+    go(&e, Some(&sid), "Continue after the completed tool rounds.").await;
+
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    let final_request: serde_json::Value = serde_json::from_str(&requests[9]).unwrap();
+    assert!(
+        final_request["tools"].is_array(),
+        "third round must not trigger a summary"
+    );
+    assert!(requests[9].contains("Correction: pending review"));
+    assert!(requests[9].contains("17.50"));
+    let records = SessionStore::new(&s.home(), "tester")
+        .records(&sid)
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::CompactionStarted { .. }))
+            .count(),
+        2
+    );
+    assert!(sink.events().iter().any(|e| matches!(
+        &e.event,
+        Event::InRunAutoCompaction { reason: Some(reason), .. }
+            if reason.contains("two consecutive")
+    )));
+}
+
+#[tokio::test]
 async fn compacts_before_a_resumed_run_only_when_history_exceeds_the_threshold() {
     let d = tempfile::tempdir().unwrap();
     let mut steps = history_steps();

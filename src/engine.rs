@@ -2668,7 +2668,7 @@ impl Engine {
                             // Only the wire request may carry a remote entry. Rebuild
                             // canonical history with the same local instructions and
                             // image hydration before recording the selected context.
-                            let history = if remote_skill.is_some() {
+                            let mut history = if remote_skill.is_some() {
                                 let mut canonical = prepare_request(
                                     &self.system_prompt,
                                     &state.messages,
@@ -2683,6 +2683,7 @@ impl Engine {
                             } else {
                                 messages[1..].to_vec()
                             };
+                            compaction::omit_local_memory_results(&mut history);
                             ctx.journal.append(&Record::CompactionUsed {
                                 run_id: run_id.clone(),
                                 turn: turns,
