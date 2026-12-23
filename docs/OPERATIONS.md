@@ -676,6 +676,13 @@ The view is available without Messaging.
 soulsteads-harness --config "$config" --home "$state" goal-status "$session" --format text
 ```
 
+To follow the same rich text report while the owner works, add
+`--watch-secs 15`. The watcher polls only local journal metadata, emits a
+new snapshot when the visible recorded state changes, and exits after the
+bounded wait or when a complete terminal snapshot is observed. It does not
+start, resume, approve or cancel a run. HTML exports remain single static
+snapshots.
+
 For a local browser report, create a private directory once and rerun the
 export block when you want a new snapshot.
 

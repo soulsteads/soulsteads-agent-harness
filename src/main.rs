@@ -1793,25 +1793,34 @@ async fn main() -> ExitCode {
             use soulsteads_harness::journal::{goals, Record};
             let store = SessionStore::new(&home, &loaded.config.agent.id);
             if !matches!(format, GoalStatusFormat::Json) {
-                if watch_secs != 0 {
+                if watch_secs != 0 && matches!(format, GoalStatusFormat::Html) {
                     return fail(
-                        &HarnessError::Config("goal status watch requires JSON output".into()),
+                        &HarnessError::Config(
+                            "goal status watch requires JSON or text output".into(),
+                        ),
                         false,
                     );
                 }
-                let result = store
-                    .with_single_link(true)
-                    .inspect_goal(
+                let store = store.with_single_link(true);
+                let config = loaded
+                    .config
+                    .goal
+                    .as_ref()
+                    .and_then(soulsteads_harness::goal::GoalConfig::workboard);
+                let result = if watch_secs != 0 {
+                    operator_goal::watch_text(
+                        &store,
+                        &loaded.config.agent.id,
                         &session,
-                        loaded
-                            .config
-                            .goal
-                            .as_ref()
-                            .and_then(soulsteads_harness::goal::GoalConfig::workboard),
+                        config,
+                        watch_secs,
                     )
-                    .and_then(|snapshot| {
+                    .await
+                } else {
+                    store.inspect_goal(&session, config).and_then(|snapshot| {
                         operator_goal::write(&loaded.config.agent.id, &session, &snapshot, format)
-                    });
+                    })
+                };
                 return match result {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => fail(&error, false),

@@ -2,7 +2,11 @@
 
 use crate::GoalStatusFormat;
 use chrono::{DateTime, Utc};
-use soulsteads_harness::journal::goal_inspection::{disposition_label, Entry, Inspection};
+use soulsteads_harness::goal::WorkboardGoalConfig;
+use soulsteads_harness::journal::{
+    goal_inspection::{disposition_label, Entry, Inspection},
+    SessionStore,
+};
 use soulsteads_harness::HarnessError;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -20,6 +24,50 @@ pub(crate) fn write(
     snapshot: &Inspection,
     format: GoalStatusFormat,
 ) -> Result<(), HarnessError> {
+    let page = render(owner, session, snapshot, format, true);
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(page.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Follow changes to the same read-only, redacted local inspection. The
+/// generated-at timestamp deliberately does not cause a duplicate snapshot.
+/// No writer lock is held across polls and no external verifier is contacted.
+pub(crate) async fn watch_text(
+    store: &SessionStore,
+    owner: &str,
+    session: &str,
+    config: Option<&WorkboardGoalConfig>,
+    watch_secs: u64,
+) -> Result<(), HarnessError> {
+    use std::time::Duration;
+    use tokio::time::{sleep_until, Instant};
+    let deadline = Instant::now() + Duration::from_secs(watch_secs);
+    let mut previous = None;
+    loop {
+        let snapshot = store.inspect_goal(session, config)?;
+        let stable = render(owner, session, &snapshot, GoalStatusFormat::Text, false);
+        if previous.as_ref() != Some(&stable) {
+            write(owner, session, &snapshot, GoalStatusFormat::Text)?;
+            previous = Some(stable);
+        }
+        if (!snapshot.missing_records && snapshot.progress.disposition.terminal())
+            || Instant::now() >= deadline
+        {
+            return Ok(());
+        }
+        sleep_until((Instant::now() + Duration::from_millis(250)).min(deadline)).await;
+    }
+}
+
+fn render(
+    owner: &str,
+    session: &str,
+    snapshot: &Inspection,
+    format: GoalStatusFormat,
+    include_capture_time: bool,
+) -> String {
     let disposition = disposition_label(snapshot.progress.disposition);
     let heading = if snapshot.missing_records {
         "Incomplete snapshot"
@@ -78,7 +126,14 @@ pub(crate) fn write(
         ("Execution eligibility", snapshot.eligibility),
     ];
     let evidence = [
-        ("Generated", timestamp(Some(snapshot.captured_at_ms))),
+        (
+            "Generated",
+            if include_capture_time {
+                timestamp(Some(snapshot.captured_at_ms))
+            } else {
+                String::new()
+            },
+        ),
         (
             "Latest activity",
             timestamp(snapshot.entries.back().map(|event| event.at_ms)),
@@ -255,8 +310,7 @@ pub(crate) fn write(
         }
         GoalStatusFormat::Json => unreachable!("legacy JSON uses its original projection"),
     }
-    std::io::stdout().lock().write_all(page.as_bytes())?;
-    Ok(())
+    page
 }
 
 fn reservations(reserved: u32, limit: u32, missing_records: bool) -> String {

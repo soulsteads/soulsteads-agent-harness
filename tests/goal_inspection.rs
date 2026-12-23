@@ -259,6 +259,86 @@ fn local_views_keep_exact_goal_and_safe_facts_across_fresh_reads() {
 }
 
 #[test]
+fn rich_text_watch_reports_changes_without_replaying_or_duplicate_snapshots() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut fixture = Fixture::new(soulsteads_harness::events::now_ms() as u64 + 300_000);
+    fixture.append(Record::GoalDisposition {
+        disposition: Disposition::Waiting,
+        revision: 1,
+        reason: None,
+    });
+    let unchanged = fixture.journal_bytes();
+    let idle = fixture.read(&["--format", "text", "--watch-secs", "1"]);
+    assert!(idle.status.success(), "{idle:?}");
+    let idle = String::from_utf8(idle.stdout).unwrap();
+    assert_eq!(
+        idle.matches("Harness goal inspection · Waiting").count(),
+        1,
+        "{idle}"
+    );
+    assert_eq!(fixture.journal_bytes(), unchanged);
+    let html = fixture.read(&["--format", "html", "--watch-secs", "1"]);
+    assert!(!html.status.success(), "HTML remains a static snapshot");
+
+    // A fresh CLI process follows the original local journal while the writer
+    // records the terminal disposition. Only the fixture owns the write.
+    let lock = fixture.store.lock(SESSION).unwrap();
+    let mut watcher = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .env_clear()
+        .arg("--config")
+        .arg(&fixture.config)
+        .arg("--home")
+        .arg(&fixture.home)
+        .args([
+            "goal-status",
+            SESSION,
+            "--format",
+            "text",
+            "--watch-secs",
+            "5",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stream = BufReader::new(watcher.stdout.take().unwrap());
+    let mut first = String::new();
+    assert_ne!(stream.read_line(&mut first).unwrap(), 0);
+    assert!(
+        first.contains("Harness goal inspection · Waiting"),
+        "{first}"
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(fixture.journal_bytes(), unchanged);
+    fixture.append(Record::GoalDisposition {
+        disposition: Disposition::Verified,
+        revision: 2,
+        reason: None,
+    });
+    let expected = fixture.journal_bytes();
+    stream.read_to_string(&mut first).unwrap();
+    assert!(watcher.wait().unwrap().success(), "{first}");
+    assert_eq!(
+        first.matches("Harness goal inspection · Waiting").count(),
+        1,
+        "{first}"
+    );
+    assert_eq!(
+        first.matches("Harness goal inspection · Verified").count(),
+        1,
+        "{first}"
+    );
+    assert!(
+        first.contains("Terminal · this goal cannot start further work"),
+        "{first}"
+    );
+    assert_eq!(fixture.journal_bytes(), expected);
+    drop(lock);
+}
+
+#[test]
 fn a_partial_tail_is_a_coverage_gap_and_stays_on_disk() {
     let mut fixture = Fixture::new(1234);
     fixture.append(Record::RunStarted {
