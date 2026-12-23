@@ -17,11 +17,34 @@ untrusted workloads.
 Normal foreground cancellation and command-job owner cleanup terminate the
 harness's owned process group, not processes outside that group. This is not
 a completeness guarantee following a crash or forcible kill, and says nothing
-about effects that already occurred. The packaged Linux CI target is x86-64.
-The native arm64 macOS package workflow runs the isolation fixture against
-the checksum-verified archive's extracted CLI, not the debug binary. Check
-the specific package-smoke result and binary hash before relying on it.
-Windows is outside this matrix.
+about effects that already occurred. The ordinary Linux CI package job targets
+x86-64; the separate native-release matrix qualifies installed Debian packages
+on x86-64 and ARM64 and checksum-verified extracted macOS archives on Intel and
+Apple Silicon. Check the specific release run and installed binary hash before
+relying on that evidence. Windows is outside this matrix.
+
+### Published v0.2.0 installed-candidate evidence
+
+The [v0.2.0](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.2.0)
+release was assembled from commit `726f4c2` by the
+[successful four-platform native-release run](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837).
+Each package job executed the same disposable loopback isolation fixture
+against the installed or archive-extracted CLI. The job logs record the
+following actual runtime and binary SHA-256 values:
+
+| Installed candidate | Runtime result | Binary SHA-256 |
+| --- | --- | --- |
+| [Linux x86-64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320772) | Landlock ABI 8; owned subprocess cleanup passed | `1b6f9b9d006550527e1b72c2191c52512147366bc0c0defc2e10dcf3be57da98` |
+| [Linux ARM64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320850) | Landlock ABI 8; owned subprocess cleanup passed | `8500b07b73b70664f27e94aeb6192835b3b6b711d6258e078fd10196c91d3da9` |
+| [macOS Intel](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320861) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `f97389fe52c610a0f99cd5958eb34fc72facfbae5141ba73cfe1c68e64d0ca90` |
+| [macOS Apple Silicon](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320460) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `b711187729eb30ff83b32195511ebe1eecfd4a48f5873cc3f75f5b08e63ea9da` |
+
+The separate [release verification job](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50701198256/job/156450252896)
+passed the exact published tag, asset names and hashes. These are
+qualification results for those v0.2.0 bytes and the tested host modes, not
+for a subsequent main-branch build. They are not a claim that untrusted
+workloads, the optional trusted launcher, crash recovery, or all process and
+network effects are isolated. The next release needs its own qualification.
 
 ## Verify the candidate you will run
 
