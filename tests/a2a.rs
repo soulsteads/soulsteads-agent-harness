@@ -206,6 +206,86 @@ async fn partial_length_answer_has_standard_a2a_warning_and_remains_available() 
 }
 
 #[tokio::test]
+async fn streamed_terminal_outcomes_remain_distinct_after_a2a_restart() {
+    let d = tempfile::tempdir().unwrap();
+    let chunk = |delta: Value, finish: Option<&str>| json!({"model":"fake-served","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    let partial = "The sample notebook is";
+    let response = |finish| {
+        ok(sse(&[
+            chunk(json!({"role":"assistant","content":partial}), None),
+            chunk(json!({}), Some(finish)),
+        ]))
+    };
+    let fake = start(vec![
+        response("content_filter"),
+        response("length"),
+        response("stop"),
+        ok(sse(&[
+            chunk(
+                json!({"role":"assistant","refusal":"synthetic private refusal"}),
+                None,
+            ),
+            chunk(json!({}), Some("stop")),
+        ])),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    setup.provider_extra = "stream = true";
+    setup.tools = &[];
+    let t = start_with(&mut setup, "").await;
+    let mut tasks = Vec::new();
+    for (finish, expected_state, note) in [
+        ("content_filter", "TASK_STATE_FAILED", Some("withheld")),
+        ("length", "TASK_STATE_COMPLETED", Some("truncated")),
+        ("stop", "TASK_STATE_COMPLETED", None),
+        ("refusal", "TASK_STATE_FAILED", Some("withheld")),
+    ] {
+        let (_, sent) = t
+            .rpc("SendMessage", json!({"message":user_msg("notebook status?"),"configuration":{"returnImmediately":false,"historyLength":0}}))
+            .await;
+        let task = &sent["result"]["task"];
+        assert_eq!(task["status"]["state"], expected_state, "{sent}");
+        if let Some(note) = note {
+            assert!(
+                task["status"]["message"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(note),
+                "{sent}"
+            );
+        } else {
+            assert!(task["status"].get("message").is_none(), "{sent}");
+        }
+        if expected_state == "TASK_STATE_FAILED" {
+            assert!(task.get("artifacts").is_none(), "{sent}");
+            assert!(!sent.to_string().contains(partial), "{finish}: {sent}");
+            assert!(
+                !sent.to_string().contains("synthetic private refusal"),
+                "{sent}"
+            );
+        } else {
+            assert_eq!(task["artifacts"][0]["parts"][0]["text"], partial, "{sent}");
+        }
+        let (_, readback) = t
+            .rpc("GetTask", json!({"id":task["id"],"historyLength":0}))
+            .await;
+        assert_eq!(readback["result"], *task, "{finish}");
+        tasks.push(task.clone());
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), tasks.len());
+    t.srv.shutdown().await;
+    let restarted = start_with(&mut setup, "").await;
+    for task in &tasks {
+        let (_, readback) = restarted
+            .rpc("GetTask", json!({"id":task["id"],"historyLength":0}))
+            .await;
+        assert_eq!(readback["result"], *task, "{readback}");
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), tasks.len());
+    restarted.srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn workboard_binding_is_not_silently_ignored_when_unconfigured() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![ok(text_body("claimed done"))]).await;

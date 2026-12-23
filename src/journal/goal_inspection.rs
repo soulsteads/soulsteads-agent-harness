@@ -28,6 +28,7 @@ pub struct Inspection {
     pub run_id: Option<String>,
     pub worker: Option<String>,
     pub issue: Option<String>,
+    pub local_artifact_recorded: bool,
     pub issue_readback: Option<IssueReadback>,
     pub writer: &'static str,
     pub activity: &'static str,
@@ -55,6 +56,7 @@ impl SessionStore {
     ) -> Result<Inspection, HarnessError> {
         let mut matched = None;
         let mut team = false;
+        let mut local_artifact_recorded = false;
         let mut envelope = Vec::new();
         let mut all_entries = 0;
         let mut entries = VecDeque::new();
@@ -102,37 +104,47 @@ impl SessionStore {
                 }
                 Record::GoalEvidence { observation } => {
                     readback = Some(at_ms);
-                    let issue = matched.and_then(|config| observation.recorded_epic(config));
-                    issue_readback =
-                        issue.map(|(revision, stage, correction_selected)| IssueReadback {
-                            revision,
-                            stage,
-                            correction_selected,
-                        });
-                    // A later verifier read supersedes older stop details. Review
-                    // can still be pending when the same read confirms that stage.
-                    reason = match issue {
-                        Some((_, "cancelled", _)) => recorded_reason("goal_canceled"),
-                        Some((_, "in review", false)) => {
-                            reason.filter(|(code, _)| *code == "goal_awaiting_review")
-                        }
-                        _ => None,
-                    };
-                    issue.and_then(|current| {
-                        if epic == Some(current) {
-                            return None;
-                        }
-                        let (revision, stage, correction) = current;
-                        epic = Some(current);
+                    if matched.is_none() && observation.recorded_local_artifact() {
+                        local_artifact_recorded = true;
+                        reason = None;
                         Some((
-                            if correction {
-                                "Correction requested"
-                            } else {
-                                "Issue revision recorded"
-                            },
-                            format!("Workboard revision {revision} · {stage}."),
+                            "Local artifact readback recorded",
+                            "A historical digest observation was recorded; its value is not shown."
+                                .into(),
                         ))
-                    })
+                    } else {
+                        let issue = matched.and_then(|config| observation.recorded_epic(config));
+                        issue_readback =
+                            issue.map(|(revision, stage, correction_selected)| IssueReadback {
+                                revision,
+                                stage,
+                                correction_selected,
+                            });
+                        // A later verifier read supersedes older stop details. Review
+                        // can still be pending when the same read confirms that stage.
+                        reason = match issue {
+                            Some((_, "cancelled", _)) => recorded_reason("goal_canceled"),
+                            Some((_, "in review", false)) => {
+                                reason.filter(|(code, _)| *code == "goal_awaiting_review")
+                            }
+                            _ => None,
+                        };
+                        issue.and_then(|current| {
+                            if epic == Some(current) {
+                                return None;
+                            }
+                            let (revision, stage, correction) = current;
+                            epic = Some(current);
+                            Some((
+                                if correction {
+                                    "Correction requested"
+                                } else {
+                                    "Issue revision recorded"
+                                },
+                                format!("Workboard revision {revision} · {stage}."),
+                            ))
+                        })
+                    }
                 }
                 Record::GoalDecision {
                     run_id,
@@ -169,7 +181,14 @@ impl SessionStore {
                     }
                     "finish" => Some((
                         "Verifier accepted completion",
-                        "Workboard verification recorded.".into(),
+                        if local_artifact_recorded {
+                            "Local artifact verification recorded."
+                        } else if matched.is_some() {
+                            "Workboard verification recorded."
+                        } else {
+                            "Bound verifier accepted completion."
+                        }
+                        .into(),
                     )),
                     _ => None,
                 },
@@ -294,6 +313,10 @@ impl SessionStore {
             None => "Unavailable",
         };
         let verification = match (progress.disposition, reason.map(|(code, _)| code), configured_files) {
+            _ if missing_records && local_artifact_recorded => "Unavailable with incomplete coverage.",
+            (Disposition::Verified, _, _) if local_artifact_recorded =>
+                "The operator-pinned local artifact digest matched at verification. Current file bytes have not been rechecked.",
+            _ if local_artifact_recorded => "Local artifact verification remains pending or unresolved.",
             (Disposition::Verified, _, Some(1..)) =>
                 "Independent approval and configured files matched at verification. Current files have not been rechecked.",
             (Disposition::Verified, _, Some(0)) =>
@@ -319,6 +342,7 @@ impl SessionStore {
                     "Terminal · this goal cannot start further work.",
                     "None for the recorded goal",
                     match configured_files {
+                        _ if local_artifact_recorded => "Use the original configuration and explicit goal readback to verify current file bytes.",
                         Some(1..) => "Use explicit verification with the approved manifest to check current file bytes.",
                         Some(0) => "Read the independently approved Workboard report.",
                         None => "Use the original goal configuration to identify the verification scope.",
@@ -332,12 +356,23 @@ impl SessionStore {
                 _ if deadline_expired => (
                     "Deadline passed · this goal cannot start further work.",
                     "Operator",
-                    "Check the recorded stop and current Workboard state before deciding whether to start a new goal.",
+                    if local_artifact_recorded {
+                        "Check the recorded stop and local artifact before deciding whether to start a new goal."
+                    } else if matched.is_some() {
+                        "Check the recorded stop and current Workboard state before deciding whether to start a new goal."
+                    } else {
+                        "Check the recorded stop and original verifier state before deciding whether to start a new goal."
+                    },
+                ),
+                _ if local_artifact_recorded => (
+                    "The historical local-artifact scope is not a fresh admission check.",
+                    "Operator",
+                    "Use the original goal configuration to inspect or recover the bound local artifact.",
                 ),
                 _ if matched.is_none() => (
                     "Owning configuration required to interpret the recorded state.",
                     "Operator",
-                    "Use the original goal configuration to see the bound Workboard issue.",
+                    "Use the original goal configuration to identify the bound verifier scope.",
                 ),
                 _ if team && (finished || live != Some(true)) => (
                     "This one-admission team has no automatic retry.",
@@ -401,6 +436,7 @@ impl SessionStore {
             run_id: run,
             worker: matched.map(|config| config.worker.clone()),
             issue: matched.map(|config| config.epic.clone()),
+            local_artifact_recorded,
             issue_readback,
             writer,
             activity,

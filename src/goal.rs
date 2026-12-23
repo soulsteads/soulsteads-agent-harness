@@ -393,6 +393,12 @@ enum InterruptedCorrection {
 }
 
 impl GoalState {
+    /// The journal has a local artifact digest observation. Its private value
+    /// is deliberately not exposed to the operator inspection renderer.
+    pub(crate) fn recorded_local_artifact(&self) -> bool {
+        self.local_sha256.is_some()
+    }
+
     /// Split a ready observation from the step that may be admitted later.
     pub(crate) fn defer_dispatch(&mut self, prior: &Self) -> Self {
         let admitted = self.clone();

@@ -30,6 +30,9 @@ pub(crate) fn write(
         "Some journal records were omitted from this snapshot. Last goal disposition in the available records: {disposition}."
     );
     let issue = match (&snapshot.issue, &snapshot.issue_readback) {
+        _ if snapshot.local_artifact_recorded => {
+            "Local artifact digest evidence (value withheld)".into()
+        }
         (Some(issue), Some(readback)) => {
             let correction = if readback.correction_selected {
                 " · correction selected at this revision"
@@ -44,16 +47,26 @@ pub(crate) fn write(
         (Some(issue), None) => {
             format!("{issue} · no revision available from the latest verifier record")
         }
-        (None, _) => "Original Workboard binding unavailable".into(),
+        (None, _) => "Original verifier binding unavailable".into(),
     };
-    let (issue_label, verification_label) = if snapshot.missing_records {
-        (
-            "Workboard issue in available records",
-            "Verification in available records",
-        )
-    } else {
-        ("Latest recorded Workboard issue", "Verification")
-    };
+    let (issue_label, verification_label) =
+        if snapshot.local_artifact_recorded || snapshot.issue.is_none() {
+            (
+                "Recorded verifier scope",
+                if snapshot.missing_records {
+                    "Verification in available records"
+                } else {
+                    "Verification"
+                },
+            )
+        } else if snapshot.missing_records {
+            (
+                "Workboard issue in available records",
+                "Verification in available records",
+            )
+        } else {
+            ("Latest recorded Workboard issue", "Verification")
+        };
     let status = [
         ("Run state", snapshot.activity),
         ("Writer lock", snapshot.writer),
@@ -126,11 +139,12 @@ pub(crate) fn write(
         ),
         (
             "Configured worker",
-            snapshot.worker.as_deref().unwrap_or("Unavailable").into(),
+            if snapshot.local_artifact_recorded { "Local Harness session" } else { snapshot.worker.as_deref().unwrap_or("Unavailable") }.into(),
         ),
         (
             "Configured file scope",
             match snapshot.configured_files {
+                _ if snapshot.local_artifact_recorded => "One local artifact. See the original configuration for its path and expected digest.".into(),
                 Some(0) => "No files configured for verification.".into(),
                 Some(1) => "One configured file. See the approved manifest for its path.".into(),
                 Some(count) => {
@@ -153,6 +167,13 @@ pub(crate) fn write(
             snapshot.older_entries
         ));
     }
+    let roles = if snapshot.local_artifact_recorded {
+        "This local-artifact verifier does not require Workboard or an external reviewer."
+    } else if snapshot.issue.is_none() {
+        "The original bound verifier is unavailable in this snapshot."
+    } else {
+        ROLES
+    };
     let mut page = String::new();
     match format {
         GoalStatusFormat::Html => {
@@ -196,7 +217,7 @@ pub(crate) fn write(
                     .each_ref()
                     .map(|(label, value)| (*label, value.as_str())),
             );
-            writeln!(page, "<p>{ROLES}</p></details><section aria-labelledby=\"activity\"><h2 id=\"activity\">Recorded activity</h2>").unwrap();
+            writeln!(page, "<p>{roles}</p></details><section aria-labelledby=\"activity\"><h2 id=\"activity\">Recorded activity</h2>").unwrap();
             for note in &timeline_notes {
                 writeln!(page, "<p>{}</p>", html(note)).unwrap();
             }
@@ -217,7 +238,7 @@ pub(crate) fn write(
             for (label, value) in evidence.into_iter().chain(budget).chain(identity) {
                 writeln!(page, "{label}: {value}").unwrap();
             }
-            writeln!(page, "{ROLES}\n\nRecorded activity").unwrap();
+            writeln!(page, "{roles}\n\nRecorded activity").unwrap();
             for note in &timeline_notes {
                 writeln!(page, "{note}").unwrap();
             }

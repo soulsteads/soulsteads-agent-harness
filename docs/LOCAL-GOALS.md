@@ -33,7 +33,11 @@ completion gives the model a correction against its existing session history,
 within the original limits and approvals. An unresolved tool effect still
 blocks recovery. If a completed file changes, fresh readback reports it no
 longer verifies and does not rerun work. `goal-status` is a journal read, not a
-fresh artifact check.
+fresh artifact check. `goal-status SESSION_ID --format text` (or `--format
+html`) reports the historical verifier scope after a recorded local digest
+observation. The report does not expose the path or digest, recheck present
+file bytes, start a new run, or require Workboard. Use the explicit
+`--resume-goal` readback above for a fresh check of a completed goal.
 
 The verifier reads one existing regular file, at most 1 MiB, under the same
 workspace root as the file tools. It refuses symbolic links, hard links,

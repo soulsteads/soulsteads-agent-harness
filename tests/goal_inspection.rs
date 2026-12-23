@@ -250,8 +250,7 @@ fn local_views_keep_exact_goal_and_safe_facts_across_fresh_reads() {
     .unwrap();
     let unmatched = fixture.view("text");
     assert!(unmatched.contains("original verification scope is unavailable"));
-    assert!(unmatched
-        .contains("Latest recorded Workboard issue: Original Workboard binding unavailable"));
+    assert!(unmatched.contains("Recorded verifier scope: Original verifier binding unavailable"));
     assert!(!unmatched.contains("QA-1"));
     assert!(!unmatched.contains("other-worker"));
     assert!(!unmatched.contains("Correction requested"));

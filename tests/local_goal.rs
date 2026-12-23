@@ -167,6 +167,54 @@ async fn completed_artifact_readback_after_work_deadline_never_admits_another_ru
     let path = setup.session_path(&sid);
     let original = std::fs::read_to_string(&path).unwrap();
     assert!(original.contains(r#""disposition":"verified""#));
+
+    // Inspection is historical, unlike explicit goal readback. Even after a
+    // local file changes, the snapshot identifies its actual verifier type
+    // without certifying current bytes, exposing its digest or requiring a
+    // Workboard installation.
+    std::fs::write(&artifact, WRONG).unwrap();
+    for format in ["text", "html"] {
+        let inspection = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(setup.home())
+            .args(["goal-status", &sid, "--format", format])
+            .output()
+            .await
+            .unwrap();
+        assert!(inspection.status.success(), "{inspection:?}");
+        let report = String::from_utf8(inspection.stdout).unwrap();
+        assert!(
+            report.contains("Local artifact digest evidence"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Current file bytes have not been rechecked"),
+            "{report}"
+        );
+        assert!(report.contains("explicit goal readback"), "{report}");
+        assert!(
+            !report.contains("Original verifier binding unavailable"),
+            "{report}"
+        );
+        assert!(
+            !report.contains("Workboard verification recorded"),
+            "{report}"
+        );
+        assert!(
+            !report.contains(ARTIFACT),
+            "private artifact path exposed: {report}"
+        );
+        assert!(
+            !report.contains(&sha256_hex(CORRECT.as_bytes())),
+            "private digest exposed: {report}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), WRONG);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    std::fs::write(&artifact, CORRECT).unwrap();
     // Model an already elapsed work deadline without timing-dependent sleeps;
     // leave the completed disposition, scope and cumulative usage intact.
     let elapsed = original
