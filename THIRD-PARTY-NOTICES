@@ -1,4 +1,4 @@
-Soulsteads Agent Harness 0.2.0 — third-party notices
+Soulsteads Agent Harness 0.3.0 — third-party notices
 
 This notice covers the locked default build's normal and build dependency
 closure across all four native release targets. Test-only dependency
@@ -14,8 +14,8 @@ s2n-bignum and Jitter Entropy. For Jitter Entropy the upstream AWS-LC
 distribution elects the BSD-3-Clause option. Both its explanatory
 license and its full BSD-3-Clause terms are included.
 
-Cargo.toml SHA-256: 1149e2332192dea4cc2ce1846b407c1bf554a8af51d726443b69124b73f852db
-Cargo.lock SHA-256: 6cb67e8628a75baec71959cc9b37f23ea58e180e1ae9cc6506c248611a8dfb60
+Cargo.toml SHA-256: b15e6529a17bc0ff0a79f52a18d57adcdf5ce209b016f85c3df24c60128dec21
+Cargo.lock SHA-256: c2373d52a4f2b51051a7fb2df55be28bd0d948bb296402ff8489dac2cd10d044
 Distinct locked crates: 330
   Linux x86-64 (x86_64-unknown-linux-gnu): 326
   Linux ARM64 (aarch64-unknown-linux-gnu): 326

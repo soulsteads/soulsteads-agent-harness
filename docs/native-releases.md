@@ -34,8 +34,13 @@ Home and session files.
 ## Maintainer handoff
 
 1. Review the four locked dependency graphs, the tracked
-   `THIRD-PARTY-NOTICES` and its fingerprint before tagging. Its hash ties
-   the review to `Cargo.toml` and `Cargo.lock`.
+   `THIRD-PARTY-NOTICES` and its fingerprint before tagging. Check that the
+   version and source hashes printed inside the bundle match `Cargo.toml`
+   and `Cargo.lock`, not just that the separate checksum file validates.
+   Verify required third-party notice bytes against the locked dependency
+   archives. If an exact notice is available only from upstream source,
+   preserve the attribution and resolve the archive discrepancy before
+   tagging or distributing native packages.
 2. Manually dispatch `native-release.yml` on main with the exact reviewed
    main SHA. Verify the four native jobs and the aggregated artifact named
    `verified-harness-<sha>-attempt-<n>`. A retry must run all four native
