@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.3.0 (pending)
+## 0.3.0
+
+This release adds full-screen terminal chat with guided model setup, foreground MCP task tracking, and a native model/tool loop that no longer depends on the Strands SDK.
 
 ### Added
 
@@ -25,7 +27,7 @@
 
 ### Upgrade
 
-- Once v0.3.0 packages are published, stop running Harness processes and back up the Harness home and session journal. Follow the [native release guide](docs/native-releases.md) to verify the download, then confirm `soulsteads-harness --version` reports `0.3.0`.
+- Before upgrading, stop running Harness processes and back up the Harness home and session journal. Download the package and `SHA256SUMS` from the same release, follow the [native release guide](docs/native-releases.md) to verify the download, then confirm `soulsteads-harness --version` reports `0.3.0`.
 
 ## 0.2.0
 
