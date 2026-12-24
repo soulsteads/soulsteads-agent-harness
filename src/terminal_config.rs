@@ -53,6 +53,7 @@ pub(crate) struct Wizard {
     draft: Option<Draft>,
     first_run: bool,
     create_parent: bool,
+    workspace: Option<PathBuf>,
 }
 
 struct Draft {
@@ -132,11 +133,12 @@ pub(crate) fn needs_setup(p: &ProviderConfig, override_model: Option<&str>) -> b
 }
 
 impl Wizard {
-    pub(crate) fn new(first_run: bool, create_parent: bool) -> Self {
+    pub(crate) fn new(first_run: bool, create_parent: bool, workspace: Option<PathBuf>) -> Self {
         Self {
             draft: None,
             first_run,
             create_parent,
+            workspace,
         }
     }
 
@@ -213,7 +215,13 @@ impl Wizard {
                 draft.key_set = true;
             }
             "save" if value.is_empty() => {
-                match draft.save(loaded, home, self.first_run, self.create_parent) {
+                match draft.save(
+                    loaded,
+                    home,
+                    self.first_run,
+                    self.create_parent,
+                    self.workspace.as_deref(),
+                ) {
                     Ok(path) => {
                         self.draft = None;
                         return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
@@ -256,6 +264,7 @@ impl Draft {
         home: &Path,
         first_run: bool,
         create_parent: bool,
+        workspace: Option<&Path>,
     ) -> Result<PathBuf, &'static str> {
         let (Some(base), Some(model)) = (&self.endpoint, &self.model) else {
             return Err("Set both endpoint and model before saving.");
@@ -337,7 +346,7 @@ impl Draft {
                 "The new profile does not pass config validation; nothing was saved."
             })?;
             checked.config_file = target.clone();
-            soulsteads_harness::check_command_authority(&checked, home, None).map_err(|_| {
+            crate::check_workspace_selection(&checked, home, workspace).map_err(|_| {
                 "The new profile conflicts with the existing command authority; nothing was saved."
             })?;
             private::rename_new(&parent, &temp, &target).map_err(|_| {
@@ -366,13 +375,13 @@ mod tests {
         let loaded = Config::load_for_home(&original, &home).unwrap();
         let mut wizard = Wizard::default();
         wizard.command("", &loaded, &home, None);
+        let mut synthetic_url = reqwest::Url::parse("https://example.invalid/v1").unwrap();
+        synthetic_url.set_username("fixture-user").unwrap();
+        synthetic_url
+            .set_password(Some("fixture-password"))
+            .unwrap();
         assert!(wizard
-            .command(
-                "endpoint https://user:password@example.invalid/v1",
-                &loaded,
-                &home,
-                None
-            )
+            .command(&format!("endpoint {synthetic_url}"), &loaded, &home, None)
             .contains("without credentials"));
         wizard.command("endpoint https://example.invalid/v1", &loaded, &home, None);
         wizard.command("model new-model", &loaded, &home, None);

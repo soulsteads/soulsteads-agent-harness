@@ -124,6 +124,37 @@ impl ChatInput {
         }
     }
 
+    pub(crate) fn poll_tui_startup_input(&mut self, cancel: &CancellationToken) -> io::Result<()> {
+        let Some(ui) = self.view.clone() else {
+            return Ok(());
+        };
+        let mut warned_full = false;
+        ui.drain_ready_input(|line| {
+            self.buffer_during_work(line, cancel, &mut warned_full);
+            !cancel.is_cancelled()
+        })
+    }
+
+    fn buffer_during_work(
+        &mut self,
+        line: String,
+        cancel: &CancellationToken,
+        warned_full: &mut bool,
+    ) {
+        if line.trim() == "/stop" {
+            self.notice("[cancelling the current turn]".into());
+            cancel.cancel();
+        } else if self.queued.len() < MAX_QUEUED_LINES {
+            self.queued.push_back(line);
+        } else if !*warned_full {
+            self.notice(
+                "[input queue full; additional lines are ignored this turn, but /stop still works]"
+                    .into(),
+            );
+            *warned_full = true;
+        }
+    }
+
     /// Only the exact local command is acted on during work. Other lines
     /// remain in order for subsequent turns up to the type-ahead limit.
     /// Continue reading control input even when the queue is full; reject
@@ -141,19 +172,7 @@ impl ChatInput {
                 output = &mut work => return output,
                 line = self.read_line(), if !self.eof => {
                     match line {
-                        Ok(Some(line)) if line.trim() == "/stop" => {
-                            self.notice("[cancelling the current turn]".into());
-                            cancel.cancel();
-                        }
-                        Ok(Some(line)) if self.queued.len() < MAX_QUEUED_LINES => {
-                            self.queued.push_back(line);
-                        }
-                        Ok(Some(_)) => {
-                            if !warned_full {
-                                self.notice("[input queue full; additional lines are ignored this turn, but /stop still works]".into());
-                                warned_full = true;
-                            }
-                        }
+                        Ok(Some(line)) => self.buffer_during_work(line, cancel, &mut warned_full),
                         Ok(None) => {}
                         Err(error) => {
                             self.notice(format!("[input] {}", crate::terminal_safe(&error.to_string(), false)));

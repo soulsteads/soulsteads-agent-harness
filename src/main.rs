@@ -2722,7 +2722,17 @@ fn apply_selection(
         }
         loaded.config.provider.model = Some(m.clone());
     }
-    let workspace = match &sel.workspace {
+    check_workspace_selection(loaded, home, sel.workspace.as_deref())
+}
+
+// Also used by the TUI wizard to validate the prospective profile without
+// changing what it grants or starting a runtime.
+fn check_workspace_selection(
+    loaded: &soulsteads_harness::config::Loaded,
+    home: &std::path::Path,
+    requested: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>, HarnessError> {
+    let workspace = match requested {
         Some(w) => {
             if loaded.config.grants.workspace.is_none() {
                 return Err(HarnessError::Config(
@@ -2910,7 +2920,8 @@ async fn chat(
         }
     });
     let mut ack: Vec<String> = vec![];
-    let mut config_wizard = terminal_config::Wizard::new(first_run, create_parent);
+    let mut config_wizard =
+        terminal_config::Wizard::new(first_run, create_parent, sel.workspace.clone());
     let needs_model_setup =
         terminal_config::needs_setup(&loaded.config.provider, sel.model.as_deref());
     // Opening a TUI, including configuration, is an inspect-only action.
@@ -3055,24 +3066,43 @@ async fn chat(
         Some(approver),
         &setup_cancel,
     );
-    let prepared = if let (Some(ui), Some(_)) = (&view, &session) {
+    let prepared = if let Some(ui) = &view {
         ui.notice("Starting the runtime on request…".into());
         input.during(prepare_work, &setup_cancel).await
     } else {
         prepare_work.await
     };
-    let terminating = ctl.lock().unwrap().terminating;
-    let (engine, host) = match (prepared, terminating) {
-        (Ok(x), None) => x,
-        (Ok((_, host)), Some(code)) => {
-            // Startup finished just as the signal arrived: shut down, no turn.
+    // Preparation can finish with a /stop already buffered in the terminal.
+    let input_error = if prepared.is_ok() && !setup_cancel.is_cancelled() {
+        input.poll_tui_startup_input(&setup_cancel).err()
+    } else {
+        None
+    };
+    // A startup /stop must discard the queued prompt even if MCP setup just
+    // completed. Preserve the signal-specific exit codes when a signal won.
+    let stop_code = ctl.lock().unwrap().terminating.or_else(|| {
+        setup_cancel
+            .is_cancelled()
+            .then_some(i32::from(exit_code(RunStatus::Cancelled)))
+    });
+    let (engine, host) = match (prepared, stop_code) {
+        (Ok(x), None) if input_error.is_none() => x,
+        (Ok((engine, host)), code) => {
+            // Drop the owners after bounded shutdown so any remaining process
+            // group guards run even if graceful shutdown timed out.
+            drop(engine);
             if let Some(h) = &host {
                 shutdown_bounded(h).await;
             }
+            drop(host);
             if let Some(ui) = &view {
                 ui.close();
             }
-            std::process::exit(code);
+            if let Some(code) = code {
+                std::process::exit(code);
+            }
+            let error = input_error.expect("startup input failed");
+            return fail(&HarnessError::Io(format!("terminal input: {error}")), false);
         }
         // A cancelled connect already shut down what it had started.
         (Err(_), Some(code)) => {
@@ -3408,9 +3438,12 @@ async fn chat(
     }
     // Owned shutdown on every exit path (end of input, /exit, SIGTERM,
     // Ctrl-C at the prompt), bounded so a stuck server cannot hold the exit.
+    // Drop both owners before a signal exit can bypass their destructors.
+    drop(engine);
     if let Some(h) = &host {
         shutdown_bounded(h).await;
     }
+    drop(host);
     if let Some(s) = &session {
         eprintln!("session: {s}");
     }

@@ -243,6 +243,8 @@ fn spawn_terminal_session(
     tui: bool,
     session: Option<&str>,
 ) -> Child {
+    use std::ffi::OsStr;
+    let args = session.map(|id| [OsStr::new("--session"), OsStr::new(id)]);
     spawn_terminal_optional_config(
         pty,
         Some(cfg),
@@ -250,7 +252,7 @@ fn spawn_terminal_session(
         terminal_stdin,
         terminal_stderr,
         tui,
-        session,
+        args.as_ref().map_or(&[], |args| args.as_slice()),
     )
 }
 
@@ -261,7 +263,7 @@ fn spawn_terminal_optional_config(
     terminal_stdin: bool,
     terminal_stderr: bool,
     tui: bool,
-    session: Option<&str>,
+    args: &[&std::ffi::OsStr],
 ) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
@@ -273,12 +275,10 @@ fn spawn_terminal_optional_config(
     c.arg("--home")
         .arg(home)
         .arg("chat")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(session) = session {
-        c.arg("--session").arg(session);
-    }
     if tui {
         c.arg("--tui").env("TERM", "xterm-256color");
         let size = libc::winsize {
@@ -1092,7 +1092,7 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     let srv = start(vec![ok(text_body("First profile works."))]).await;
     let home = d.path().join("new home's data");
     let pty = open_pty();
-    let child = spawn_terminal_optional_config(&pty, None, &home, true, true, true, None);
+    let child = spawn_terminal_optional_config(&pty, None, &home, true, true, true, &[]);
     assert!(pty.wait_for_rendered("First profile:", 10));
     assert!(!home.exists());
     pty.type_bytes(b"/config\r");
@@ -1117,7 +1117,7 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     // path without starting the provider or mutating the saved profile.
     let original = std::fs::read(&path).unwrap();
     let pty = open_pty();
-    let child = spawn_terminal_optional_config(&pty, None, &home, true, false, true, None);
+    let child = spawn_terminal_optional_config(&pty, None, &home, true, false, true, &[]);
     let (status, err) = finish(child, 10);
     assert_eq!(status, Some(2));
     let quote = |p: &std::path::Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
@@ -1154,4 +1154,151 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_config_save_uses_selected_workspace_without_changing_grants() {
+    use std::ffi::OsStr;
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Narrow profile works."))]).await;
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.tools = &["run_command"];
+    setup.extra_toml = "[commands]\nsandbox = 'none'\nallow = [['true']]";
+    let broad = setup.workspace();
+    let narrow = broad.join("narrow");
+    std::fs::create_dir(&narrow).unwrap();
+    let cfg = broad.join("original.toml");
+    let original = setup.toml();
+    std::fs::write(&cfg, &original).unwrap();
+    let home = setup.home();
+    let selected = [OsStr::new("--workspace"), narrow.as_os_str()];
+    let profiles = || {
+        std::fs::read_dir(&broad)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("llm-"))
+            .collect::<Vec<_>>()
+    };
+
+    for (args, expected) in [
+        (&[][..], "profile conflicts with"),
+        (selected.as_slice(), "LLM profile saved"),
+    ] {
+        let pty = open_pty();
+        let child = spawn_terminal_optional_config(&pty, Some(&cfg), &home, true, true, true, args);
+        assert!(pty.wait_for_rendered("Compose", 10));
+        pty.type_bytes(b"/config\r");
+        assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
+        pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
+        pty.type_bytes(b"/config model narrow-model\r/config key-env none\r/config save\r");
+        let observed = pty.wait_for_rendered(expected, 5);
+        pty.type_bytes(b"/exit\r");
+        assert_eq!(finish(child, 5).0, Some(0));
+        assert!(
+            observed,
+            "expected {expected} with workspace flags {args:?}"
+        );
+        if args.is_empty() {
+            assert!(profiles().is_empty());
+        }
+    }
+    assert!(srv.requests.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
+    let paths = profiles();
+    assert_eq!(paths.len(), 1);
+    let saved = soulsteads_harness::config::Config::load_for_home(&paths[0], &home).unwrap();
+    assert_eq!(
+        saved.config.grants.workspace.as_deref(),
+        Some(broad.as_path())
+    );
+    assert_eq!(saved.config.grants.tools, ["run_command"]);
+    let pty = open_pty();
+    let child =
+        spawn_terminal_optional_config(&pty, Some(&paths[0]), &home, true, true, true, &selected);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"Test the narrowed profile\r");
+    assert!(pty.wait_for_rendered("Narrow profile works.", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("\"model\":\"narrow-model\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_first_prompt_stop_cancels_pending_mcp_startup() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Unexpected model call"))]).await;
+    let mut setup = Setup::new(d.path(), &srv.url);
+    let marker = d.path().join("initializing");
+    let extra = format!(
+        "[[mcp_servers]]\nname = 'held'\ntransport = 'stdio'\ncommand = '/bin/sh'\nargs = {}\n",
+        serde_json::json!([
+            "-c",
+            "read -r line && printf '%s' \"$$\" > \"$1\" && read -r next",
+            "fixture",
+            marker
+        ])
+    );
+    setup.extra_toml = &extra;
+    let pty = open_pty();
+    let mut child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 10));
+    assert!(!marker.exists());
+    pty.type_bytes(b"First prompt should not run\r");
+    let started = Instant::now();
+    let pid: libc::pid_t = loop {
+        if let Ok(pid) = std::fs::read_to_string(&marker).unwrap_or_default().parse() {
+            break pid;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "MCP never received initialize"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    pty.type_bytes(b"/stop\r");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() >= Duration::from_secs(5) {
+            // Let the original cleanup path reap its fixture even on RED.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+            let _ = finish(child, 5);
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.is_some(), "/stop did not cancel MCP startup");
+    assert_eq!(status.unwrap().code(), Some(4));
+    // Match the chat signal lifecycle contract: no live connector remains.
+    // PID disappearance depends on when the OS reaps terminated children.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while common::live_group_members(pid) != 0 {
+        assert!(Instant::now() < deadline, "MCP group survived cancellation");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(srv.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_startup_admits_ready_stop_before_dispatching_first_prompt() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Unexpected model call"))]).await;
+    let setup = Setup::new(d.path(), &srv.url);
+    let cfg = setup.config_path();
+    let home = setup.home();
+    setup.seed("startup-resume", &[]);
+    for session in [None, Some("startup-resume")] {
+        let pty = open_pty();
+        let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, session);
+        assert!(pty.wait_for_rendered("Compose", 10));
+        // Setup without MCP is ready on its first poll. Both lines are already
+        // in the terminal input queue when the first Enter is processed.
+        pty.type_bytes(b"First prompt should not run\r/stop\r/exit\r");
+        assert_eq!(finish(child, 10).0, Some(4), "session: {session:?}");
+        assert!(srv.requests.lock().unwrap().is_empty());
+    }
 }

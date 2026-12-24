@@ -424,6 +424,56 @@ async fn sigterm_during_startup_also_cleans_up_an_already_connected_earlier_serv
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sigterm_kills_later_stdio_groups_when_graceful_shutdown_times_out() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![slow(text_body("late"), 30_000)]).await;
+    let pidfiles: Vec<_> = (0..4).map(|n| d.path().join(format!("{n}.pid"))).collect();
+    let toml = pidfiles
+        .iter()
+        .enumerate()
+        .map(|(n, path)| {
+            // After protocol stdin closes, the wrapper still refuses to exit.
+            mcp_toml(path)
+                .replace("name = \"t\"", &format!("name = \"stubborn{n}\""))
+                .replace("echo $$", "trap '' TERM; echo $$")
+        })
+        .collect::<String>();
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.extra_toml = &toml;
+    let child = spawn(&setup.config_path(), &setup.home(), b"turn one\n");
+    let groups: Vec<_> = pidfiles.iter().map(|path| read_pid(path)).collect();
+    let result = std::panic::catch_unwind(|| {
+        wait_requests(&srv, 1);
+        signal(&child, "-TERM");
+        let (code, err) = wait_exit(child, 16);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while groups.iter().copied().any(group_alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survivors: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|&pid| group_alive(pid))
+            .collect();
+        assert_eq!(code, Some(143), "{err}");
+        assert!(
+            err.contains("MCP shutdown did not finish within 10s"),
+            "{err}"
+        );
+        assert!(
+            survivors.is_empty(),
+            "live MCP groups after exit: {survivors:?}"
+        );
+    });
+    for group in groups {
+        reap_fixture_group(group);
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn slash_stop_cancels_only_current_turn_and_never_reaches_model_or_journal() {
     let d = tempfile::tempdir().unwrap();
     let (srv, started, _release) = start_with_response_gate(

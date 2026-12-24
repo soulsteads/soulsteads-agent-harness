@@ -297,6 +297,29 @@ impl View {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+    /// Process bounded, already-buffered input before admitting the first turn.
+    pub(crate) fn drain_ready_input(
+        &self,
+        mut submit: impl FnMut(String) -> bool,
+    ) -> io::Result<()> {
+        for _ in 0..256 {
+            if !event::poll(std::time::Duration::ZERO)? {
+                return Ok(());
+            }
+            if let Some(line) = self.tick()? {
+                if !submit(line) {
+                    return Ok(());
+                }
+            }
+        }
+        if event::poll(std::time::Duration::ZERO)? {
+            return Err(io::Error::other(
+                "terminal input limit reached before first dispatch",
+            ));
+        }
+        Ok(())
+    }
+
     fn tick(&self) -> io::Result<Option<String>> {
         let mut s = self.0.lock().unwrap();
         if s.dirty
