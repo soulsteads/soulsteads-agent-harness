@@ -17,7 +17,7 @@
 ## Connections and reference
 
 - [Neovim through ACP](EDITORS.md)
-- [Scoped local memory](MEMORY.md)
+- [Scoped local memory](SCOPED_LOCAL_MEMORY.md)
 - [Read pinned public documentation](PINNED_WEB.md)
 - [Protocols and integrations](PROTOCOLS.md)
 - [Work toward a Workboard epic](WORKBOARD-GOALS.md)

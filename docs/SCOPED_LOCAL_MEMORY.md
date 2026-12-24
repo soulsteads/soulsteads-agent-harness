@@ -64,21 +64,4 @@ recall payload from the journal; revoking cannot erase statements already
 made in the chat or recall bytes already delivered to a model. Stop an
 active run if you need it to stop using results immediately.
 
-## Automatic recall and retention: design, not enabled
-
-A separate `automatic_recall` opt-in could admit at most one bounded lookup
-per new user turn, through the same source/principal/workspace/recipient
-binding, with the same read-only approval floor. It should send a bounded
-literal query derived from the current user's explicitly tagged request, not
-from tool outputs, past conversations, credentials, or workspace files.
-No match, timeout, or revoked scope should leave normal execution unchanged.
-A request must not run automatically under an `ask` policy without a fresh
-human approval. The live injection should remain typed untrusted context and
-durably record only its outcome and source revision, never raw excerpts.
-
-Retention needs a distinct, default-off operator grant for a named write
-destination and retention window. If introduced, require separate user
-authorization for an exact proposed entry, attach principal/scope/source
-provenance, and provide deletion/revocation before enabling any writes.
-This implementation has no retention config or tool and never writes a
-memory entry.
+Harness does not automatically recall notes or write memory entries.

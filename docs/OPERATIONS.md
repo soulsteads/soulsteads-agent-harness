@@ -776,7 +776,7 @@ only. Check the reconnectable status for the eventual result; a request
 can race with completion and cannot undo an effect that already happened.
 There is no PID signaling, remote permission, or approval shortcut.
 
-See [Scoped local memory](MEMORY.md) for opt-in, read-only note recall.
+See [Scoped local memory](SCOPED_LOCAL_MEMORY.md) for opt-in, read-only note recall.
 
 For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
 

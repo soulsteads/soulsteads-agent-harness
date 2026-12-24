@@ -37,7 +37,6 @@ Run one agent for a quick question or give a larger job to a team. Harness recor
 
 ### Work directly in your terminal
 
-![Soulsteads Agent Harness full-screen terminal chat showing a reopened session, readable replies, expanded tool activity and the message composer](assets/harness-tui.png)
 
 Chat with your agent, follow its tool activity, and reopen an earlier session without starting new work. Expand individual turns to see which tools ran and whether they completed. Pick up the conversation from the same composer when you're ready.
 
