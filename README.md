@@ -4,7 +4,7 @@
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
-**Build a team of agents that can hand off work, review each other’s results, and pick up where they left off.**
+**Run a team of AI agents with independent roles, durable handoffs and reviewable results.**
 
 Run one agent for a quick question or give a larger job to a team. Harness records what the agents did so you can review their work, decide what to accept, and come back later without guessing what happened.
 
@@ -12,6 +12,10 @@ Run one agent for a quick question or give a larger job to a team. Harness recor
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
+
+Harness is a self-hosted agent runtime for developers and small teams building more than a single conversational assistant. Give workers and reviewers different instructions, models, workspaces and permissions. Start with one agent, then delegate a job through Agent-to-Agent (A2A) or a configured worker group when you need independent work. Durable session records help you inspect and resume work, rather than treating a new answer as proof of completion.
+
+*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). Harness works alone; Workboard is an optional shared goal and task layer.*
 
 ## What you can do with it
 
