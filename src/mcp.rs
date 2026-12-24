@@ -21,8 +21,8 @@ use crate::mcp_oauth::{
 };
 use crate::policy::{ApprovalDecision, ApprovalMode, Approver, Policy};
 use crate::tools::{Effect, Tool, ToolError, ToolOutput, ToolRegistry};
-use ::strands::tools::SchemaValidator;
 use async_trait::async_trait;
+use jsonschema::Validator as SchemaValidator;
 #[allow(deprecated)]
 use rmcp::model::ListRootsResult;
 use rmcp::model::{
@@ -2998,7 +2998,7 @@ impl McpTool {
             return Ok(None);
         };
         cache
-            .get_or_init(|| SchemaValidator::new(&self.schema).ok())
+            .get_or_init(|| jsonschema::validator_for(&self.schema).ok())
             .as_ref()
             .map(Some)
             .ok_or_else(|| {

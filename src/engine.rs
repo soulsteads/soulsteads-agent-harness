@@ -2535,19 +2535,19 @@ impl Engine {
             && self.provider.allows_interrupted_stream_retry();
         let mut stream_retry_available = stream_recovery;
 
-        use crate::provider::strands::Callback;
-        // Dispatch only callbacks initiated by Strands. The journaled round is
-        // retained for exact call IDs and skipped-result accounting, not to
-        // schedule model calls or execute tools.
-        let outcome = crate::provider::strands::drive(&granted, async |mut driver| {
-            let mut pending = None;
+        // The persisted provider response is the only source of a pending
+        // round. Execute its calls sequentially in provider order before making
+        // another provider request. Keep errors inside this async block so the
+        // same owned-work and follow-up cleanup runs on every exit.
+        let outcome: Result<_, HarnessError> = async {
+            let mut pending: Option<(Vec<ToolCall>, Vec<String>, usize)> = None;
             // Admission is pinned to the exact outbound definition subset per
             // request, not whichever selectors have run since its response.
             let mut offered = BTreeSet::new();
             let mut working_run = crate::provider::WorkingRun::new();
             let outcome = 'run: loop {
-                match driver.next().await? {
-                    Callback::Model => {
+                match pending.as_mut() {
+                    None => {
                         if let Some(s) = pre_check(&cancel, deadline) {
                             break 'run self.finish(
                                 &mut ctx,
@@ -3093,17 +3093,14 @@ impl Engine {
                                     &run_id, &resp, turns, used, &cancel, deadline,
                                 ).await? {
                                     StopFlow::Finish(o) => {
-                                        driver.finish_model(resp).await?;
                                         break 'run o;
                                     }
                                     StopFlow::Continue => {
-                                        driver.continue_after_stop(resp)?;
                                         continue 'run;
                                     }
                                 }
                             }
                             let Some(hook) = &self.before_stop else {
-                                driver.finish_model(resp.clone()).await?;
                                 break 'run self.finish(
                                     &mut ctx,
                                     &run_id,
@@ -3134,7 +3131,6 @@ impl Engine {
                                 .await?
                             {
                                 StopFlow::Finish(o) => {
-                                    driver.finish_model(resp).await?;
                                     break 'run o;
                                 }
                                 StopFlow::Continue => {
@@ -3145,22 +3141,17 @@ impl Engine {
                                     }) {
                                         reasoning.continue_after_check();
                                     }
-                                    driver.continue_after_stop(resp)?;
                                     continue 'run;
                                 }
                             }
                         }
-                        pending = Some((resp.tool_calls.clone(), attempt_ids, 0usize));
-                        driver.respond_model(resp)?;
+                        pending = Some((resp.tool_calls, attempt_ids, 0usize));
                     }
-                    Callback::Tool => {
-                        let (calls, attempt_ids, index) = pending.as_mut().ok_or_else(|| {
-                            HarnessError::Unsupported("Strands tool callback without an admitted round".into())
-                        })?;
+                    Some((calls, attempt_ids, index)) => {
                         let i = *index;
                         *index += 1;
                         let call = calls.get(i).ok_or_else(|| {
-                            HarnessError::Unsupported("Strands tool callback exceeds the admitted round".into())
+                            HarnessError::Unsupported("tool dispatch exceeds the admitted round".into())
                         })?;
                         let stop = if let Some(s) = pre_check(&cancel, deadline) {
                             Some((stop_status(s), stop_reason(s)))
@@ -3225,11 +3216,11 @@ impl Engine {
                                 None,
                             ).await?;
                         }
-                        let tool_result = match state.messages.last() {
-                            Some(Message::Tool { content, .. }) => content.clone(),
-                            _ => return Err(HarnessError::Unsupported("strands bridge protocol: Harness tool callback completed without a tool result".into())),
-                        };
-                        driver.tool_done(tool_result)?;
+                        // The next model request reconstructs its messages
+                        // from this journaled result, not a second projection.
+                        if !matches!(state.messages.last(), Some(Message::Tool { tool_call_id, .. }) if tool_call_id == &call.id) {
+                            return Err(HarnessError::Unsupported("tool dispatch completed without the admitted call result".into()));
+                        }
                         if i + 1 != calls.len() {
                             continue 'run;
                         }
@@ -3351,7 +3342,7 @@ impl Engine {
                 }
             };
             Ok(outcome)
-        }).await;
+        }.await;
         // Errors (including journal failures) also close owned work. Persistence
         // failure remains uncertainty; cleanup never refunds reservations.
         let cleanup = delegation::close_child(&mut ctx).await;
@@ -3366,7 +3357,7 @@ impl Engine {
         cleanup?;
         job_cleanup?;
         inbox_cleanup?;
-        outcome?
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]

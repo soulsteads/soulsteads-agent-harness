@@ -100,6 +100,66 @@ async fn tool_loop_writes_file_and_journals_attempt_before_result() {
 }
 
 #[tokio::test]
+async fn native_round_preserves_order_and_exact_results_before_next_request() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[
+            (
+                "first",
+                "write_file",
+                r#"{"path":"ordered.txt","content":"ordered fixture"}"#,
+            ),
+            ("denied", "unregistered_fixture", "{}"),
+            ("invalid", "write_file", "{not json"),
+            ("last", "read_file", r#"{"path":"ordered.txt"}"#),
+        ])),
+        ok(text_body("done")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    let (e, _) = s.engine();
+    let o = run(&e, "exercise one ordered fixture round", None)
+        .await
+        .unwrap();
+    assert_eq!(o.status, RunStatus::Completed);
+    assert_eq!(o.turns, 2);
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let next: Value = serde_json::from_str(&requests[1]).unwrap();
+    let results: Vec<_> = next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    let ids: Vec<_> = results
+        .iter()
+        .map(|m| m["tool_call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["first", "denied", "invalid", "last"]);
+    assert!(results[0]["content"].as_str().unwrap().contains("wrote"));
+    assert!(results[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("not valid JSON"));
+    assert!(results[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ordered fixture"));
+    let entries = journal(&s.home(), "tester", &o.session_id);
+    let actual: Vec<_> = entries
+        .iter()
+        .filter(|r| r["kind"] == "tool_result")
+        .collect();
+    assert_eq!(actual.len(), 4);
+    assert_eq!(actual[1]["status"], "denied");
+    assert_eq!(actual[2]["status"], "error");
+    for (wire, recorded) in results.iter().zip(actual) {
+        assert_eq!(wire["tool_call_id"], recorded["call_id"]);
+    }
+}
+
+#[tokio::test]
 async fn text_claiming_a_tool_ran_is_not_an_action() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body(

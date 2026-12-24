@@ -1,8 +1,7 @@
 //! TLS crypto provider selection.
 //!
 //! Harness HTTP clients explicitly select `rustls/ring` before construction.
-//! Strands also enables AWS-LC through reqwest's additive Cargo features;
-//! reqwest honors the process default before falling back to its own provider.
+//! Reqwest honors the process default before falling back to its own provider.
 //! An embedding application can install a different process default first.
 
 use std::sync::Once;

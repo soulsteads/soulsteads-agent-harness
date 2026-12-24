@@ -2,7 +2,6 @@
 
 mod openai;
 mod responses;
-pub(crate) mod strands;
 
 pub(crate) use openai::endpoint_hash;
 pub use openai::{OfflineIdentity, OpenAiCompat};

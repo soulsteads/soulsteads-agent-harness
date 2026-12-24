@@ -12,6 +12,7 @@
 
 ### Changed
 
+- Use a native sequential model/tool loop instead of the Strands SDK, preserving the session journal, admissions, limits, and recovery. Deferred MCP input validation retains the same pinned JSON Schema implementation. The locked native dependency graph no longer includes AWS-LC.
 - Workboard-backed A2A tasks verify delivery before reporting completion. This applies when Workboard delivery is configured, not to every A2A task.
 - The [first-run guide](docs/START-HERE.md) starts with an installed CLI and real workspace, then walks through a first task and how to inspect or resume its retained session. The product-owned Bash installer verifies the published download.
 - Native isolation documentation records the scope and evidence from the four-platform v0.2.0 qualification, including the differences between Linux and macOS.
