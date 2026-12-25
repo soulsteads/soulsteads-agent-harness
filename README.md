@@ -8,9 +8,7 @@
 
 Self-hosted Harness runs agents with separate roles, models and permissions. Let one agent make a change and another independently review it; keep their task history so you can inspect the results and resume work later. Start with a single agent, then add teammates when a job needs another set of eyes.
 
-![Soulsteads Agent Harness full-screen terminal chat showing a reopened session, readable replies, expanded tool activity and the message composer](assets/harness-tui.png)
-
-*Shown: a recorded release-checklist session using the native terminal UI with an example model. The full-screen UI is in the v0.3.0 source.* [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
+The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
 
 [Build a team](#build-a-team-with-a2a) · [Install Harness](#install-from-source) · [Run your first task](#run-a-read-only-task) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
 
@@ -41,7 +39,7 @@ Self-hosted Harness runs agents with separate roles, models and permissions. Let
 
 ### Work directly in your terminal
 
-In the source-preview terminal UI shown above, expand individual turns to see which tools ran and whether they completed. Reopen an earlier session and continue from the same composer.
+In the source-preview terminal UI, expand individual turns to see which tools ran and whether they completed. Reopen an earlier session and continue from the same composer.
 
 **Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
 
