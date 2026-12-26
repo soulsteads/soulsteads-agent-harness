@@ -1,12 +1,21 @@
 # Checkpoint continuity: one local-model pilot
 
-The fixture compares an unchanged session history with two explicit,
-real-model checkpoints. The initial journal is seeded through the actual
-CLI with a scripted provider, then copied. Both arms get the same latest
-correction, exact evidence tools, output policy, and per-run limits. A third
-checkpoint in the checkpoint arm is held at the transport and its owner is
-killed. A fresh CLI process runs the final task. Neither arm contacts an
-external model or runs generated code.
+This is a recorded experiment, not a feature guarantee for every provider
+or workload. It asks whether a local model can retain a correction and exact
+older evidence after checkpoint creation and owner loss. Keep the recorded
+build, model, limits and outcomes together when interpreting the results.
+
+## Controlled comparison
+
+1. Seed the journal through the actual CLI with a scripted provider, then
+   copy it into two disposable arms.
+2. Compare unchanged history with two explicit, real-model checkpoints.
+   Both arms use the same correction, exact evidence tools, output policy,
+   and per-run limits.
+3. Hold a third checkpoint in the checkpoint arm at the transport and kill
+   its owner. Start a fresh CLI process for the final task.
+
+Neither arm contacts an external model or runs generated code.
 
 Recorded with main `d1751abfb3c301ec539f807ad28710ab11b0c326`, a staged
 Linux x86-64 debug CLI, and Qwen2.5-1.5B-Instruct Q4_K_M in llama.cpp b13411:

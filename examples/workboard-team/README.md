@@ -12,6 +12,19 @@ the lead’s [durable goal](../../docs/WORKBOARD-GOALS.md) and same-session
 recovery. This example uses separate assignments, with no embedded delegation,
 persistent process, automatic approval, or new Workboard interface.
 
+## The team workflow
+
+| Who | Responsibility | Recorded handoff |
+| --- | --- | --- |
+| Implementation worker | Produce only its assigned implementation artifact | Exact pending submission receipt |
+| Testing worker | Produce separate expected values or test evidence | Its own exact pending receipt |
+| Independent reviewer | Review each current child before the lead stages the contribution, then evaluate the parent | Revision-specific Workboard decisions |
+| Lead | Read approved child receipts and submit its own current artifact under the durable goal | Parent submission and approved evidence |
+
+The helper stages and checks bytes; the independent reviewer still owns
+the evaluator and decisions. No one shares a session, workspace or tool
+credential.
+
 ## Set up a disposable job
 
 1. Use Python 3.9 or later on a Unix system with ordinary file permissions and
@@ -41,6 +54,8 @@ operator-controlled directories. Use a separately authorized artifact
 transport for private or larger artifacts.
 
 ## Publish, stage, and review
+
+### 1. Run the workers and publish the receipts
 
 Launch each worker with a separate Harness profile and state home. Ask it to
 claim its specific ready issue using Workboard, produce only the configured
@@ -75,6 +90,8 @@ save_receipt implementation-receipt.json publish implementation --revision 3 &&
     save_receipt testing-receipt.json publish testing --revision 3
 ```
 
+### 2. Independently review children and stage the lead's file
+
 A `published_pending_review` receipt identifies the owning Workboard submission.
 Complete both receipt saves before reviewing either child. The helper can
 recover a publication receipt only while that exact submission remains pending.
@@ -88,6 +105,8 @@ python3 "$TEAM_TOOL" --plan plan.json stage \
   --implementation-receipt implementation-receipt.json \
   --testing-receipt testing-receipt.json
 ```
+
+### 3. Run the lead and check its current submission
 
 Start the lead with its normal Harness Workboard goal config and a file grant
 for its own workspace. Configure the lead’s artifact manifest to cover the
@@ -123,6 +142,8 @@ Use the reviewer account to request changes or approve that exact submission
 in Workboard. The child checks and the parent decision are separate operations.
 Coordinate board writers and stop for reconciliation if the inputs can change
 between them.
+
+### 4. Reconcile a rejection before making a correction
 
 After a rejection, the lead reads the owning epic and confirms that the
 rejection still applies to its exact current submission and assignment. Using

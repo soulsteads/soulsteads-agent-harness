@@ -2,6 +2,20 @@
 
 [Back to Agent Harness](../README.md) · [All guides](guide.md)
 
+Start with the published v0.3.0 CLI, connect it to a model you already use,
+and let it read one file from a workspace you choose. You will finish with
+a saved session you can reopen. Harness does not install a model, create
+a provider account, or need a background service.
+
+| I want to... | Go to |
+| --- | --- |
+| Install the ready-to-run CLI | [Install a release](#install-a-release) |
+| Connect a model and choose a workspace | [Set up your workspace](#set-up-your-workspace) |
+| Send a first prompt | [Run a read-only task](#run-a-read-only-task) |
+| Use a full-screen chat and guided setup | [Try the full-screen terminal UI](#try-the-full-screen-terminal-ui) |
+| Continue after closing the terminal | [Inspect and recover](#inspect-and-recover) |
+| Build a reviewed source revision | [Install from source](#install-from-source) |
+
 ## Install a release
 
 On a supported Linux or macOS machine, run the Agent Harness Bash installer.
@@ -11,8 +25,16 @@ It verifies and installs only the published Harness CLI:
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
 ```
 
-If it prints an `export PATH` command, run that in your terminal, then check
-`soulsteads-harness --version`. Alternatively, install from a
+The current script is pinned to v0.3.0 and defaults to
+`$HOME/.soulsteads/bin/soulsteads-harness`. Run it as your normal user, not
+with sudo. If it prints an `export PATH` command, run that in your terminal.
+
+```sh
+soulsteads-harness --version
+```
+
+Expect version `0.3.0`. If your shell cannot find the command, check the PATH
+message from the installer. Alternatively, install from a
 [native archive or Debian package](native-releases.md). No background service
 is needed. To install a version other than the Bash installer's pin, use the
 packages on that version's release page once it is published.
@@ -33,7 +55,16 @@ harness_home="${XDG_DATA_HOME:-$HOME/.local/share}/soulsteads-harness"
 (umask 077; mkdir -p "$config_dir" "$harness_home")
 ```
 
-For an explicitly configured system installation, place the profile under\n`/etc/soulsteads/harness/` and specify a separate private persistent session\ndirectory (for example `/var/lib/soulsteads/harness/`) with `--home`. The\nadministrator must prepare appropriate ownership and permissions for the\naccount that invokes Harness. Debian installs the CLI only; it does not\nprovision or launch a service. Select the paths explicitly using `--config`\nand `--home`; the published v0.3.0 TUI first-profile behavior remains unchanged.\nExisting files are left untouched.\n\nUse your editor to create `agent.toml` in the config directory. If the file
+For an explicitly configured system installation, place the profile under
+`/etc/soulsteads/harness/` and specify a separate private persistent session
+directory (for example `/var/lib/soulsteads/harness/`) with `--home`. The
+administrator must prepare appropriate ownership and permissions for the
+account that invokes Harness. Debian installs the CLI only; it does not
+provision or launch a service. Select the paths explicitly using `--config`
+and `--home`; the published v0.3.0 TUI first-profile behavior remains unchanged.
+Existing files are left untouched.
+
+Use your editor to create `agent.toml` in the config directory. If the file
 already exists, keep your settings and review them instead of replacing it.
 Replace the model ID and the absolute workspace path with your own:
 
@@ -83,11 +114,25 @@ before granting additional tools.
 The full-screen UI ships in the published [v0.3.0 packages](native-releases.md).
 On v0.2.0, use plain `chat`; it does not support `--tui`.
 
-Use `chat --tui` in a terminal to get the conversation above a fixed multiline
-composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
-activity, and Page Up or Page Down to scroll. The timeline shows tool names and
-status, not their output. Approval prompts show complete arguments and ask
-for a fresh, one-time decision. Plain chat and piped use do not require `--tui`.
+With the configuration and session data directory from the earlier steps,
+launch:
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" chat --tui
+```
+
+The conversation appears above a fixed multiline composer.
+
+| Key | Action |
+| --- | --- |
+| Enter | Send the prompt |
+| Alt+Enter | Add a newline |
+| F2 | Expand tool activity |
+| Page Up / Page Down | Scroll the conversation |
+
+The timeline shows tool names and status, not their output. Approval prompts
+show complete arguments and ask for a fresh, one-time decision. Plain chat and
+piped use do not require `--tui`.
 
 Reopen a saved session with `chat --tui --session SESSION`. The UI shows
 recent recorded turns and tool activity before starting a model or MCP
@@ -155,12 +200,17 @@ soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
   run --session "$session" 'Continue from the recorded evidence and check the current files.'
 ```
 
-Ctrl-C cancels an active run. Completed edits stay on disk. If inspection
-reports an interrupted attempt with unknown effects, check the actual state
-before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
-uncertainty and allows continuation without replaying the attempt. See
-[recovery and operator limits](../docs/OPERATIONS.md#recovery) before resuming a
-mutating task or responding to a journal error.
+Ctrl-C cancels an active run. Completed edits stay on disk. Before continuing,
+use the session inspection to decide what is safe:
+
+| What you see | Next step |
+| --- | --- |
+| The earlier turn ended normally | Continue the same session with the command above. |
+| An interrupted attempt has unknown effects | Check the actual files or external state before using `--ack-interrupted ATTEMPT_ID`. |
+| A journal error or uncertain mutating task | Stop and read [recovery and operator limits](../docs/OPERATIONS.md#recovery) first. |
+
+The acknowledgement records uncertainty and allows continuation without
+replaying the attempt. It is not evidence that the earlier action succeeded.
 
 To start a new conversation from an earlier turn without rerunning tools or
 rewinding files, see [Fork a conversation](../docs/conversation-forks.md).

@@ -2,6 +2,11 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+This is an evidence index for particular recorded fixtures and local-model
+runs. It is not a blanket claim that every combination of editor, model,
+platform and recovery path has been validated. Read the observed result and
+limit together, then use the matching guide for your intended candidate.
+
 ## Installed Linux with real local models
 
 Two distinct local Chat Completions models each ran one synthetic CLI restart

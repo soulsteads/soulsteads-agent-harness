@@ -18,7 +18,14 @@ If you’re not sure where to start, open an [issue](https://github.com/soulstea
 
 For recovery changes, say what was recorded or verified and what stayed unknown. A model saying it finished is not proof that a file changed or a task passed.
 
-For a bug report, include the version or commit, the steps to reproduce, and what you expected instead. Use disposable data. Don’t post access tokens, private logs, or security-sensitive reproductions in a public issue; ask a maintainer how to share them privately.
+For a bug report or a PR that fixes behavior, include:
+
+- The exact version or commit and platform you tested.
+- The smallest reproducible steps using disposable data.
+- The actual result and the expected result.
+- Which checks you ran and any relevant limits on the evidence.
+
+Don’t post access tokens, private logs, or security-sensitive reproductions in a public issue; ask a maintainer how to share them privately.
 
 ## Check your change locally
 

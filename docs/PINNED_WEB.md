@@ -2,6 +2,12 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+**Before starting:** choose the public documentation sources this agent is
+allowed to consult, pin each to a revision, and keep the helper and catalog
+under operator control. The goal is a cited answer you can verify against the
+same pinned text. The optional helper is not a general browser or an
+authorization step for arbitrary network access.
+
 `extras/pinned_web.py` is an optional stdio MCP peer for Linux with Python 3.10 or later and a system CA store. It uses the Python standard library. Copy the helper from the source archive to an operator-controlled path. A harness config without this MCP server makes no requests through it.
 
 Create a JSON catalog at an operator-controlled path. Keep the helper and catalog outside the agent's writable workspace. Use short source IDs whose names help the model choose relevant documentation. For example:

@@ -2,6 +2,8 @@
 
 ## 0.3.0
 
+[Published release and downloads](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0) · [First-run walkthrough](docs/START-HERE.md)
+
 This release adds full-screen terminal chat with guided model setup, foreground MCP task tracking, and a native model/tool loop that no longer depends on the Strands SDK.
 
 ### Added
@@ -30,6 +32,8 @@ This release adds full-screen terminal chat with guided model setup, foreground 
 - Before upgrading, stop running Harness processes and back up the Harness home and session journal. Download the package and `SHA256SUMS` from the same release, follow the [native release guide](docs/native-releases.md) to verify the download, then confirm `soulsteads-harness --version` reports `0.3.0`.
 
 ## 0.2.0
+
+[Published release](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.2.0)
 
 - Native packages are prepared for Linux amd64 and ARM64 and macOS Intel and Apple Silicon. Linux also has Debian packages. Each package includes the reviewed notice bundle.
 - Run and resume local sessions, inspect recorded tool use and recover interrupted runs from the session journal.

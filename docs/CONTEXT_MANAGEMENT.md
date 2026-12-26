@@ -1,5 +1,10 @@
 # Context management for long-running work
 
+This page records the design and measurement method for context
+management. It is for people evaluating a context policy, not for treating
+the offline estimate as an exact token count. The operational controls are
+described in [Context, checkpoints and usage](OPERATIONS.md#context-checkpoints-and-usage).
+
 Harness should keep the working context small without losing information it
 will need later. Optimize for correct task completion and recovery first, then
 compare tokens, cache reuse, latency, and cost.

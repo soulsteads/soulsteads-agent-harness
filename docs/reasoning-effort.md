@@ -1,9 +1,16 @@
 # Working-model reasoning effort
 
+If your working endpoint explicitly supports reasoning effort, you can
+choose a fixed level or a bounded adaptive escalation. This setting changes
+requests to the configured model; it is not automatic model selection or an
+increase to the run's authorization and resource limits.
+
 Reasoning effort is opt-in and applies to the configured **OpenAI-compatible
 Chat Completions** working model. Leave out `[provider.reasoning]` to preserve
 the existing request shape. This option does not change the endpoint, model,
 session identity, tool grants, or authorization prompts.
+
+## Fixed effort
 
 Use the **exact configured model name or alias** and declare only levels that
 its endpoint supports. The harness supports `low`, `medium`, and `high` as
@@ -25,6 +32,8 @@ including checker and compaction calls. Those calls still omit the
 `extra_body.reasoning_effort`, `reasoning`, `max_tokens`,
 `max_completion_tokens`, or `n` conflicts fail before a request. Remove
 conflicting extras; use `provider.max_tokens` and existing limits for bounds.
+
+## Adaptive effort
 
 To opt into adaptive mode, use:
 
@@ -51,6 +60,8 @@ Blocked decisions, tool denials, provider refusals, canceled work, and history
 from prior runs do not request extra effort. An interrupted stream is not
 retried when typed effort is configured, because that could send the same
 escalation without knowing whether the original request was billed.
+
+## Check the actual request
 
 On working-model dispatch the JSON event exposes `requested_reasoning_effort`
 and `reasoning_effort_reason` when configured. These report what the harness

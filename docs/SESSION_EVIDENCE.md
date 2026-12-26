@@ -2,6 +2,12 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Choose session evidence when a model needs to reread a specific fact or
+recorded tool result from its current journal. It is not a search over
+everyone's conversations. Grant only the two read-only tools deliberately;
+a referenced record is evidence of what the journal contains, not approval to
+repeat a historical action.
+
 Opt in with `grants.tools = ["session_search", "session_read"]` (alongside any
 other deliberately granted tools). Existing workspace configuration is still
 required. Both are read-only native tools, bound per admitted Engine run, usable

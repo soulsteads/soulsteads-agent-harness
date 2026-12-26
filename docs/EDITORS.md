@@ -2,6 +2,12 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+**You need:** an installed Harness and valid private configuration, a
+working model endpoint, and the tested Neovim/CodeCompanion versions below.
+The editor starts a local ACP subprocess. The first success is seeing an agent
+reply in the editor, not merely loading the plugin. No network ACP listener
+or background service is required.
+
 This is opt-in. Installing Harness does not change your Neovim configuration.
 CodeCompanion starts Harness over ACP when you open its chat; no background
 service or network bridge is needed.

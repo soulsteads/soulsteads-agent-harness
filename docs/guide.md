@@ -1,24 +1,55 @@
 # Agent Harness guides
 
-**[Agent Harness](../README.md)**  /  [Start here](../README.md#install-from-source)
+**[Agent Harness](../README.md)** / [First-run walkthrough](START-HERE.md)
+
+Choose the guide that matches what you want to accomplish. Most daily tasks
+start with the installed CLI and a private agent configuration. Protocol
+and developer guides are separate from published-release qualification.
 
 ## Run and inspect a session
 
-- [Operator guide](OPERATIONS.md)
-- [Bounded current-session evidence](SESSION_EVIDENCE.md)
-- [Read-only lifecycle consumers](LIFECYCLE.md)
-- [Owned child tasks](DELEGATION.md)
+| I want to... | Guide |
+| --- | --- |
+| Install Harness and send my first prompt | [Build and run Agent Harness](START-HERE.md) |
+| Set permissions, troubleshoot or recover after an interruption | [Operator guide](OPERATIONS.md) |
+| Start an alternate conversation without rewinding files | [Fork a conversation](conversation-forks.md) |
+| Recall exact recorded session evidence | [Bounded current-session evidence](SESSION_EVIDENCE.md) |
+| Observe an exact run from another program | [Read-only lifecycle consumers](LIFECYCLE.md) |
+| Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |
+| Work toward an independently reviewed epic | [Work toward a Workboard epic](WORKBOARD-GOALS.md) |
+| Check one file against an independently approved digest | [Verify one local artifact](LOCAL-GOALS.md) |
 
 ## Architecture and verification
 
-- [Architecture](ARCHITECTURE.md)
-- [Recorded qualification and preview limits](QUALIFICATION.md)
+| I want to understand... | Guide |
+| --- | --- |
+| How CLI, ACP and model/tool execution share the same engine | [Architecture](ARCHITECTURE.md) |
+| Where tool and command isolation applies | [Command and tool isolation](COMMAND_ISOLATION.md) |
+| What the recorded tests actually proved, and what was not qualified | [Recorded qualification and preview limits](QUALIFICATION.md) |
+| Context budgets, checkpoints and measurement | [Context management](CONTEXT_MANAGEMENT.md) |
+| Historical checkpoint continuity pilot | [Checkpoint continuity](CHECKPOINT-CONTINUITY-PILOT.md) |
+| Replanning with equal model budgets | [H5 replanning qualification](H5-REPLANNING.md) |
+| Archive-to-archive journal continuity fixture | [Check session continuity between Linux archives](ARCHIVE-UPGRADE-TEST.md) |
+| Independent foreground Workboard review fixture | [Qualify a foreground Workboard goal](FOREGROUND-GOAL-QUALIFICATION.md) |
 
 ## Connections and reference
 
-- [Neovim through ACP](EDITORS.md)
-- [Scoped local memory](SCOPED_LOCAL_MEMORY.md)
-- [Read pinned public documentation](PINNED_WEB.md)
-- [Protocols and integrations](PROTOCOLS.md)
-- [Work toward a Workboard epic](WORKBOARD-GOALS.md)
-- [Fork a conversation](conversation-forks.md)
+| I want to connect or configure... | Guide |
+| --- | --- |
+| Neovim with CodeCompanion | [Neovim through ACP](EDITORS.md) |
+| ACP, MCP, A2A, providers, plugins or Agent Skills | [Protocols and integrations](PROTOCOLS.md) |
+| A curated local project-memory source | [Scoped local memory](SCOPED_LOCAL_MEMORY.md) |
+| Pinned public documents and verifiable citations | [Read pinned public documentation](PINNED_WEB.md) |
+| Supported working-model reasoning effort | [Working-model reasoning effort](reasoning-effort.md) |
+
+## Install or qualify a release
+
+- [Native release packages and checksum verification](native-releases.md)
+- [Source build instructions](../README.md#install-from-source)
+- [Contributing and local checks](../CONTRIBUTING.md)
+- [Security reporting](../SECURITY.md)
+
+The qualification guides describe specific recorded builds or fixtures. Use
+the first-run and native-release guides for the published v0.3.0 path; do not
+treat experimental or source-only capabilities as fully deployed just because
+they are documented.

@@ -1,5 +1,11 @@
 # Verify one local artifact
 
+**Before starting:** pick one existing regular file under the workspace
+root and an independently produced, trusted reference digest. This route is
+useful for deterministic artifacts; it is not a general-purpose test runner
+or semantic correctness check. The steps below show how to configure it and
+how to verify again after an interruption without reopening completed work.
+
 A local artifact goal lets Harness finish only when a workspace file matches
 bytes you approved independently. It does not need Workboard, a Soulsteads
 Agent Home installation, or a background worker. The model cannot submit
@@ -24,6 +30,8 @@ its own passing test or change the expected digest through a tool.
    ```sh
    soulsteads-harness --config agent.toml run --session SESSION_ID --resume-goal
    ```
+
+## Interpret the verification result
 
 A matching file completes readback without a model request. A previously
 verified artifact can be checked again after the original work deadline. This

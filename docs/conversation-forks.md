@@ -2,6 +2,10 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Choose a fork to try a different conversational approach from an existing
+record while retaining the parent session. This creates another session ID;
+it does not undo prior tool effects or rewind the worktree.
+
 Use the same agent configuration and workspace selection as the original
 session. A fork gets a new session ID. Continue it as you would any session:
 
@@ -17,6 +21,8 @@ assistant answer, completed tool group, run end, or completed checkpoint).
 To branch before a tool round, select the preceding admitted message, not the
 tool attempt record. A validated completed checkpoint contributes its marked
 untrusted summary, retained user anchors, and tail to the new session.
+
+## What carries over
 
 The fork does not run a model, replay tools, restore files, or carry historical
 approvals, job handles, usage charges, or workboard state into the new session.

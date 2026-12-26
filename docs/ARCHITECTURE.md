@@ -2,6 +2,12 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Read this when deciding where an integration or policy change should live.
+The important distinction is between entry points, the shared execution
+engine, and the durable record. This guide describes component ownership;
+for operator commands and current release setup use [Operations](OPERATIONS.md)
+and [Start here](START-HERE.md).
+
 Soulsteads Harness is a standalone, local agent runner. It accepts work from a
 CLI, an editor-facing ACP connection, or the bounded A2A surface, but those
 are entry points rather than separate agents. Each admitted turn reaches the

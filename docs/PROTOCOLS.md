@@ -2,7 +2,25 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Harness has several ways to receive a task or request a capability. Choose
+one that matches your host rather than wiring every protocol at once.
+
+| Boundary | When to use it |
+| --- | --- |
+| [Model providers](#model-providers) | Send work to your configured Chat Completions or supported Responses endpoint. |
+| [ACP editor agent](#acp-editor-agent) | Run Harness from an editor or another ACP host. |
+| [MCP client](#mcp-client) | Grant selected tools from a configured, trusted MCP server. |
+| [Independent A2A peers](#independent-a2a-peers) | Ask a separately configured peer for a bounded task and reconcile its recorded receipt. |
+| [Installable MCP plugins](#installable-mcp-plugins) / [Agent Skills](#agent-skills) | Set up explicitly chosen capabilities or instructions. |
+
+A protocol connection does not grant unrestricted authority. Model, tool and
+workspace policy still belongs to the selected agent; optional and preview
+features have their own limits below. For terminal setup, start with the
+[first-run guide](START-HERE.md).
+
 ## Model providers
+
+### Chat Completions (default)
 
 Chat Completions is the default. Set the provider base URL and model explicitly.
 Streaming is opt-in and uses the Chat Completions SSE format. For inline PNG,
@@ -14,6 +32,8 @@ Chat Completions waits for a validated SSE terminal outcome before displaying
 text. When the provider reports a refusal or a content filter, the run fails
 without publishing its answer or dispatching its tool calls. This also
 applies to before-stop checks; reported usage is still counted.
+
+### Responses API (opt in)
 
 Opt in to the Responses adapter with `provider.kind = "openai-responses"` and
 an `api_key_env` reference. Configure an HTTPS base URL or literal HTTP
@@ -56,25 +76,28 @@ The default transport is ACP v1 stdio. Standard output carries protocol frames.
 [A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
 also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 
-- `session/new` and `session/prompt` use the configured workspace and grants.
-  Each connection has a session slot limit and each session admits one
-  active prompt. Tool progress and approvals use ACP updates and requests.
-- `session/list` gives read-only inventory in session ID order, 50 entries
-  per page. Continue with `nextCursor` in the same agent, canonical home and
-  canonical cwd filter. Unreadable, corrupt, torn or live-writer journals are
-  omitted. Inventory neither repairs state nor claims that a session will load.
-- `session/load` attaches and replays historical updates. `session/resume`
-  attaches with the same admission and slots without historical updates.
-  The next prompt uses the same journal context and normal identity and
-  unknown-effect checks. Resolve interrupted effects through the CLI.
-- `session/cancel` cancels the local wait and owned turn cleanup. This does
-  not promise remote cancellation or rollback of an already started effect.
-- Client-supplied `mcpServers` are denied by default on stdio. With
-  `[acp] client_mcp_servers = "allow"`, only absolute stdio commands are
-  admitted, up to eight. Every supplied server can run with your OS
-  privileges, and each of its tools requires approval. Its configuration
-  is pinned when the session is loaded or resumed. Only enable this for
-  trusted clients and servers.
+### Session operations
+
+| Request | What it does |
+| --- | --- |
+| `session/new` and `session/prompt` | Use the configured workspace and grants. Each connection has a session slot limit, and each session admits one active prompt. Tool progress and approvals use ACP updates and requests. |
+| `session/list` | Read-only inventory in session ID order, 50 entries per page. Continue with `nextCursor` in the same agent, canonical home and canonical cwd filter. Unreadable, corrupt, torn or live-writer journals are omitted. Inventory neither repairs state nor claims that a session will load. |
+| `session/load` | Attach and replay historical updates. |
+| `session/resume` | Attach with the same admission and slots, without historical updates. |
+| `session/cancel` | Cancel the local wait and owned turn cleanup. This does not promise remote cancellation or rollback of an already started effect. |
+
+After loading or resuming, the next prompt uses the same journal context and
+normal identity and unknown-effect checks. Resolve interrupted effects
+through the CLI.
+
+### Client-supplied MCP (trusted stdio clients only)
+
+Client-supplied `mcpServers` are denied by default on stdio. With
+`[acp] client_mcp_servers = "allow"`, only absolute stdio commands are
+admitted, up to eight. Every supplied server can run with your OS privileges,
+and each of its tools requires approval. Its configuration is pinned when
+the session is loaded or resumed. Only enable this for trusted clients
+and servers.
 
 ### ACP over WebSocket
 
@@ -98,6 +121,8 @@ The client handles ordinary ACP updates,
 server-initiated permission requests and prompt responses on that same
 socket. The server uses WebSocket ping/pong and closes stalled peers. The
 listener caps concurrent connections, outstanding requests and queued output.
+
+#### Reconnect to an existing session
 
 Send the exact canonical directory configured in `grants.workspace` as
 `cwd` in session requests. An omitted `session/list` filter still uses that
@@ -688,7 +713,7 @@ approval. Bundled scripts are never executed by skill activation.
 These supported paths are narrower than full protocol conformance. Check the
 source tests for specific compatibility and limits.
 
-### A2A task list pagination
+## A2A task list pagination
 
 `ListTasks` orders tasks by latest status timestamp, newest first. With equal
 timestamps, newest admissions come first. `statusTimestampAfter` is inclusive

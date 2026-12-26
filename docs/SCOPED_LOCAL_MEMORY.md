@@ -2,6 +2,11 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Use scoped local memory when a single agent needs to read a small,
+curated set of existing project notes. It is an explicit per-agent, read-only
+capability. You decide which file and scope to expose; the agent does not
+automatically discover other notes or write back into the source.
+
 By default, Harness does not read or write a memory source. To let one agent
 search a curated set of project notes, add `"memory_recall"` to
 `grants.tools` and configure the one local source:

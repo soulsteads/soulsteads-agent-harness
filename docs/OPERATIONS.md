@@ -2,6 +2,29 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+This is the day-to-day reference for the person who owns a Harness
+installation. Use the [first-run walkthrough](START-HERE.md) if you have not
+yet installed the CLI or completed a first task. Each procedure below keeps
+the selected configuration, workspace, session and tool authority explicit.
+
+| When you need to... | Read |
+| --- | --- |
+| Review effective grants or approval behavior | [Configuration and approval](#configuration-and-approval) |
+| Select a trusted workspace and command boundary | [Workspace and commands](#workspace-and-commands) |
+| Continue after a cancellation, crash or uncertain effect | [Recovery](#recovery) |
+| Understand checkpointing, model limits and usage | [Context, checkpoints and usage](#context-checkpoints-and-usage) |
+| Connect an authenticated ACP client | [Serve ACP over WebSocket](#serve-acp-over-websocket) |
+| Inspect a goal without starting work | [Inspect a durable goal](#inspect-a-durable-goal) |
+| Watch recorded status or an approval wait | [Reconnect to one run's recorded status](#reconnect-to-one-runs-recorded-status) · [Observe approval waits without taking control](#observe-approval-waits-without-taking-control) |
+| Cancel an interactive turn | [Stop an interactive turn](#stop-an-interactive-turn) |
+| Verify builds or package an authorized release | [Verify on Linux without credentials](#verify-on-linux-without-credentials) · [Distribution](#distribution) |
+| Inspect a pinned MCP server's OAuth metadata | [Check a pinned MCP server's OAuth metadata](#check-a-pinned-mcp-servers-oauth-metadata) |
+
+Keep the full session journal private. Read-only status and evidence are
+observations; they are not permission to replay a mutating action. Examples
+that require a particular platform, opt-in policy or qualification build
+retain those conditions in their own sections.
+
 ## Configuration and approval
 
 Use one TOML config per agent. Select it with `--config` or
@@ -108,6 +131,8 @@ This is path confinement. It does not provide an OS sandbox and general
 file tools do not isolate hard links or mounts below the workspace. Keep
 untrusted writers and mounts out of the workspace.
 
+### Choose file and command tools
+
 Grant the tools the task needs:
 
 - `read_file`, `list_dir`, and `search_files` inspect files. Use offset and
@@ -165,6 +190,8 @@ source files, changed spans, and incomplete command output do not become
 source links. Do not infer that an empty or incomplete report is a passing
 check.
 
+
+### Start and inspect bounded command jobs
 
 Grant all four background job tools (`job_start`, `job_status`, `job_wait`,
 `job_cancel`) together and enable `[commands.jobs]` with its own allowlist
@@ -294,11 +321,15 @@ soulsteads-harness --config "$config" --home "$state" chat --session "$session"
 
 Enter `/retry` by itself. It reattaches to the submission recorded in that
 session. Harness checks the current Workboard assignment, writer authorization,
-submission and review under the original deadline and cumulative budget. A
-pending review waits without model calls. A current, actionable changes request
-can start a correction. If the reviewer already closed the issue, Harness checks
-the approved evidence, including artifact bytes when configured, without a model
-call. Use `/stop` to cancel the active retry.
+submission and review under the original deadline and cumulative budget.
+
+| Current Workboard state | What happens next |
+| --- | --- |
+| Pending review | Wait without model calls. |
+| Current, actionable changes request | May start a correction. |
+| Reviewer already closed the issue | Check the approved evidence, including configured artifact bytes, without a model call. |
+
+Use `/stop` to cancel the active retry.
 
 A cancelled or already verified goal, a competing writer, a missing receipt,
 or an unresolved effect causes a refusal. Use `goal-status SESSION_ID` and
@@ -666,7 +697,7 @@ qualifies Linux amd64 and ARM64 and macOS Intel and Apple Silicon. The
 workflow produces the byte-verified bundle for the maintainer who stages the
 matching draft. It has read-only GitHub permissions.
 
-### Inspect a durable goal
+## Inspect a durable goal
 
 Use the original agent configuration, private Harness home and exact session
 ID. These reads work while the owning process is running and after it exits.
@@ -711,31 +742,24 @@ cancellation and its operator action for the same goal. The earlier run
 remains in the session history. A goal blocked by a recorded Workboard
 cancellation tells the operator to review that cancellation.
 
-The report shows when it was generated and when Harness last recorded verifier
-evidence. The writer-lock sample describes the capture moment. The timeline
-shows the latest activity from the available records, with coverage notices for
-omitted journal records and older activity entries outside the display. The
-current reason follows the recorded goal disposition. Earlier waits remain in
-the timeline. Request and tool totals show durable reservations and unreserved
-units under the original caps. With incomplete coverage, the report shows
-reservations from the available records, and remaining budget and execution
-eligibility are unavailable.
+### Read the goal report
 
-The status summary shows the bound Workboard issue, revision and stage from
-the latest recorded verifier readback. A correction label applies to the
-listed revision. Older corrections remain in the timeline when a later
-revision is recorded. An incomplete snapshot labels the last recorded goal
-disposition and verification as evidence from the available records. Check a
-fresh export for current status. The verifier's live submission details and
-reviewer identity are unavailable in the local record. Any recorded local child
-outcome is shown separately from independent goal verification. Durable goal admission excludes
-embedded delegation. When a goal has a configured file scope, verified file
-evidence refers to the recorded check. Use the explicit [`verify-artifacts`
-command](#check-a-standalone-repair-against-an-evaluator-manifest) against an
-independently obtained manifest to check current files. For verified goals
-with no configured files, read the independently approved Workboard report.
+| Field | How to interpret it |
+| --- | --- |
+| Generated time, verifier evidence time | When the report was generated, and when Harness last recorded the evidence. The writer-lock sample describes only the capture moment. |
+| Timeline and current reason | Visible activity from available records, with coverage notices for omitted records and older activity. The current reason follows the recorded disposition; earlier waits remain in the timeline. |
+| Request and tool totals | Durable reservations and unreserved units under the original caps. With incomplete coverage, only available-record reservations are shown; remaining budget and execution eligibility are unavailable. |
+| Workboard issue, revision, stage | The latest recorded verifier readback. A correction label applies to the listed revision; older corrections stay in the timeline. Live submission details and reviewer identity are unavailable in the local record. |
+| Incomplete snapshot | Last recorded goal disposition and verification are labeled as evidence from available records. Check a fresh export for current status. |
+| Child outcome | Local child results are shown separately from independent goal verification. Durable goal admission excludes embedded delegation. |
 
-### Reconnect to one run's recorded status
+For a configured file scope, verified file evidence refers to the recorded
+check, not necessarily the current bytes. To inspect current files, run the
+explicit [`verify-artifacts` command](#check-a-standalone-repair-against-an-evaluator-manifest)
+against an independently obtained manifest. For verified goals with no
+configured files, read the independently approved Workboard report.
+
+## Reconnect to one run's recorded status
 
 For a terminal view of one exact run, use `watch SESSION --run RUN`.
 Add `--wait-secs 15` to poll for new recorded tool results or a terminal
@@ -780,7 +804,7 @@ See [Scoped local memory](SCOPED_LOCAL_MEMORY.md) for opt-in, read-only note rec
 
 For a third-party local reader, see the [explicit lifecycle consumer contract](LIFECYCLE.md).
 
-### Observe approval waits without taking control
+## Observe approval waits without taking control
 
 To record approval waits, opt in on the **owning** agent process before the
 run starts:
@@ -808,7 +832,7 @@ A watcher disconnect does not end or approve anything. Only the existing
 owning terminal/editor or configured approver can answer; these flags and
 cursors cannot send a decision or mutate the run.
 
-### Stop an interactive turn
+## Stop an interactive turn
 
 In `soulsteads-harness chat`, type `/stop` and press Enter to cancel the active
 turn or manual compaction. This returns to the chat instead of exiting. At a

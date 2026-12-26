@@ -1,5 +1,11 @@
 # Harness native releases
 
+Choose either a verified native archive for your Linux or Mac architecture,
+or a Debian package for supported Linux architectures. These packages
+install only the Harness CLI and license material; configuration, model
+access, and running the CLI remain separate. The normal-user Bash installer
+is explained in [Start here](START-HERE.md#install-a-release).
+
 Download the archive for your platform and `SHA256SUMS` from the same
 [Harness v0.3.0 release](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0).
 The table lists the v0.3.0 downloads.
@@ -11,6 +17,8 @@ The table lists the v0.3.0 downloads.
 | macOS Intel | `soulsteads-harness-0.3.0-macos-x86_64.tar.gz` | |
 | macOS Apple Silicon | `soulsteads-harness-0.3.0-macos-arm64.tar.gz` | |
 
+## 1. Verify the download
+
 Verify the expected SHA-256 for your selected file before unpacking or
 installing. Use `sha256sum <filename>` on Linux or `shasum -a 256 <filename>`
 on macOS and compare it with the matching line in `SHA256SUMS`. Linux archives
@@ -18,6 +26,8 @@ require glibc 2.39 or newer, as recorded in `GLIBC-MINIMUM`. macOS artifacts
 are qualified on the stated GitHub runner architectures and are not
 Developer ID signed or notarized. macOS supports the documented native
 CLI/session paths. It refuses command grants that require Linux Landlock.
+
+## 2. Install and check the CLI
 
 Extract the chosen archive into a private directory. Keep the license and
 notice files with the binary, then run `./soulsteads-harness --version` and

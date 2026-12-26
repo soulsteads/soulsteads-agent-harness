@@ -2,6 +2,21 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Choose delegation when a task benefits from separately scoped work and an
+explicitly observed result. Harness does not turn one parent into an
+unbounded worker pool.
+
+| Need | Use |
+| --- | --- |
+| One isolated child task that the parent awaits | The granted `delegate` path below |
+| Two workers and a distinct reviewer | [Fixed worker group with distinct review](#fixed-worker-group-with-distinct-review) |
+| Start, inspect, wait for or stop one owned child | [One owned child handle](#one-owned-child-handle) |
+| Observe recorded child outcomes without dispatching work | [Read-only child and group inspection](#read-only-child-and-group-inspection) |
+| Give a separately configured peer standing authority | [Independent A2A peers](PROTOCOLS.md#independent-a2a-peers) |
+
+Choose one deliberately granted path. A parent receiving a child result is
+not independent evidence that an external write or review succeeded.
+
 An explicitly granted `delegate` tool runs and joins **one native child Engine
 per parent session**, with maximum concurrency one and nesting zero. This is
 useful for an isolated artifact task. The separately granted `delegate_group`
@@ -10,6 +25,8 @@ Status/results are carried by awaited tools and the read-only `children` CLI bel
 The separately granted owned child handle adds start/status/wait/cancel below.
 For standing roles with independently configured instructions, authority and
 sessions, use the [independent A2A recipe](PROTOCOLS.md#independent-a2a-peers).
+
+## Configure one awaited child
 
 The operator creates separate existing parent-workspace and children-root
 directories. Neither may contain the other, the parent home or configuration.
@@ -52,6 +69,8 @@ harness-generated UUID, child agent identity, home, session and workspace beneat
 `children_root`. Child file tools retain descriptor-relative path confinement.
 The child has its own configured instructions and no parent conversation import.
 
+### Shared budget and usage
+
 Request and tool reservations for both Engines are fsynced to the parent journal
 before dispatch. The allowance and absolute deadline are persisted before the
 first parent request. Failures, denials and cancellations do not refund charges.
@@ -66,16 +85,21 @@ response may cross the threshold before the next admission check. See the
 [usage limits](OPERATIONS.md#context-checkpoints-and-usage). Delegation sessions
 refuse semantic compaction.
 
-`child_started` persists the parent tool attempt, task/session/agent IDs, paths,
-remaining counters and deadline before creating child state or calling its
-provider. `child_finished` stores bounded outcome metadata, summary (up to 1024
-bytes), journal/workspace refs and up to eight operator-selected artifact
-size/hash refs. Artifact content is not returned. Missing or refused artifacts
-are `unavailable`; a child summary is not completion evidence. `child_status`
-and `effects_unknown` describe the joined child, independently of parent completion.
-Inspect the child journal/tool receipts/artifact and parent outcome to qualify a task.
+### Inspect the child result
+
+| Journal record or field | What it records |
+| --- | --- |
+| `child_started` | Parent tool attempt, task/session/agent IDs, paths, remaining counters and deadline, persisted before creating child state or calling its provider. |
+| `child_finished` | Bounded outcome metadata, summary (up to 1024 bytes), journal/workspace refs and up to eight operator-selected artifact size/hash refs. |
+| `child_status` and `effects_unknown` | The joined child outcome, independently of parent completion. |
+
+Artifact content is not returned. Missing or refused artifacts are
+`unavailable`; a child summary is not completion evidence. Inspect the
+child journal, tool receipts, artifact and parent outcome to qualify a task.
 CLI JSON/text and ACP report child progress against the parent tool attempt;
 child conversation text is never projected as parent ACP conversation.
+
+### Cancel or reconcile an interruption
 
 Parent cancellation propagates to the awaited child and waits for its Engine
 terminal record. Existing uncertain-effect rules still apply to an interrupted

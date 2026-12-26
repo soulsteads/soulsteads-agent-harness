@@ -1,5 +1,12 @@
 # Command and tool isolation
 
+Before giving an agent a command tool, choose the boundary your workload
+actually needs. The table separates ordinary workspace tools, unconfined
+commands and the Linux-only kernel restrictions. Installing Harness does not
+enable all command modes, and application-level checks are not a substitute
+for OS containment. Use the exact native candidate you intend to deploy when
+repeating the verification at the end of this page.
+
 Choose a profile based on what you trust. A command allowlist limits which
 invocations the harness offers; it does not make their inputs or dependencies
 safe. In particular, trust code that your allowlisted compiler, interpreter or

@@ -2,12 +2,31 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Use a Workboard goal when you want Harness to continue a defined piece of
+work until a current, independently reviewed Workboard result proves it is
+done. This is different from asking for another ordinary chat answer.
+
+| Stage | Guide |
+| --- | --- |
+| Create a goal and bind the worker | Follow the initial setup below |
+| Keep a session waiting for review while it is still running | [Wait for review in the foreground](#wait-for-review-in-the-foreground) |
+| Reopen the original goal after an interruption | [Resume the same goal](#resume-the-same-goal) |
+| Confirm one artifact independently | [Verify approved artifact bytes](#verify-approved-artifact-bytes) |
+| Recover a known Linux owner loss or peer review | [Recover one foreground owner loss on Linux](#recover-one-foreground-owner-loss-on-linux) · [Resume an independent A2A reviewer](#resume-an-independent-a2a-reviewer) |
+| Observe or explicitly opt into a local goal worker | [Follow one goal in the foreground](#follow-one-goal-in-the-foreground) · [Opt in to a local goal worker](#opt-in-to-a-local-goal-worker) |
+
+The original session and current Workboard records are the evidence. Do not
+resend the goal to recover an uncertain attempt. Read the applicable
+qualification and trust boundaries before enabling a worker or service.
+
 A normal Harness run stops when the assistant answers without calling a tool.
 Add a `[goal]` to check a specific Workboard epic at that point instead.
 Harness continues only when Workboard shows a next item the configured worker
 can pick up, pauses for review, permissions or missing evidence, and succeeds
 only when a fresh Workboard read shows the selected epic is done with an
 independent review.
+
+## Set up one goal
 
 1. In Workboard, create or select an epic and copy its project key, epic key,
    and numeric `issue.created_at` from the authenticated issue detail
@@ -36,13 +55,20 @@ issues, configure its separate Workboard tools and worker credentials as
 before. An unassigned ready item or an item assigned to the configured worker
 may be suggested; Workboard still decides whether that worker can claim it.
 
-The check uses the live Workboard state rather than an assistant's claim that
-it is done. A denied tool, missing permission, unavailable/stale response,
-blocked or canceled epic, or inconclusive model reply is not success. Existing
-turn, usage, deadline, approval and tool-effect limits still apply. Each read
-sequence is bounded; repeated unchanged actionable work pauses instead of
-provoking the model indefinitely. `[goal]` and an enabled `[hooks.before_stop]`
-are mutually exclusive.
+### Interpret goal evidence
+
+The check uses live Workboard state rather than an assistant's claim that
+it is done.
+
+- **Success:** the selected epic is done with independent review and fresh
+  qualifying readback.
+- **Not success:** denied tool, missing permission, unavailable or stale
+  response, blocked or canceled epic, or inconclusive model reply.
+- **Bounds:** existing turn, usage, deadline, approval and tool-effect limits
+  still apply. Each read sequence is bounded; repeated unchanged actionable
+  work pauses rather than provoking the model indefinitely.
+
+`[goal]` and an enabled `[hooks.before_stop]` are mutually exclusive.
 
 ## Wait for review in the foreground
 
@@ -51,6 +77,8 @@ while its selected epic is in review. The Harness checks Workboard at most
 once per second after each read and respects the existing goal deadline.
 Unchanged review state uses no model turns. Use `goal-status SESSION`
 from a separate process to inspect the saved waiting state.
+
+### Bind a writer for a correction
 
 A matching rejection from an independent reviewer can start one correction
 turn for that observed revision. The configured worker needs its own existing

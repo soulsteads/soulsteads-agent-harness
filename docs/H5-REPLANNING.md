@@ -1,5 +1,10 @@
 # H5: compare replanning at the same budget
 
+This controlled developer comparison measures whether a replanning
+instruction repairs an artifact under the same budgets and permissions.
+Judge it using the external JSON oracle and measured provider requests,
+rather than a more persuasive sounding plan.
+
 The runner tests Harness at its native CLI entry point. It starts each arm
 with the same incorrect artifact and the same concrete failure message. A
 neutral continuation instruction is compared with a prompt that asks the
@@ -73,14 +78,20 @@ qualification cases. Keep the three-case pilot as an oracle regression.
 
 ## First pilot result
 
-On Harness source `d1751abfb3c301ec539f807ad28710ab11b0c326`, the local
-Qwen 1.5B GGUF consumed six requests in each arm. Neither arm passed any of
-the three hidden checks, although the ordinary CLI marked all six runs
-completed. The original pilot recorded one write attempt per arm; it did
-not separately count successful outcomes. Targeted replanning used 370 generated tokens, compared
-with 266 for simple continuation, with no verified gain. The two arms were
-interleaved and ran at the same caps, but cache reuse makes the elapsed
-times unsuitable as a speed comparison.
+**Recorded build:** Harness source
+`d1751abfb3c301ec539f807ad28710ab11b0c326`, local Qwen 1.5B GGUF.
+
+| Metric | Simple continuation | Targeted replanning |
+| --- | ---: | ---: |
+| Model requests | 6 | 6 |
+| Hidden checks passed | 0/3 | 0/3 |
+| Ordinary CLI runs marked completed | 3/3 | 3/3 |
+| Recorded write attempts | 1 | 1 |
+| Generated tokens | 266 | 370 |
+
+The original pilot did not separately count successful writes. Neither
+arm produced a verified gain. The arms were interleaved at the same caps,
+but cache reuse makes elapsed times unsuitable as a speed comparison.
 
 Artifact pins for this run (SHA-256):
 

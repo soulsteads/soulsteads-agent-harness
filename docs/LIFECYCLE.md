@@ -2,6 +2,11 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+Use this guide when a separate dashboard or program needs to display the
+progress of one particular run. The operator supplies the exact run
+declaration and routes the exported page. The consumer cannot start work,
+answer an approval, attach to the live engine or read the unrestricted journal.
+
 Use this interface to show recorded tool and run status in an external
 program, without giving that program access to the Harness journal,
 engine, or credentials. Harness does not install, discover, start, or

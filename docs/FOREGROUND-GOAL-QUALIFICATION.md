@@ -1,5 +1,12 @@
 # Qualify a foreground Workboard goal
 
+This developer qualification checks a single waiting owner and a real
+independent local Workboard review. You need the exact Harness and Workboard
+binaries, a local llama.cpp server binary, a compatible model file, and Python.
+It creates disposable state, not a production goal.
+
+## Run the controlled and model-backed checks
+
 Use `cargo test --locked --test goal_boundary` for the controlled readiness,
 concurrent admission, revocation, signal and unknown-effect cases. For the
 foreground path with real review and a real local model:
@@ -11,6 +18,8 @@ python3 tests/fixtures/real_goal_foreground.py \
   --llama-server /path/to/llama-server \
   --gguf /path/to/model.gguf
 ```
+
+## Success criteria
 
 The fixture arms a single correction before waiting. A disposable independent
 Workboard reviewer makes the child actionable, verifies the written bytes and
