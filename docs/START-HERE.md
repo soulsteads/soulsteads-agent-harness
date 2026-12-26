@@ -28,12 +28,12 @@ In your terminal, create a private config directory and choose a separate
 directory for session data:
 
 ```bash
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-harness"
+config_dir="$HOME/.soulsteads/harness"
 harness_home="${XDG_DATA_HOME:-$HOME/.local/share}/soulsteads-harness"
 (umask 077; mkdir -p "$config_dir" "$harness_home")
 ```
 
-Use your editor to create `agent.toml` in the config directory. If the file
+For an explicitly configured system installation, place the profile under\n`/etc/soulsteads/harness/` and specify a separate private persistent session\ndirectory (for example `/var/lib/soulsteads/harness/`) with `--home`. The\nadministrator must prepare appropriate ownership and permissions for the\naccount that invokes Harness. Debian installs the CLI only; it does not\nprovision or launch a service. Select the paths explicitly using `--config`\nand `--home`; the published v0.3.0 TUI first-profile behavior remains unchanged.\nExisting files are left untouched.\n\nUse your editor to create `agent.toml` in the config directory. If the file
 already exists, keep your settings and review them instead of replacing it.
 Replace the model ID and the absolute workspace path with your own:
 
@@ -182,9 +182,9 @@ From the extracted source directory:
 ```sh
 cargo fetch --locked
 cargo build --release --locked --offline --target-dir ../harness-target
-install -d "$HOME/.local/bin"
-install -m 755 ../harness-target/release/soulsteads-harness "$HOME/.local/bin/"
-export PATH="$HOME/.local/bin:$PATH"
+(umask 077; mkdir -p "$HOME/.soulsteads/bin")
+install -m 755 ../harness-target/release/soulsteads-harness "$HOME/.soulsteads/bin/"
+export PATH="$HOME/.soulsteads/bin:$PATH"
 soulsteads-harness --version
 ```
 

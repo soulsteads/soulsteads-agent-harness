@@ -26,7 +26,7 @@ require("codecompanion").setup({
       nativeHarness = function()
         local binary = vim.env.SOULSTEADS_HARNESS_BIN or vim.fn.exepath("soulsteads-harness")
         local config = vim.env.SOULSTEADS_HARNESS_CONFIG
-          or vim.fn.expand("~/.config/soulsteads-harness/agent.toml")
+          or vim.fn.expand("~/.soulsteads/harness/agent.toml")
         local data = vim.env.XDG_DATA_HOME
         if not data or data == "" then data = vim.fn.expand("~/.local/share") end
         local home = vim.env.SOULSTEADS_HARNESS_HOME or data .. "/soulsteads-harness"
