@@ -131,12 +131,15 @@ fn human_goal_status(
     after_help = "Next: follow the read-only task in README.md, then see Inspect and recover for session review."
 )]
 struct Cli {
-    /// Agent config (TOML).
+    /// Agent config (TOML). An explicit path always takes precedence.
     #[arg(long, short, global = true, env = "SOULSTEADS_HARNESS_CONFIG")]
     config: Option<PathBuf>,
     /// Data home for per-agent sessions.
     #[arg(long, global = true, env = "SOULSTEADS_HARNESS_HOME")]
     home: Option<PathBuf>,
+    /// Select system configuration and persistent data defaults (no service is installed).
+    #[arg(long, global = true)]
+    system: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -691,7 +694,10 @@ enum McpSkillsCmd {
     },
 }
 
-fn default_home() -> PathBuf {
+fn default_home(system: bool) -> PathBuf {
+    if system {
+        return PathBuf::from("/var/lib/soulsteads/harness");
+    }
     if let Ok(x) = std::env::var("XDG_DATA_HOME") {
         if !x.is_empty() {
             return PathBuf::from(x).join("soulsteads-harness");
@@ -699,6 +705,47 @@ fn default_home() -> PathBuf {
     }
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
         .join(".local/share/soulsteads-harness")
+}
+
+fn first_profile_path(system: bool) -> Result<PathBuf, HarnessError> {
+    if system {
+        return Ok(PathBuf::from("/etc/soulsteads/harness/llm-profile.toml"));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            HarnessError::Config(
+                "HOME must be absolute for the default config; use --config or --system.".into(),
+            )
+        })?;
+    Ok(home.join(".soulsteads/harness/llm-profile.toml"))
+}
+
+#[cfg(test)]
+#[test]
+fn system_layout_keeps_profiles_and_sessions_separate() {
+    assert_eq!(
+        first_profile_path(true).unwrap(),
+        PathBuf::from("/etc/soulsteads/harness/llm-profile.toml")
+    );
+    assert_eq!(
+        default_home(true),
+        PathBuf::from("/var/lib/soulsteads/harness")
+    );
+    let cli = Cli::try_parse_from([
+        "soulsteads-harness",
+        "--system",
+        "--config",
+        "/fixture/profile.toml",
+        "--home",
+        "/fixture/sessions",
+        "sessions",
+    ])
+    .unwrap();
+    assert!(cli.system);
+    assert_eq!(cli.config, Some(PathBuf::from("/fixture/profile.toml")));
+    assert_eq!(cli.home, Some(PathBuf::from("/fixture/sessions")));
 }
 
 fn launch_neovim(
@@ -920,7 +967,7 @@ async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), Harnes
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let home = cli.home.clone().unwrap_or_else(default_home);
+    let home = cli.home.clone().unwrap_or_else(|| default_home(cli.system));
     if let Cmd::Plugin { cmd } = &cli.cmd {
         use soulsteads_harness::plugins;
         let result = match cmd {
@@ -1094,7 +1141,10 @@ async fn main() -> ExitCode {
             (path, missing, false)
         }
         None if first_run_allowed => {
-            let path = home.join("llm-profile.toml");
+            let path = match first_profile_path(cli.system) {
+                Ok(path) => path,
+                Err(e) => return fail(&e, jsonl),
+            };
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path, true, true),
                 Ok(metadata) if metadata.is_file() => {

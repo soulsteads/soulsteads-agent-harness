@@ -224,7 +224,7 @@ impl Wizard {
                 ) {
                     Ok(path) => {
                         self.draft = None;
-                        return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
+                        return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any. Retain --system if used.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
                     }
                     Err(note) => return note.into(),
                 }
@@ -318,8 +318,36 @@ impl Draft {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         if first_run && create_parent {
-            private::create_dir_all(parent)
+            // The default profile is beneath a scoped base ($HOME or /etc).
+            // Unlike an explicitly selected path, do not follow a symlink
+            // inside the shared Soulsteads configuration tree.
+            let base = parent
+                .parent()
+                .and_then(Path::parent)
+                .ok_or("Invalid default profile directory.")?;
+            use std::os::unix::fs::MetadataExt;
+            let validate_dirs = |must_exist: bool| -> Result<(), &'static str> {
+                for dir in [parent.parent().unwrap(), parent] {
+                    let metadata = match std::fs::symlink_metadata(dir) {
+                        Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => {
+                            continue
+                        }
+                        Err(_) => return Err("Could not inspect the first profile directory."),
+                        Ok(metadata) => metadata,
+                    };
+                    if !metadata.is_dir()
+                        || (metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0)
+                        || metadata.mode() & 0o022 != 0
+                    {
+                        return Err("Could not create a private first profile directory: shared-writable or symlinked path.");
+                    }
+                }
+                Ok(())
+            };
+            validate_dirs(false)?;
+            private::ensure_dirs(base, parent)
                 .map_err(|_| "Could not create the first profile directory.")?;
+            validate_dirs(true)?;
         }
         let parent = parent
             .canonicalize()
@@ -364,6 +392,27 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_profile_does_not_follow_the_shared_directory_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::os::unix::fs::symlink(&unrelated, root.path().join(".soulsteads")).unwrap();
+        let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
+        let home = root.path().join("session-data");
+        let loaded = first_run(&profile).unwrap();
+        let mut wizard = Wizard::new(true, true, None);
+        wizard.command("", &loaded, &home, None);
+        wizard.command("endpoint http://127.0.0.1:8000/v1", &loaded, &home, None);
+        wizard.command("model fixture", &loaded, &home, None);
+        wizard.command("key-env none", &loaded, &home, None);
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("Could not create"));
+        assert_eq!(std::fs::read_dir(&unrelated).unwrap().count(), 0);
+        assert!(!home.exists());
+    }
 
     #[test]
     fn draft_references_only_the_explicit_credential_and_leaves_original_untouched() {

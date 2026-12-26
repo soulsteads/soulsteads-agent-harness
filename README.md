@@ -76,6 +76,8 @@ remains source-only.
 
 [Connect your model and choose your workspace](docs/START-HERE.md#set-up-your-workspace), then [run one read-only task](docs/START-HERE.md#run-a-read-only-task) on a file you choose. Your configuration and session stay in place for the next run.
 
+In source builds containing the new layout, starting `chat --tui` without a profile saves the first profile to `~/.soulsteads/harness/llm-profile.toml` only on explicit save. Use `--system` to select `/etc/soulsteads/harness/llm-profile.toml` and separate persistent state in `/var/lib/soulsteads/harness/`. The administrator must prepare appropriate private directories; no service is installed and no old data is moved. Explicit `--config` and `--home` or their environment overrides still win. Select the saved profile explicitly on relaunch; other commands still require a profile. Published v0.3.0 retains its earlier behavior.
+
 ### Inspect and recover
 
 Use the [session walkthrough](docs/START-HERE.md#inspect-and-recover) to find the session, see what it did and continue it. For longer work, see [how to inspect a durable goal](docs/OPERATIONS.md#inspect-a-durable-goal).
