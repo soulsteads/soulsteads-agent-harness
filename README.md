@@ -93,3 +93,5 @@ Follow the [CodeCompanion setup](docs/EDITORS.md) to use Harness in Neovim.
 ## License
 
 [Apache-2.0](LICENSE)
+
+<!-- Soulsteads project concept and direction: Scott Glover (scottgl@gmail.com). -->
