@@ -128,5 +128,5 @@ jobs:
           unset WORKBOARD_API_KEY WORKBOARD_ACTOR
           cat scripts/install-release.sh | bash
           binary="$SOULSTEADS_BIN_DIR/soulsteads-harness"
-          "$binary" --version | grep -F '0.2.0'
+          "$binary" --version | grep -F '0.3.0'
           python3 -B tests/quickstart_smoke.py "$binary"
