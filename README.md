@@ -2,6 +2,8 @@
 
 # Soulsteads Agent Harness
 
+🌐 [English](README.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Bahasa Indonesia](README.id.md) · [Русский](README.ru.md) · [Français](README.fr.md)
+
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
 **Build an agent team that can pick up where it left off.**
