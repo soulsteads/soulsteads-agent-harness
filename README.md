@@ -60,6 +60,13 @@ Install the published v0.3.0 CLI on Linux or macOS. No clone or source build nee
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
 ```
 
+Or install with Homebrew:
+
+```bash
+brew tap soulsteads/tools https://github.com/soulsteads/soulsteads.git
+brew install --formula soulsteads/tools/soulsteads-agent-harness
+```
+
 Run the printed PATH command if needed, then check `soulsteads-harness --version`.
 [Native packages and platform requirements](docs/native-releases.md) · [Build from source](docs/START-HERE.md#install-from-source)
 The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
