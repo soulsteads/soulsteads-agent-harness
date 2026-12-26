@@ -58,7 +58,8 @@ repo=soulsteads-agent-harness
 name=soulsteads-harness
 base="https://github.com/soulsteads/$repo"
 url="$base/releases/download/$tag/$asset"
-setup="$base/blob/$tag/docs/native-releases.md"
+release="$base/releases/tag/$tag"
+setup="$base/blob/$tag/docs/START-HERE.md#set-up-your-workspace"
 [[ ${HOME:-} == /* ]] || die 'HOME must be an absolute path.'
 bin_dir=${SOULSTEADS_BIN_DIR:-$HOME/.local/bin}
 bin_dir=${bin_dir%/}
@@ -69,7 +70,7 @@ if [[ $dry_run == 1 ]]; then
   exit 0
 fi
 
-require() { command -v "$1" >/dev/null || die "Missing $1. Setup guide: $setup"; }
+require() { command -v "$1" >/dev/null || die "Missing $1. Release assets: $release"; }
 
 [[ $EUID != 0 ]] || die 'Run as your normal user, not root or sudo.'
 require stat
@@ -128,7 +129,7 @@ else
 fi
 
 if [[ $host == linux-* ]]; then
-  requirement="The selected $host binary requires glibc $min_glibc or newer. Setup guide: $setup"
+  requirement="The selected $host binary requires glibc $min_glibc or newer. Release assets: $release"
   glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || die "$requirement"
   [[ $glibc =~ ^glibc\ ([0-9]{1,2})\.([0-9]{1,3})(\.[0-9]+)?$ ]] || die "$requirement"
   major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
