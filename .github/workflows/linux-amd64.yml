@@ -124,11 +124,11 @@ jobs:
           scratch=$(mktemp -d "$RUNNER_TEMP/published-install.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           export HOME="$scratch"
-          export SOULSTEADS_BIN_DIR="$HOME/.local/bin"
+          unset SOULSTEADS_BIN_DIR
           unset WORKBOARD_API_KEY WORKBOARD_ACTOR
           install_output=$(bash < scripts/install-release.sh)
           printf '%s\n' "$install_output"
           grep -Fx 'Next: https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.3.0/docs/START-HERE.md#set-up-your-workspace' <<< "$install_output"
-          binary="$SOULSTEADS_BIN_DIR/soulsteads-harness"
+          binary="$HOME/.soulsteads/bin/soulsteads-harness"
           "$binary" --version | grep -F '0.3.0'
           python3 -B tests/quickstart_smoke.py "$binary"
