@@ -11,7 +11,7 @@ module = importlib.util.spec_from_file_location("release", ROOT / "scripts/relea
 release = importlib.util.module_from_spec(module)
 module.loader.exec_module(release)
 
-TAG = "v0.2.0"
+TAG = "v0.3.0"
 REPO = "soulsteads/soulsteads-agent-harness"
 COMMIT = "a" * 40
 ASSET_PREFIX = f"https://github.com/{REPO}/releases/download/{TAG}/"

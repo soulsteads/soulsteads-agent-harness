@@ -80,9 +80,8 @@ before granting additional tools.
 
 ## Try the full-screen terminal UI
 
-The full-screen UI is in the v0.3.0 source. Until v0.3.0 packages are published,
-[build from source](#install-from-source) to try it. On v0.2.0, use plain
-`chat`; it does not support `--tui`.
+The full-screen UI ships in the published [v0.3.0 packages](native-releases.md).
+On v0.2.0, use plain `chat`; it does not support `--tui`.
 
 Use `chat --tui` in a terminal to get the conversation above a fixed multiline
 composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
