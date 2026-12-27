@@ -44,6 +44,26 @@ class NativeReleaseTests(unittest.TestCase):
         for name, sha in manifest.items():
             self.assertEqual(sha, hashlib.sha256((self.output / name).read_bytes()).hexdigest())
 
+    def test_shared_manifest_refuses_noncanonical_rows_and_linked_new_payload(self):
+        self.collect()
+        manifest = (self.output / "SHA256SUMS").read_bytes()
+        names = release.expected_names(TAG)
+        with self.assertRaises(ValueError):
+            release.read_manifest(manifest.replace(b"\n", b"\r\n"), names)
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = Path(scratch)
+            names = release.expected_names(TAG, "macos-arm64")
+            outside = stage.parent / (stage.name + "-linked")
+            outside.write_bytes(b"synthetic payload")
+            try:
+                import os
+                os.link(outside, stage / names[0])
+                with self.assertRaises(ValueError):
+                    release.generate_checksums(TAG, stage, "macos-arm64")
+                self.assertFalse((stage / "SHA256SUMS").exists())
+            finally:
+                outside.unlink()
+
     def test_missing_or_prior_attempt_artifacts_refuse(self):
         path = self.platforms["macos-arm64"]
         path.rename(path.with_name("harness-native-1-macos-arm64"))

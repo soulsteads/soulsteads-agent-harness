@@ -7,13 +7,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from urllib.parse import quote, unquote
+
+# Build-time helper, pinned and verified in vendor/soulsteads-platform.sha256.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vendor" / "soulsteads-platform"))
+import platform_release
 
 PRODUCT = "soulsteads-harness"
 PLATFORMS = {"linux-amd64": "amd64", "linux-arm64": "arm64", "macos-arm64": None, "macos-x86_64": None}
 SEMVER = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 GLIBC_MINIMUM = b"linux-amd64 2.39\nlinux-arm64 2.39\n"
-CHECKSUM = re.compile(r"([0-9a-f]{64})  ([a-zA-Z0-9_+~.-]+)")
 
 
 def payloads(tag, platform):
@@ -31,27 +36,12 @@ def expected_names(tag, platform=None):
 
 
 def generate_checksums(tag, directory, platform=None):
-    names = expected_names(tag, platform)
-    if {path.name for path in directory.iterdir()} != set(names):
-        raise ValueError("Unexpected or missing staged release asset.")
-    lines = []
-    for name in names:
-        path = directory / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-            raise ValueError(f"Expected a nonempty regular file: {name}")
-        with path.open("rb") as stream:
-            lines.append(f"{file_digest(stream, 'sha256').hexdigest()}  {name}\n")
-    with (directory / "SHA256SUMS").open("x", encoding="ascii", newline="\n") as manifest:
-        manifest.writelines(lines)
+    platform_release.generate_checksums(
+        directory, expected_names(tag, platform), allow_debian_tilde=True)
 
 
 def read_manifest(data, names):
-    if not data.endswith(b"\n"):
-        raise ValueError("A manifest must end in a newline.")
-    rows = [CHECKSUM.fullmatch(row) for row in data.decode("ascii").splitlines()]
-    if not all(rows) or [row[2] for row in rows] != names:
-        raise ValueError("A manifest must cover each expected payload exactly once in name order.")
-    return {row[2]: row[1] for row in rows}
+    return platform_release.read_manifest(data, names, allow_debian_tilde=True)
 
 
 def collect(tag, staging, output, attempt):
