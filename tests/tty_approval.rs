@@ -271,6 +271,7 @@ fn spawn_terminal_optional_config(
         c.arg("--config").arg(cfg);
     } else {
         c.env_remove("SOULSTEADS_HARNESS_CONFIG");
+        c.env("HOME", home.parent().unwrap());
     }
     c.arg("--home")
         .arg(home)
@@ -1091,15 +1092,19 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("First profile works."))]).await;
     let home = d.path().join("new home's data");
+    let profile_dir = d.path().join(".soulsteads/harness");
+    let path = profile_dir.join("llm-profile.toml");
     let pty = open_pty();
     let child = spawn_terminal_optional_config(&pty, None, &home, true, true, true, &[]);
     assert!(pty.wait_for_rendered("First profile:", 10));
     assert!(!home.exists());
+    assert!(!profile_dir.exists());
     pty.type_bytes(b"/config\r");
     assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
     pty.type_bytes(b"/config cancel\r");
     assert!(pty.wait_for_rendered("Nothing changed", 5));
     assert!(!home.exists());
+    assert!(!profile_dir.exists());
     pty.type_bytes(b"/config\r");
     pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
     pty.type_bytes(b"/config model first-model\r/config key-env none\r/config save\r");
@@ -1107,7 +1112,13 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert!(srv.requests.lock().unwrap().is_empty());
-    let path = home.join("llm-profile.toml");
+    assert!(!home.exists());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        profile_dir.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let config = soulsteads_harness::config::Config::load_for_home(&path, &home).unwrap();
     assert!(config.config.grants.workspace.is_none());
     assert!(config.config.grants.tools.is_empty());
@@ -1133,6 +1144,7 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     ] {
         let repeat = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
             .env_remove("SOULSTEADS_HARNESS_CONFIG")
+            .env("HOME", d.path())
             .arg("--home")
             .arg(&home)
             .args(["chat", "--tui", flag, value])
@@ -1153,6 +1165,75 @@ async fn tui_config_first_run_without_config_creates_no_tools_profile_only_on_sa
     assert!(pty.wait_for_rendered("First profile works", 10));
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_system_scope_explicit_profile_and_home_win_without_system_writes() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Explicit system-scope profile works."))]).await;
+    let profile_dir = d.path().join("explicit-config");
+    std::fs::create_dir(&profile_dir).unwrap();
+    let path = profile_dir.join("selected.toml");
+    let home = d.path().join("explicit-session-state");
+    let pty = open_pty();
+    let child = spawn_terminal_optional_config(
+        &pty,
+        Some(&path),
+        &home,
+        true,
+        true,
+        true,
+        &[OsStr::new("--system")],
+    );
+    assert!(pty.wait_for_rendered("First profile:", 10));
+    pty.type_bytes(b"/config\r");
+    assert!(pty.wait_for_rendered("LLM setup (new profile", 5));
+    pty.type_bytes(b"/config cancel\r");
+    assert!(pty.wait_for_rendered("Nothing changed", 5));
+    assert!(!path.exists() && !home.exists());
+    pty.type_bytes(b"/config\r");
+    pty.type_bytes(format!("/config endpoint {}\r", srv.url).as_bytes());
+    pty.type_bytes(b"/config model explicit-system-model\r/config key-env none\r/config save\r");
+    assert!(pty.wait_for_rendered("LLM profile saved", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert!(srv.requests.lock().unwrap().is_empty());
+    assert!(!home.exists());
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let loaded = soulsteads_harness::config::Config::load_for_home(&path, &home).unwrap();
+    assert!(loaded.config.grants.tools.is_empty());
+    assert!(loaded.config.mcp_servers.is_empty());
+    let pty = open_pty();
+    let child = spawn_terminal_optional_config(
+        &pty,
+        Some(&path),
+        &home,
+        true,
+        true,
+        true,
+        &[OsStr::new("--system")],
+    );
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"Hello explicit system profile\r");
+    assert!(pty.wait_for_rendered("Explicit system-scope profile works", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+    // Environment paths take precedence over the system defaults as well.
+    let listing = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .env("SOULSTEADS_HARNESS_CONFIG", &path)
+        .env("SOULSTEADS_HARNESS_HOME", &home)
+        .args(["--system", "sessions"])
+        .output()
+        .unwrap();
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
 

@@ -61,7 +61,7 @@ directory (for example `/var/lib/soulsteads/harness/`) with `--home`. The
 administrator must prepare appropriate ownership and permissions for the
 account that invokes Harness. Debian installs the CLI only; it does not
 provision or launch a service. Select the paths explicitly using `--config`
-and `--home`; the published v0.3.0 TUI first-profile behavior remains unchanged.
+and `--home`; the published v0.3.0 TUI first-profile behavior remains unchanged. In source builds with the new runtime layout, `--system` provides those system configuration and persistent state defaults without installing a service.
 Existing files are left untouched.
 
 Use your editor to create `agent.toml` in the config directory. If the file
@@ -151,7 +151,7 @@ terminal and does not include transcript borders or tool activity.
 Type `/config` in the native TUI. It displays the current model and endpoint
 origin without credentials. You can start with `chat --tui` without a config;
 the first profile starts with no tools, workspace grants or MCP servers and
-is saved in your Harness data home. If you provide a missing `--config` path,
+is saved in your Harness data home with the published v0.3.0 binary. Source builds containing the new runtime layout save the default first profile to `~/.soulsteads/harness/llm-profile.toml` (or `/etc/soulsteads/harness/llm-profile.toml` with explicit `--system`), using the existing trusted base and a separate persistent state directory. If you provide a missing `--config` path,
 its existing parent directory is used. The TUI also opens if an existing
 configuration is missing its model, endpoint or credential environment variable.
 Opening the TUI does not launch MCP or model work until a chat turn is submitted. Then enter the setup commands shown in chat:
@@ -183,7 +183,7 @@ soulsteads-harness --config NEW_PROFILE_PATH --home YOUR_HOME chat --tui
 If you start again with only `chat --tui`, Harness prints an explicit
 relaunch command for the saved first profile rather than guessing which
 profile to use. If you supplied model or workspace overrides, retain those
-when selecting the config. Do not resume an old session using the new profile;
+when selecting the config. For a source build using `--system`, retain that flag and the same explicit state path when relaunching. Do not resume an old session using the new profile;
 old sessions remain pinned to their
 original endpoint and model.
 

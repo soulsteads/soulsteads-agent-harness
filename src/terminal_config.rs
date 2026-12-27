@@ -28,7 +28,7 @@ pub(crate) fn first_run(path: &Path) -> Result<Loaded, soulsteads_harness::error
 }
 
 /// Produce a copyable POSIX-shell command only for safely displayable paths.
-pub(crate) fn first_profile_relaunch(path: &Path, home: &Path) -> Option<String> {
+pub(crate) fn first_profile_relaunch(path: &Path, home: &Path, system: bool) -> Option<String> {
     fn quoted(path: &Path) -> Option<String> {
         let absolute = std::path::absolute(path).ok()?;
         let raw = absolute.to_str()?;
@@ -40,10 +40,83 @@ pub(crate) fn first_profile_relaunch(path: &Path, home: &Path) -> Option<String>
         Some(format!("'{}'", raw.replace('\'', "'\\''")))
     }
     Some(format!(
-        "soulsteads-harness --config {} --home {} chat --tui",
+        "soulsteads-harness{} --config {} --home {} chat --tui",
+        if system { " --system" } else { "" },
         quoted(path)?,
         quoted(home)?
     ))
+}
+
+// HOME itself is operator-selected and may be a symlink, just like the
+// established state home. Anchor default config writes at its resolved
+// physical, trusted base. No symlink inside the shared config tree is allowed.
+fn default_profile_parent(path: &Path, create: bool) -> Result<(PathBuf, PathBuf), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent().ok_or("Invalid default profile directory.")?;
+    let base = parent
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid default profile directory.")?;
+    let relative = parent
+        .strip_prefix(base)
+        .map_err(|_| "Invalid default profile directory.")?;
+    let base = base
+        .canonicalize()
+        .map_err(|_| "The default profile base must already be a trusted directory.")?;
+    let uid = unsafe { libc::geteuid() };
+    let trusted = |metadata: &std::fs::Metadata| {
+        metadata.is_dir() && (metadata.uid() == uid || metadata.uid() == 0)
+    };
+    // Root-owned sticky temporary ancestors are safe only for the trusted
+    // child entries checked here, never for the base or config directories.
+    for dir in base.ancestors() {
+        let metadata = std::fs::symlink_metadata(dir)
+            .map_err(|_| "Could not inspect the first profile base.")?;
+        let sticky_ancestor =
+            dir != base.as_path() && metadata.uid() == 0 && metadata.mode() & 0o1000 != 0;
+        if !trusted(&metadata) || (metadata.mode() & 0o022 != 0 && !sticky_ancestor) {
+            return Err("Could not create a private first profile directory: untrusted or shared-writable base.");
+        }
+    }
+    let parent = base.join(relative);
+    let validate_dirs = |must_exist: bool| -> Result<(), &'static str> {
+        for dir in [parent.parent().unwrap(), parent.as_path()] {
+            let metadata = match std::fs::symlink_metadata(dir) {
+                Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("Could not inspect the first profile directory."),
+                Ok(metadata) => metadata,
+            };
+            if !trusted(&metadata) || metadata.mode() & 0o022 != 0 {
+                return Err("Could not create a private first profile directory: shared-writable or symlinked path.");
+            }
+        }
+        Ok(())
+    };
+    validate_dirs(!create)?;
+    if create {
+        private::ensure_dirs(&base, &parent)
+            .map_err(|_| "Could not create the first profile directory.")?;
+        validate_dirs(true)?;
+    }
+    Ok((base, parent))
+}
+
+// Only suggest an existing default profile after refusing an unsafe shared
+// config path. This does not read the profile or select it automatically.
+pub(crate) fn safe_existing_default_profile(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok((_, parent)) = default_profile_parent(path, false) else {
+        return false;
+    };
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    std::fs::symlink_metadata(parent.join(name)).is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && (metadata.uid() == unsafe { libc::geteuid() } || metadata.uid() == 0)
+            && metadata.mode() & 0o077 == 0
+    })
 }
 
 const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
@@ -224,7 +297,7 @@ impl Wizard {
                 ) {
                     Ok(path) => {
                         self.draft = None;
-                        return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
+                        return format!("LLM profile saved: {}\nCurrent session unchanged. Exit, then start a new chat (no --session). Use --config with the saved path and the same --home / --workspace, if any. Retain --system if used.\nNo connection test was made. Export the chosen credential variable first if required.", crate::terminal_safe(&path.display().to_string(), false));
                     }
                     Err(note) => return note.into(),
                 }
@@ -317,13 +390,14 @@ impl Draft {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        if first_run && create_parent {
-            private::create_dir_all(parent)
-                .map_err(|_| "Could not create the first profile directory.")?;
-        }
-        let parent = parent
-            .canonicalize()
-            .map_err(|_| "Could not open the original config directory.")?;
+        let (anchor, parent) = if first_run && create_parent {
+            default_profile_parent(&loaded.config_file, true)?
+        } else {
+            let parent = parent
+                .canonicalize()
+                .map_err(|_| "Could not open the original config directory.")?;
+            (parent.clone(), parent)
+        };
         let id = uuid::Uuid::new_v4();
         let target = if first_run {
             parent.join(
@@ -336,7 +410,7 @@ impl Draft {
             parent.join(format!("llm-{id}.toml"))
         };
         let temp = parent.join(format!(".llm-{id}.tmp"));
-        let mut file = private::create_new(&parent, &temp, false)
+        let mut file = private::create_new(&anchor, &temp, false)
             .map_err(|_| "Could not create the private profile.")?;
         let result = (|| {
             file.write_all(contents.as_bytes())
@@ -349,13 +423,13 @@ impl Draft {
             crate::check_workspace_selection(&checked, home, workspace).map_err(|_| {
                 "The new profile conflicts with the existing command authority; nothing was saved."
             })?;
-            private::rename_new(&parent, &temp, &target).map_err(|_| {
+            private::rename_new(&anchor, &temp, &target).map_err(|_| {
                 "Could not publish the private profile without replacing an existing file."
             })?;
             Ok(target)
         })();
         if result.is_err() {
-            private::remove_quiet(&parent, &temp);
+            private::remove_quiet(&anchor, &temp);
         }
         result
     }
@@ -364,6 +438,86 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_profile_does_not_follow_the_shared_directory_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::os::unix::fs::symlink(&unrelated, root.path().join(".soulsteads")).unwrap();
+        let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
+        let home = root.path().join("session-data");
+        let loaded = first_run(&profile).unwrap();
+        let mut wizard = Wizard::new(true, true, None);
+        wizard.command("", &loaded, &home, None);
+        wizard.command("endpoint http://127.0.0.1:8000/v1", &loaded, &home, None);
+        wizard.command("model fixture", &loaded, &home, None);
+        wizard.command("key-env none", &loaded, &home, None);
+        assert!(wizard
+            .command("save", &loaded, &home, None)
+            .contains("Could not create"));
+        assert_eq!(std::fs::read_dir(&unrelated).unwrap().count(), 0);
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn default_profile_refuses_writable_base_and_shared_directories_without_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        for level in 0..3 {
+            let root = tempfile::tempdir().unwrap();
+            let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
+            let home = root.path().join("session-data");
+            let bad = match level {
+                0 => root.path().to_path_buf(),
+                1 => root.path().join(".soulsteads"),
+                _ => root.path().join(".soulsteads/harness"),
+            };
+            std::fs::create_dir_all(&bad).unwrap();
+            let original = bad.metadata().unwrap().permissions();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let loaded = first_run(&profile).unwrap();
+            let mut wizard = Wizard::new(true, true, None);
+            wizard.command("", &loaded, &home, None);
+            wizard.command("endpoint http://127.0.0.1:8000/v1", &loaded, &home, None);
+            wizard.command("model fixture", &loaded, &home, None);
+            wizard.command("key-env none", &loaded, &home, None);
+            let error = wizard.command("save", &loaded, &home, None);
+            std::fs::set_permissions(&bad, original).unwrap();
+            assert!(error.contains("shared-writable"), "{error}");
+            assert_eq!(std::fs::read_dir(&bad).unwrap().count(), 0);
+            assert!(!profile.exists());
+            assert!(!home.exists());
+        }
+    }
+
+    #[test]
+    fn existing_default_profile_suggestion_requires_private_file_and_safe_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
+        let (anchor, parent) = default_profile_parent(&profile, true).unwrap();
+        let physical = parent.join("llm-profile.toml");
+        let mut file = private::create_new(&anchor, &physical, false).unwrap();
+        file.write_all(b"existing fixture").unwrap();
+        drop(file);
+        assert!(safe_existing_default_profile(&profile));
+        std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!safe_existing_default_profile(&profile));
+        std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let shared = root.path().join(".soulsteads");
+        let original = shared.metadata().unwrap().permissions();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!safe_existing_default_profile(&profile));
+        std::fs::set_permissions(&shared, original).unwrap();
+        assert!(safe_existing_default_profile(&profile));
+        assert_eq!(std::fs::read(&physical).unwrap(), b"existing fixture");
+        let unrelated = root.path().join("other.toml");
+        std::fs::copy(&physical, &unrelated).unwrap();
+        std::fs::remove_file(&physical).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &physical).unwrap();
+        assert!(!safe_existing_default_profile(&profile));
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"existing fixture");
+    }
 
     #[test]
     fn draft_references_only_the_explicit_credential_and_leaves_original_untouched() {
