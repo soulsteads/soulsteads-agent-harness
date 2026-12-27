@@ -20,35 +20,7 @@ jobs:
           persist-credentials: false
           submodules: false
       - name: Verify pinned Platform source and components
-        shell: bash
-        env:
-          PLATFORM_COMMIT: ea2e08ec4a86508fa34d7a32b639c0ee8504b59a
-          PLATFORM_MANIFEST_SHA256: 31fabbb6a6fdf8706dd166fff7be455f5b94bb0685a5d6512a2b9ba6cd063fcd
-        run: |
-          set -euo pipefail
-          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-          export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
-          [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ -f .gitmodules && ! -L .gitmodules ]]
-          modules=$(git rev-parse HEAD:.gitmodules)
-          [[ "$(git ls-tree HEAD -- .gitmodules)" == "100644 blob $modules"$'\t.gitmodules' ]]
-          [[ "$(git ls-files --stage -- .gitmodules)" == "100644 $modules 0"$'\t.gitmodules' ]]
-          [[ "$(git hash-object --no-filters .gitmodules)" == "$modules" ]]
-          git config --no-includes --blob HEAD:.gitmodules -z --list |
-            cmp -s - <(printf '%s\0' $'submodule.platform.path\nplatform' \
-              $'submodule.platform.url\nhttps://github.com/soulsteads/soulsteads-platform')
-          [[ "$(git ls-tree HEAD -- platform)" == "160000 commit $PLATFORM_COMMIT"$'\tplatform' ]]
-          [[ "$(git ls-files --stage -- platform)" == "160000 $PLATFORM_COMMIT 0"$'\tplatform' ]]
-          # Fresh checkout: reject any pre-existing local submodule URL override.
-          if git config --local --get-all submodule.platform.url >/dev/null; then
-            exit 1
-          fi
-          git -c submodule.recurse=false -c credential.helper= submodule update --init --checkout -- platform
-          python3 -B platform/tooling/component_bundle.py verify-consumer \
-            --consumer . --bundle vendor/soulsteads-platform \
-            --commit "$PLATFORM_COMMIT" --component python-release --component rust-sse-framing \
-            --manifest-sha256 "$PLATFORM_MANIFEST_SHA256"
-          (cd vendor && shasum -a 256 -c soulsteads-platform.sha256)
+        run: bash scripts/verify-platform.sh
       - name: Cache Rust dependency downloads
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         continue-on-error: true
@@ -76,35 +48,7 @@ jobs:
           persist-credentials: false
           submodules: false
       - name: Verify pinned Platform source and components
-        shell: bash
-        env:
-          PLATFORM_COMMIT: ea2e08ec4a86508fa34d7a32b639c0ee8504b59a
-          PLATFORM_MANIFEST_SHA256: 31fabbb6a6fdf8706dd166fff7be455f5b94bb0685a5d6512a2b9ba6cd063fcd
-        run: |
-          set -euo pipefail
-          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-          export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
-          [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ -f .gitmodules && ! -L .gitmodules ]]
-          modules=$(git rev-parse HEAD:.gitmodules)
-          [[ "$(git ls-tree HEAD -- .gitmodules)" == "100644 blob $modules"$'\t.gitmodules' ]]
-          [[ "$(git ls-files --stage -- .gitmodules)" == "100644 $modules 0"$'\t.gitmodules' ]]
-          [[ "$(git hash-object --no-filters .gitmodules)" == "$modules" ]]
-          git config --no-includes --blob HEAD:.gitmodules -z --list |
-            cmp -s - <(printf '%s\0' $'submodule.platform.path\nplatform' \
-              $'submodule.platform.url\nhttps://github.com/soulsteads/soulsteads-platform')
-          [[ "$(git ls-tree HEAD -- platform)" == "160000 commit $PLATFORM_COMMIT"$'\tplatform' ]]
-          [[ "$(git ls-files --stage -- platform)" == "160000 $PLATFORM_COMMIT 0"$'\tplatform' ]]
-          # Fresh checkout: reject any pre-existing local submodule URL override.
-          if git config --local --get-all submodule.platform.url >/dev/null; then
-            exit 1
-          fi
-          git -c submodule.recurse=false -c credential.helper= submodule update --init --checkout -- platform
-          python3 -B platform/tooling/component_bundle.py verify-consumer \
-            --consumer . --bundle vendor/soulsteads-platform \
-            --commit "$PLATFORM_COMMIT" --component python-release --component rust-sse-framing \
-            --manifest-sha256 "$PLATFORM_MANIFEST_SHA256"
-          (cd vendor && shasum -a 256 -c soulsteads-platform.sha256)
+        run: bash scripts/verify-platform.sh
       - name: Test native release manifest rules offline
         run: python3 -B -m unittest discover -s tests -p test_native_release_assets.py -v
       - name: Install pinned Rust
@@ -182,35 +126,7 @@ jobs:
           persist-credentials: false
           submodules: false
       - name: Verify pinned Platform source and components
-        shell: bash
-        env:
-          PLATFORM_COMMIT: ea2e08ec4a86508fa34d7a32b639c0ee8504b59a
-          PLATFORM_MANIFEST_SHA256: 31fabbb6a6fdf8706dd166fff7be455f5b94bb0685a5d6512a2b9ba6cd063fcd
-        run: |
-          set -euo pipefail
-          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-          export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
-          [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ -f .gitmodules && ! -L .gitmodules ]]
-          modules=$(git rev-parse HEAD:.gitmodules)
-          [[ "$(git ls-tree HEAD -- .gitmodules)" == "100644 blob $modules"$'\t.gitmodules' ]]
-          [[ "$(git ls-files --stage -- .gitmodules)" == "100644 $modules 0"$'\t.gitmodules' ]]
-          [[ "$(git hash-object --no-filters .gitmodules)" == "$modules" ]]
-          git config --no-includes --blob HEAD:.gitmodules -z --list |
-            cmp -s - <(printf '%s\0' $'submodule.platform.path\nplatform' \
-              $'submodule.platform.url\nhttps://github.com/soulsteads/soulsteads-platform')
-          [[ "$(git ls-tree HEAD -- platform)" == "160000 commit $PLATFORM_COMMIT"$'\tplatform' ]]
-          [[ "$(git ls-files --stage -- platform)" == "160000 $PLATFORM_COMMIT 0"$'\tplatform' ]]
-          # Fresh checkout: reject any pre-existing local submodule URL override.
-          if git config --local --get-all submodule.platform.url >/dev/null; then
-            exit 1
-          fi
-          git -c submodule.recurse=false -c credential.helper= submodule update --init --checkout -- platform
-          python3 -B platform/tooling/component_bundle.py verify-consumer \
-            --consumer . --bundle vendor/soulsteads-platform \
-            --commit "$PLATFORM_COMMIT" --component python-release --component rust-sse-framing \
-            --manifest-sha256 "$PLATFORM_MANIFEST_SHA256"
-          (cd vendor && shasum -a 256 -c soulsteads-platform.sha256)
+        run: bash scripts/verify-platform.sh
       - name: Install the pinned published archive and exercise first use
         shell: bash
         run: |
