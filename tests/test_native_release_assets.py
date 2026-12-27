@@ -141,6 +141,8 @@ class NativeReleaseTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertNotIn("contents: write", workflow)
         self.assertIn("pull_request:", workflow)
+        for source_input in (".gitmodules", "platform", "vendor/**"):
+            self.assertIn(f"      - {source_input}\n", workflow)
         self.assertIn('fromJSON(github.event_name == ', workflow)
         self.assertNotIn("vars.HARNESS", workflow)
         self.assertNotIn("push:", workflow)
