@@ -2,6 +2,14 @@ use super::*;
 use serde_json::json;
 use std::time::Duration;
 
+// Exact source-only Platform scanner; Harness selects only mixed line endings.
+#[allow(
+    dead_code,
+    reason = "standalone shared scanner also supports literal-pair consumers"
+)]
+#[path = "../../vendor/soulsteads-platform/sse_framing.rs"]
+mod platform_sse_framing;
+
 pub struct OpenAiCompat {
     client: reqwest::Client,
     url: String,
@@ -975,30 +983,15 @@ fn dispatch_sse_events(
 }
 
 fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    let mut line_ends = 0;
-    let mut start = 0;
-    while i < buf.len() {
-        let width = match buf[i] {
-            10 => 1,
-            13 if i + 1 < buf.len() && buf[i + 1] == 10 => 2,
-            13 => 1,
-            _ => {
-                line_ends = 0;
-                i += 1;
-                continue;
-            }
-        };
-        if line_ends == 0 {
-            start = i;
-        }
-        line_ends += 1;
-        i += width;
-        if line_ends == 2 {
-            return Some((start, i - start));
-        }
+    use platform_sse_framing::{scan_first_blank_line, BlankLinePolicy, BlankLineScan};
+    let bound = std::num::NonZeroUsize::new(buf.len())?;
+    match scan_first_blank_line(buf, BlankLinePolicy::AdjacentLineEndTokens, bound) {
+        BlankLineScan::Complete {
+            separator_start,
+            frame_end,
+        } => Some((separator_start, frame_end - separator_start)),
+        BlankLineScan::Incomplete | BlankLineScan::LimitExceeded => None,
     }
-    None
 }
 
 #[cfg(test)]

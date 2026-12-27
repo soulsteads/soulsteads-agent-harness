@@ -5,6 +5,12 @@
       "file": "platform_release.py",
       "sha256": "94167973b49de7e6d383ad2b15b32dca9109d2d417ea67bbbec956c2e2a4f0f1",
       "source": "tooling/platform_release.py"
+    },
+    "rust-sse-framing": {
+      "bytes": 4075,
+      "file": "sse_framing.rs",
+      "sha256": "e18efa587fc89dd03c7821493d0bb50261f53fb7a05d546e08179b876b9f1eca",
+      "source": "crates/platform-core/src/sse_framing.rs"
     }
   },
   "repository": "https://github.com/soulsteads/soulsteads-platform",
