@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 struct Entry {
     id: String,
     title: String,
+    comparison: Vec<String>,
     model: String,
     age: String,
     searchable: String,
@@ -63,6 +64,7 @@ impl Picker {
                     let searchable = format!("{} {title} {model}", session.id).to_lowercase();
                     Entry {
                         id: session.id,
+                        comparison: Vec::new(),
                         title,
                         model,
                         age: age(now.duration_since(session.modified).unwrap_or_default()),
@@ -90,6 +92,7 @@ impl Picker {
                 .map(|(index, choice)| Entry {
                     id: (index + 1).to_string(),
                     title: choice.model.clone(),
+                    comparison: choice.comparison.clone(),
                     model: choice.id.clone(),
                     age: choice.origin.clone(),
                     searchable: format!("{} {} {}", choice.model, choice.id, choice.origin)
@@ -126,6 +129,7 @@ impl Picker {
                         model: String::new(),
                         resume: false,
                         turn: Some(turn),
+                        comparison: Vec::new(),
                     }
                 })
                 .collect(),
@@ -221,28 +225,34 @@ impl Picker {
                     .wrap(Wrap { trim: false })
                     .block(block(" Review fork ", EDGE));
                 }
-                Paragraph::new(vec![
+                let mut lines = vec![
                     styled(format!("Model: {}", safe(&entry.title, 256, false)), INK),
                     styled(format!("Profile: {}", safe(&entry.model, 120, false)), INK),
-                    styled(format!("Endpoint: {}", safe(&entry.age, 200, false)), INK),
-                    styled(
-                        if entry.resume {
-                            "y uses saved model · Esc cancels"
-                        } else {
-                            "y starts fresh · Esc cancels"
-                        },
-                        MUTED,
-                    ),
-                ])
-                .wrap(Wrap { trim: false })
-                .block(block(
+                ];
+                lines.extend(
+                    entry
+                        .comparison
+                        .iter()
+                        .map(|line| styled(line.clone(), INK)),
+                );
+                lines.push(styled(
                     if entry.resume {
-                        " Review saved model "
+                        "y uses saved model · Esc cancels"
                     } else {
-                        " Review new chat "
+                        "y starts fresh · Esc cancels"
                     },
-                    EDGE,
-                ))
+                    TEAL,
+                ));
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block(
+                        if entry.resume {
+                            " Review saved model "
+                        } else {
+                            " Review new chat "
+                        },
+                        EDGE,
+                    ))
             });
             if let Some(details) = details {
                 self.page_size = usize::from(

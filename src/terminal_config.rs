@@ -4,6 +4,7 @@ use soulsteads_harness::{
     config::{Config, Loaded, ProviderConfig},
     instructions::sha256_hex,
     private,
+    provider::{OfflineIdentity, Provider},
 };
 use std::{
     io::{Read, Write},
@@ -334,10 +335,58 @@ fn safe_origin(raw: &str) -> String {
         .unwrap_or_else(|| "(not set or hidden for privacy)".into())
 }
 
+/// Compare adapter declarations locally. Neither endpoint paths nor arbitrary
+/// provider options belong on the terminal.
+fn profile_comparison(active: &ProviderConfig, candidate: &ProviderConfig) -> Option<Vec<String>> {
+    let selected = OfflineIdentity::from_config(candidate).ok()?;
+    let next = selected.capabilities();
+    let previous = OfflineIdentity::from_config(active).ok();
+    let old = previous.as_ref().map(Provider::capabilities);
+    let origin = |provider: &ProviderConfig| {
+        let url = endpoint(&provider.resolve_base_url().ok()?)?;
+        Some(url.origin().ascii_serialization())
+    };
+    let target = origin(candidate)?;
+    let mut lines = Vec::new();
+    let route = match (previous.as_ref(), origin(active)) {
+        (Some(current), Some(_)) if current.endpoint_id() == selected.endpoint_id() => {
+            "Same endpoint".to_string()
+        }
+        (Some(_), Some(source)) if source == target => "Endpoint path changes".to_string(),
+        (Some(_), Some(source)) => format!("From: {source}"),
+        _ => "Current endpoint unavailable".to_string(),
+    };
+    lines.push(route);
+    lines.push(format!("Endpoint: {target}"));
+    fn transition(before: Option<&str>, after: &str) -> String {
+        match before {
+            Some(value) if value == after => after.into(),
+            Some(value) => format!("{value} → {after}"),
+            None => format!("? → {after}"),
+        }
+    }
+    let flag = |enabled: bool| if enabled { "on" } else { "off" };
+    lines.push(format!(
+        "API: {}",
+        transition(old.as_ref().map(|c| c.provider), next.provider)
+    ));
+    lines.push(format!(
+        "Vision {} · Stream {}",
+        transition(old.as_ref().map(|c| flag(c.vision)), flag(next.vision)),
+        transition(
+            old.as_ref().map(|c| flag(c.streaming)),
+            flag(next.streaming)
+        )
+    ));
+    lines.push("Declared settings · same grants".into());
+    Some(lines)
+}
+
 pub(crate) struct ProfileChoice {
     pub id: String,
     pub model: String,
     pub origin: String,
+    pub comparison: Vec<String>,
     pub configured_provider: ProviderConfig,
     pub active: bool,
     pub resume: bool,
@@ -348,6 +397,7 @@ pub(crate) struct ProfileChoice {
 pub(crate) fn profiles(
     loaded: &Loaded,
     current: Option<&str>,
+    override_model: Option<&str>,
 ) -> Result<Vec<ProfileChoice>, &'static str> {
     use std::os::unix::fs::MetadataExt;
     const MAX_BYTES: usize = 1024 * 1024;
@@ -396,6 +446,10 @@ pub(crate) fn profiles(
             let initial = files.remove(index);
             files.insert(0, initial);
         }
+    }
+    let mut active = loaded.config.provider.clone();
+    if let Some(model) = override_model {
+        active.model = Some(model.to_owned());
     }
     let mut choices = Vec::new();
     for id in files.into_iter().take(64) {
@@ -450,7 +504,11 @@ pub(crate) fn profiles(
         if compatible.validate().is_err() {
             continue;
         }
+        let Some(comparison) = profile_comparison(&active, &parsed) else {
+            continue;
+        };
         choices.push(ProfileChoice {
+            comparison,
             active: current.map_or_else(|| name == std::ffi::OsStr::new(&id), |name| name == id),
             id,
             model,
@@ -718,6 +776,38 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_comparison_shows_declared_differences_without_endpoint_paths_or_credentials() {
+        let active = ProviderConfig {
+            base_url: Some("https://example.org/private-alpha".into()),
+            model: Some("current".into()),
+            ..Default::default()
+        };
+        let mut candidate = ProviderConfig {
+            base_url: Some("https://example.org/private-beta".into()),
+            kind: Some("openai-responses".into()),
+            api_key_env: Some("PRIVATE_KEY_NAME".into()),
+            stream: Some(true),
+            vision: Some(true),
+            ..active.clone()
+        };
+        let lines = profile_comparison(&active, &candidate).unwrap().join("\n");
+        assert!(lines.contains("Endpoint path changes"));
+        assert!(lines.contains("Endpoint: https://example.org"));
+        assert!(lines.contains("API: openai-compat → openai-responses"));
+        assert!(lines.contains("Vision off → on · Stream off → on"));
+        assert!(!lines.contains("private"));
+        assert!(!lines.contains("PRIVATE_KEY_NAME"));
+        candidate.base_url = Some("https://example.org/private-alpha/".into());
+        assert_eq!(
+            profile_comparison(&active, &candidate).unwrap()[0],
+            "Same endpoint"
+        );
+        let missing = profile_comparison(&ProviderConfig::default(), &active).unwrap();
+        assert_eq!(missing[0], "Current endpoint unavailable");
+        assert!(missing[3].contains("Vision ? → off"));
+    }
 
     #[test]
     fn default_profile_does_not_follow_the_shared_directory_symlink() {

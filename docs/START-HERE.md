@@ -183,8 +183,14 @@ command lists IDs outside the picker.
 The terminal header shows the current model and profile filename. Press F7
 or enter `/model` to find private TOML profiles next to the launch config.
 Filter by model, profile filename, or endpoint origin. Press Enter to review
-the model, profile, and endpoint, then `y` to apply the choice. Escape
-returns to your chat and draft. If a saved chat needs its original model,
+the selected model, profile, endpoint origin, API, vision and streaming.
+An arrow shows a change from the current setting to the selected one.
+A question mark means the current value is unavailable. If only the endpoint
+path differs, Harness flags that change while keeping both paths private.
+These settings come from local configuration. The picker makes no network
+requests to verify server support.
+
+Press `y` to apply the choice. Escape returns to your chat and draft. If a saved chat needs its original model,
 choosing a profile with the same model, provider, and endpoint lets you
 continue that chat with its draft. Choosing a different model starts a
 fresh chat.

@@ -3440,6 +3440,7 @@ fn select_chat_profile(
     ui: &terminal_ui::View,
     loaded: &soulsteads_harness::config::Loaded,
     current: Option<&str>,
+    override_model: Option<&str>,
     choices: &mut Vec<terminal_config::ProfileChoice>,
     line: &str,
 ) -> Option<terminal_config::ProfileChoice> {
@@ -3448,7 +3449,7 @@ fn select_chat_profile(
             ui.notice("Use /model to review the saved profiles.".into());
             return None;
         }
-        match terminal_config::profiles(loaded, current) {
+        match terminal_config::profiles(loaded, current, override_model) {
             Ok(mut profiles) => {
                 ui.show_profiles(&mut profiles);
                 *choices = profiles;
@@ -3824,6 +3825,7 @@ async fn chat(
                         ui,
                         &loaded,
                         active_profile.as_deref(),
+                        sel.model.as_deref(),
                         &mut profile_choices,
                         t,
                     ) {
@@ -4088,6 +4090,7 @@ async fn chat(
                         ui,
                         &loaded,
                         active_profile.as_deref(),
+                        sel.model.as_deref(),
                         &mut profile_choices,
                         t,
                     ) {

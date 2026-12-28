@@ -987,6 +987,10 @@ async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     let mut profile = bytes.parse::<toml::Table>().unwrap();
     profile["provider"]["base_url"] = alternate.url.clone().into();
     profile["provider"]["model"] = "alternate-review-model".into();
+    profile["provider"]
+        .as_table_mut()
+        .unwrap()
+        .insert("vision".into(), true.into());
     let path = dir.path().join("alternate.toml");
     std::fs::write(&path, toml::to_string(&profile).unwrap()).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1023,6 +1027,16 @@ async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     pty.type_bytes(b"\r");
     assert!(pty.wait_for_rendered("Review new chat", 5));
     assert!(pty.wait_for_rendered("Profile: alternate.toml", 5));
+    let origin = |url: &str| {
+        reqwest::Url::parse(url)
+            .unwrap()
+            .origin()
+            .ascii_serialization()
+    };
+    assert!(pty.wait_for_rendered(&format!("From: {}", origin(&initial.url)), 5));
+    assert!(pty.wait_for_rendered(&format!("Endpoint: {}", origin(&alternate.url)), 5));
+    assert!(pty.wait_for_rendered("Vision off → on · Stream off", 5));
+    assert!(pty.wait_for_rendered("Declared settings · same grants", 5));
     assert!(pty.wait_for_rendered("y starts fresh", 5));
     assert!(alternate.requests.lock().unwrap().is_empty());
     pty.type_bytes(b"y");
@@ -1044,10 +1058,12 @@ async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     pty.type_bytes(b"\x1b[18~other-endpoint\r");
     assert!(pty.wait_for_rendered("Review new chat", 5));
     assert!(pty.wait_for_rendered("Profile: other-endpoint.toml", 5));
+    assert!(pty.wait_for_rendered("Same endpoint", 5));
     pty.type_bytes(b"\x1b");
     assert!(pty.wait_for_rendered("held for saved model", 5));
     pty.type_bytes(b"\x1b[18~tester.toml\r");
     assert!(pty.wait_for_rendered("Review saved model", 5));
+    assert!(pty.wait_for_rendered("Vision on → off · Stream off", 5));
     assert!(pty.wait_for_rendered("y uses saved model", 5));
     pty.type_bytes(b"y");
     assert!(pty.wait_for_rendered("Model: fake-model", 5));
