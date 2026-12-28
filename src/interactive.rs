@@ -556,10 +556,12 @@ pub fn approval_details(req: &ApprovalRequest) -> Result<String, String> {
         let mut text =
             String::from("Files are replaced individually. Recovery is saved locally.\n");
         for file in files {
-            text.push_str(&format!(
-                "\n{} · line {}\n- {}\n+ {}\n",
-                file["path"], file["line"], file["old_string"], file["new_string"]
-            ));
+            text.push('\n');
+            text.push_str(
+                file["diff"]
+                    .as_str()
+                    .ok_or("The edit review is unavailable")?,
+            );
         }
         text
     } else {

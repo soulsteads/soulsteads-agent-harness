@@ -2023,6 +2023,15 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
     pty.type_bytes(b"review fresh source\r");
     assert!(pty.wait_for_rendered("Review workspace edits", 5));
     assert!(pty.wait_for_rendered("Type yes", 5));
+    for row in [
+        "line 1, column 1",
+        r#"- 1 | "apple""#,
+        r#"+ 1 | "pear""#,
+        r#"- 1 | "berry""#,
+        r#"+ 1 | "plum""#,
+    ] {
+        assert!(pty.wait_for_rendered(row, 5), "missing {row}");
+    }
     pty.type_bytes(b"yes\r");
     assert!(pty.wait_for_rendered("Fresh round complete", 5));
     assert!(pty.wait_for_rendered("Workspace edit", 5));

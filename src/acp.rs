@@ -517,11 +517,25 @@ struct AcpApprover {
 #[async_trait]
 impl Approver for AcpApprover {
     async fn approve(&self, req: &ApprovalRequest, cancel: &CancellationToken) -> ApprovalDecision {
-        let fields = s::ToolCallUpdateFields::new()
+        let mut fields = s::ToolCallUpdateFields::new()
             .title(tool_title(&req.tool, &req.arguments))
             .kind(tool_kind(&req.tool))
             .status(s::ToolCallStatus::Pending)
             .raw_input(req.arguments.clone());
+        if req.tool == crate::workspace_edit::TOOL {
+            // ACP Diff denotes whole-file contents. These are exact fragments,
+            // so present the same numbered text as the terminal instead.
+            let details = match crate::interactive::approval_details(req) {
+                Ok(details) => details,
+                Err(reason) => {
+                    return ApprovalDecision::Deny {
+                        source: "acp_client".into(),
+                        reason,
+                    }
+                }
+            };
+            fields = fields.content(vec![s::ToolCallContent::from(text_block(details))]);
+        }
         let options = vec![
             s::PermissionOption::new(
                 "allow",

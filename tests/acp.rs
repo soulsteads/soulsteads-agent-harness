@@ -537,6 +537,51 @@ async fn router_rate_limit_beyond_turn_deadline_is_actionable() {
 }
 
 #[tokio::test]
+async fn edit_permission_shows_only_numbered_fragments_and_honors_denial() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"edits":[{"path":"a.txt","old_string":"old\nnext","new_string":"new"}]}"#;
+    let srv = start(vec![
+        ok(calls_body(&[("c1", "edit_files", args)])),
+        ok(text_body("declined")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["edit_files"];
+    let file = s.workspace().join("a.txt");
+    let original = "private\nλ old\nnext suffix";
+    std::fs::write(&file, original).unwrap();
+    let rec = Rec::new(Perm::Reject);
+    client!(rec)
+        .connect_with(transport(&s), async |cx| {
+            init(&cx).await;
+            let sid = new_session(&cx, &s.workspace()).await?;
+            prompt(&cx, &sid, text("edit a.txt")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let perms = rec.perms.lock().unwrap();
+    assert_eq!(perms.len(), 1);
+    let permission = serde_json::to_value(&perms[0]).unwrap();
+    let call = &permission["toolCall"];
+    let change = &call["rawInput"]["files"][0];
+    assert_eq!(change["line"], 2);
+    assert_eq!(change["column"], 3);
+    assert_eq!(change["old_string"], "old\nnext");
+    let shown = call["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(shown.contains("line 2, column 3"));
+    for line in [r#"- 2 | "old\n""#, r#"- 3 | "next""#, r#"+ 2 | "new""#] {
+        assert!(shown.contains(line));
+        assert!(change["diff"].as_str().unwrap().contains(line));
+    }
+    for hidden in ["private", "suffix"] {
+        assert!(!permission.to_string().contains(hidden));
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    assert!(!s.home().join("workspace-edits").exists());
+}
+
+#[tokio::test]
 async fn prompt_with_tool_call_streams_updates_and_permission_allows_write() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![

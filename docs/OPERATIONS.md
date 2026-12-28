@@ -161,8 +161,15 @@ Grant the tools the task needs:
 ### Review an edit across existing files
 
 Add `edit_files` to `grants.tools` to let Harness propose a batch of exact
-replacements. The terminal shows each file and line, the text to remove, and
-its replacement. Page Down shows the rest of the review on smaller screens.
+replacements. The old text must occur exactly once, including overlapping
+matches. The terminal, ACP permission request and CLI preview show the file,
+starting line and column (both count from one, with one column per Unicode
+scalar value), and numbered fragments. A minus sign marks removed text and
+a plus sign marks its replacement. Quotes and escapes make spaces, tabs and
+line endings visible. The preview omits surrounding file text. CLI and ACP
+also include the original strings and a `diff` field for each change.
+
+Page Down shows the rest of the terminal review on smaller screens.
 Type `yes` and press Enter to apply that batch, or press Escape to decline.
 Each batch requires its own approval. A stale review stops before the next
 write. Reopen the files and review a fresh edit if the source changed.

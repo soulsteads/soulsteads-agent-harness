@@ -163,6 +163,10 @@ impl Directory {
 struct FileEdit {
     edit: Edit,
     line: usize,
+    // Only fresh previews use this display coordinate. Keep receipts and
+    // existing recovery manifests independent of how we display the diff.
+    #[serde(skip)]
+    column: usize,
     parent: Directory,
     stamp: Stamp,
     before: String,
@@ -180,6 +184,8 @@ pub struct Review {
 pub struct Change<'a> {
     pub path: &'a str,
     pub line: usize,
+    pub column: usize,
+    pub diff: String,
     pub old_string: &'a str,
     pub new_string: &'a str,
     pub before_sha256: String,
@@ -348,22 +354,20 @@ pub fn preview(
             return Err(refuse("two paths resolve to the same file"));
         }
         let before = load_file(&file, &stamp, cap).map_err(|e| describe_path(&edit.path, e))?;
-        let mut matches = before.match_indices(&edit.old_string);
-        let index = match (matches.next(), matches.next()) {
-            (Some((index, _)), None) => index,
-            (None, _) => {
-                return Err(refuse(format!(
-                    "{}: exact old text was not found",
-                    edit.path
-                )))
-            }
-            _ => {
-                return Err(refuse(format!(
-                    "{}: include more context to make the old text unique",
-                    edit.path
-                )))
-            }
+        let Some(index) = before.find(&edit.old_string) else {
+            return Err(refuse(format!(
+                "{}: exact old text was not found",
+                edit.path
+            )));
         };
+        // A second occurrence can overlap the first, e.g. "aaa" in "aaaa".
+        let next = index + edit.old_string.chars().next().unwrap().len_utf8();
+        if before[next..].contains(&edit.old_string) {
+            return Err(refuse(format!(
+                "{}: include more context to make the old text unique",
+                edit.path
+            )));
+        }
         if before.len() - edit.old_string.len() + edit.new_string.len() > cap {
             return Err(refuse(format!(
                 "{}: edited file exceeds the edit budget",
@@ -372,10 +376,12 @@ pub fn preview(
         }
         let after = before.replacen(&edit.old_string, &edit.new_string, 1);
         let line = 1 + before[..index].bytes().filter(|b| *b == b'\n').count();
+        let column = 1 + before[..index].rsplit('\n').next().unwrap().chars().count();
         budget += before.len().max(after.len());
         files.push(FileEdit {
             edit,
             line,
+            column,
             parent: identity,
             stamp,
             before,
@@ -389,19 +395,41 @@ pub fn preview(
     })
 }
 
+impl FileEdit {
+    fn change(&self) -> Change<'_> {
+        use std::fmt::Write;
+        let column = self.column;
+        let mut diff = format!(
+            "{:?} · line {}, column {column}\n",
+            self.edit.path, self.line
+        );
+        for (marker, fragment) in [('-', &self.edit.old_string), ('+', &self.edit.new_string)] {
+            if fragment.is_empty() {
+                diff.push_str("+ (delete)\n");
+                continue;
+            }
+            for (index, part) in fragment.split_inclusive('\n').enumerate() {
+                // Quote every row separately. Tabs, control characters, line endings
+                // and whitespace at either end must stay visible during approval.
+                writeln!(diff, "{marker} {} | {part:?}", self.line + index).unwrap();
+            }
+        }
+        Change {
+            path: &self.edit.path,
+            line: self.line,
+            column,
+            diff,
+            old_string: &self.edit.old_string,
+            new_string: &self.edit.new_string,
+            before_sha256: digest(self.before.as_bytes()),
+            after_sha256: digest(self.after.as_bytes()),
+        }
+    }
+}
+
 impl Review {
     pub fn changes(&self) -> Vec<Change<'_>> {
-        self.files
-            .iter()
-            .map(|file| Change {
-                path: &file.edit.path,
-                line: file.line,
-                old_string: &file.edit.old_string,
-                new_string: &file.edit.new_string,
-                before_sha256: digest(file.before.as_bytes()),
-                after_sha256: digest(file.after.as_bytes()),
-            })
-            .collect()
+        self.files.iter().map(FileEdit::change).collect()
     }
 
     pub fn receipt(&self) -> io::Result<String> {
@@ -728,6 +756,50 @@ mod tests {
             &CancellationToken::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn review_numbers_exact_fragments_without_exposing_neighboring_text() {
+        let (_temp, root, _home) = fixtures();
+        std::fs::write(root.join("a.txt"), "private\nλ old\r\n\tend suffix").unwrap();
+        let request = br#"{"edits":[{"path":"a.txt","old_string":"old\r\n\tend","new_string":"new\n\u001b[2J\n "},{"path":"b.txt","old_string":"berry","new_string":""}]}"#;
+        let review = preview(
+            &root,
+            read_edits(request.as_slice()).unwrap(),
+            4096,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let changes = review.changes();
+        assert_eq!((changes[0].line, changes[0].column), (2, 3));
+        assert_eq!(
+            changes[0].diff,
+            r#""a.txt" · line 2, column 3
+- 2 | "old\r\n"
+- 3 | "\tend"
++ 2 | "new\n"
++ 3 | "\u{1b}[2J\n"
++ 4 | " "
+"#
+        );
+        assert!(changes[1].diff.ends_with("- 1 | \"berry\"\n+ (delete)\n"));
+    }
+
+    #[test]
+    fn overlapping_replacements_have_no_unique_review_position() {
+        let (_temp, root, home) = fixtures();
+        std::fs::write(root.join("a.txt"), "λλλ").unwrap();
+        let request = r#"{"edits":[{"path":"a.txt","old_string":"λλ","new_string":"λ"}]}"#;
+        let error = preview(
+            &root,
+            read_edits(request.as_bytes()).unwrap(),
+            4096,
+            &CancellationToken::new(),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("unique"));
+        assert!(!home.exists());
     }
 
     #[test]
