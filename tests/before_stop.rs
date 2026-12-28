@@ -539,7 +539,9 @@ async fn checker_timeout_fails_closed_and_is_not_extended() {
     assert_eq!(decisions(&f.journal(&o.session_id)), ["timeout"]);
 }
 
-#[tokio::test]
+// Let only the scripted checker delay advance the deadline. Journal writes
+// on a busy host can otherwise exhaust the run before the check starts.
+#[tokio::test(start_paused = true)]
 async fn run_deadline_during_check_takes_precedence_over_the_check_timeout() {
     let f = fx(
         "deadline_secs = 1",
@@ -547,6 +549,7 @@ async fn run_deadline_during_check_takes_precedence_over_the_check_timeout() {
         vec![text("done"), delayed(4_000, complete_citing_tools())],
     );
     let o = f.run("t", None).await;
+    assert_eq!(f.calls(), 2, "the checker must have started");
     assert_eq!(o.status, RunStatus::TimedOut, "{o:?}");
     assert_eq!(decisions(&f.journal(&o.session_id)), ["timeout"]);
 }
