@@ -24,8 +24,13 @@ These existing file and execution boundaries stay host-local. A future team cont
 The standalone Rust test uses only the standard library and exclusively owns a disposable private temporary directory and a tiny fixture-only event file. It does not import the Harness runtime, open real Harness sessions, launch a child, use a provider, open a listener, execute a tool or command, acquire credentials, or create a production schema. No dependencies were added; direct compilation avoids building the native application. Use a Rust toolchain and Linux or macOS:
 
 ```sh
-rustc --edition=2021 --test -D warnings tests/team_session_receipt_contract.rs -o /tmp/harness-team-receipt-contract-test
-/tmp/harness-team-receipt-contract-test
+(
+  test_dir=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$test_dir"' EXIT
+  rustc --edition=2021 --test -D warnings tests/team_session_receipt_contract.rs \
+    -o "$test_dir/team-receipt-test" &&
+  "$test_dir/team-receipt-test"
+)
 ```
 
 The file is also a normal Cargo integration-test target, but this change was qualified with the direct compiler only. Do not treat that as a full Cargo/native integration run.
@@ -35,7 +40,7 @@ The file is also a normal Cargo integration-test target, but this change was qua
 - A synthetic verified worker scope is workspace + worker + generation. A separate synthetic operator-approved reference fixes host, parent, child native session, working-directory reference and tool-policy reference. An exact task/goal binding must match both. The test uses opaque nonzero integer IDs to represent metadata; production IDs, verification and lifecycle are separate design work.
 - Same task/goal labels in different workspaces do not alias. A sibling worker cannot read a task, and a mismatched parent, child, host, directory or policy cannot recover it. The same host-local child or attempt/receipt ID cannot attach to a different task; a parent may own multiple children only within its workspace.
 - Record the attempt before the pure test counter increment. Exact confirmed and known-no-effect receipts are terminal. Missing or ambiguous observations are Unknown, never automatic retry. Reconciliation requires the exact binding and attempt and explicit known evidence; a different task or receipt cannot substitute.
-- Close and reopen the actual fixture event file, fsync each metadata record, and compare state. Reopening with pending attempts first requires explicit stopped-owner recovery; a stale acknowledgment cannot confirm one. The Rust mutable ownership boundary prevents simultaneous open ledgers **within this fixture only**. An actual inter-process stop/lock/fencing protocol must be verified separately before production recovery. Recovery changes unresolved attempts to Unknown without launching anything.
+- Close and reopen the actual fixture event file, fsync each metadata record, and compare state. Reopening with pending attempts first requires explicit stopped-owner recovery; a stale acknowledgment cannot confirm one. The Rust mutable ownership boundary prevents simultaneous open ledgers **within this fixture only**. An actual inter-process stop/lock/fencing protocol must be verified separately before production recovery. Recovery changes unresolved attempts to Unknown without launching anything. Preflight capacity for all markers, retain the recovery-pending gate until they all persist, and poison the in-process reference on a write failure. Actual bounded-capacity and injected second-marker failure negatives preserve the pending gate; a stopped reopen records each remaining unknown marker without replay.
 - Revoked generation cannot read, recover, reserve, complete or relaunch old work after the same synthetic worker is reenrolled. A fresh grant, new task and new approved native reference provide the positive control. Previously committed effects are not erased. Torn fixture metadata is rejected without repair.
 
 The actual executed tests use a temporary file and pure integer effect counter; they are Rust **reference-contract** coverage, not actual session/agent/tool reattachment, live-process interruption, power-loss testing, multiuser authentication, secure remote access, Workboard goal dispatch, distributed recovery, provider confirmation, or external exactly-once proof. Before any integration, validate the existing native journal and Workboard receipt under the real host's scoped authority, require safe ownership before recovery, and keep local same-UID trust distinct from genuine team/tenant isolation. No mandatory PostgreSQL or migration is proposed.

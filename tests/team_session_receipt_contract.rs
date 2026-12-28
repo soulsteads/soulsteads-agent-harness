@@ -358,6 +358,8 @@ impl Fixture {
             bytes: contents.len() as u64,
             stopped_prior_owner,
             poisoned: false,
+            limit: LIMIT,
+            fail_after_persists: None,
         })
     }
 }
@@ -374,6 +376,9 @@ struct Ledger<'a> {
     bytes: u64,
     stopped_prior_owner: bool,
     poisoned: bool,
+    limit: u64,
+    // Deterministic fixture-only failure injection; never a product setting.
+    fail_after_persists: Option<usize>,
 }
 impl Ledger<'_> {
     fn recovery_pending(&self) -> bool {
@@ -384,18 +389,41 @@ impl Ledger<'_> {
                 .values()
                 .any(|e| matches!(e, Effect::Attempted(_)))
     }
-    fn append(&mut self, event: Event) -> Result<()> {
+    fn readable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err("metadata persistence uncertain");
+        }
         if self.recovery_pending() {
             return Err("explicit stopped-owner recovery required");
         }
+        Ok(())
+    }
+
+    fn append(&mut self, event: Event) -> Result<()> {
+        self.readable()?;
+        self.persist(event)?;
+        self.stopped_prior_owner = false;
+        Ok(())
+    }
+
+    // Internal writer only; recovery holds its stopped-owner proof until every
+    // marker commits. Ordinary operations cannot bypass readable().
+    fn persist(&mut self, event: Event) -> Result<()> {
         if self.poisoned {
             return Err("fixture writer failed");
         }
         let mut next = self.state.clone();
         next.apply(event)?;
         let line = event.encode();
-        if self.bytes + line.len() as u64 > LIMIT {
+        if self.bytes + line.len() as u64 > self.limit {
             return Err("fixture ledger full");
+        }
+        if let Some(remaining) = &mut self.fail_after_persists {
+            if *remaining == 0 {
+                self.poisoned = true;
+                return Err("fixture injected persistence failure");
+            }
+            *remaining -= 1;
         }
         if self
             .file
@@ -408,7 +436,6 @@ impl Ledger<'_> {
         }
         self.bytes += line.len() as u64;
         self.state = next;
-        self.stopped_prior_owner = false;
         Ok(())
     }
 
@@ -438,6 +465,7 @@ impl Ledger<'_> {
     ) -> Result<Binding> {
         // This is a typed synthetic operator approval, not authenticating a
         // real host/user or resolving an external path.
+        self.readable()?;
         if host_approved.scope != scope || !self.state.live(scope) {
             return Err("host approval does not match verified worker grant");
         }
@@ -452,12 +480,7 @@ impl Ledger<'_> {
         Ok(b)
     }
     fn read(&self, b: Binding) -> Result<Option<Effect>> {
-        if self.recovery_pending() {
-            return Err("explicit stopped-owner recovery required");
-        }
-        if self.poisoned {
-            return Err("metadata persistence uncertain");
-        }
+        self.readable()?;
         self.state.exact(b)?;
         Ok(self.state.effects.get(&b.key()).copied())
     }
@@ -493,10 +516,12 @@ impl Ledger<'_> {
     fn recover_stopped_owner(&mut self) -> Result<()> {
         // Only on freshly reopened fixture after prior ledger dropped; cannot
         // reset a live attempt or a new ledger that has already advanced.
+        if self.poisoned {
+            return Err("metadata persistence uncertain");
+        }
         if !self.stopped_prior_owner {
             return Err("prior fixture owner not proven stopped");
         }
-        self.stopped_prior_owner = false;
         let pending: Vec<_> = self
             .state
             .effects
@@ -506,9 +531,21 @@ impl Ledger<'_> {
                 _ => None,
             })
             .collect();
-        for event in pending {
-            self.append(event)?;
+        let needed = pending.iter().try_fold(self.bytes, |total, event| {
+            total
+                .checked_add(event.encode().len() as u64)
+                .ok_or("fixture ledger full")
+        })?;
+        // Capacity must fit all pending markers before any is written. An
+        // actual/injected I/O failure after one marker leaves the ledger
+        // poisoned and the recovery proof pending until a safe reopen.
+        if needed > self.limit {
+            return Err("fixture ledger full");
         }
+        for event in pending {
+            self.persist(event)?;
+        }
+        self.stopped_prior_owner = false;
         Ok(())
     }
 }
@@ -789,6 +826,78 @@ fn native_attempt_and_receipt_ids_cannot_alias_another_task_on_same_host() {
             receipt: 12
         })
     );
+}
+
+#[test]
+fn recovery_capacity_refusal_writes_no_partial_markers_and_stays_pending() {
+    let mut fixture = Fixture::new().unwrap();
+    let (first, second);
+    {
+        let mut l = fixture.open().unwrap();
+        let s = l.grant(1, 1).unwrap();
+        first = l.bind(s, approval(s, 10, 20, 21), 1, 2).unwrap();
+        second = l.bind(s, approval(s, 10, 20, 22), 3, 4).unwrap();
+        assert!(l.attempt(first, 9).unwrap());
+        assert!(l.attempt(second, 11).unwrap());
+    }
+    {
+        let mut l = fixture.open().unwrap();
+        let original_bytes = l.bytes;
+        l.limit = original_bytes + Event::Unknown(first, 9).encode().len() as u64;
+        assert_eq!(l.recover_stopped_owner(), Err("fixture ledger full"));
+        assert_eq!(l.bytes, original_bytes);
+        assert!(l.recovery_pending());
+        assert!(l.read(first).is_err());
+        assert!(l
+            .bind(first.scope(), first.approval, first.task, first.goal)
+            .is_err());
+        assert!(l.observe(second, 11, Observation::Confirmed(12)).is_err());
+        assert!(l.attempt(first, 99).is_err());
+    }
+    let mut l = fixture.open().unwrap();
+    l.recover_stopped_owner().unwrap();
+    assert_eq!(l.read(first).unwrap(), Some(Effect::Unknown(9)));
+    assert_eq!(l.read(second).unwrap(), Some(Effect::Unknown(11)));
+    assert!(!l.attempt(first, 99).unwrap());
+    assert!(!l.attempt(second, 99).unwrap());
+}
+
+#[test]
+fn failed_second_recovery_marker_poisoned_until_stopped_reopen() {
+    let mut fixture = Fixture::new().unwrap();
+    let (first, second);
+    {
+        let mut l = fixture.open().unwrap();
+        let s = l.grant(1, 1).unwrap();
+        first = l.bind(s, approval(s, 10, 20, 21), 1, 2).unwrap();
+        second = l.bind(s, approval(s, 10, 20, 22), 3, 4).unwrap();
+        assert!(l.attempt(first, 9).unwrap());
+        assert!(l.attempt(second, 11).unwrap());
+    }
+    {
+        let mut l = fixture.open().unwrap();
+        l.fail_after_persists = Some(1);
+        assert_eq!(
+            l.recover_stopped_owner(),
+            Err("fixture injected persistence failure")
+        );
+        assert!(l.poisoned);
+        assert!(l.recovery_pending());
+        assert_eq!(l.state.effects[&first.key()], Effect::Unknown(9));
+        assert_eq!(l.state.effects[&second.key()], Effect::Attempted(11));
+        assert!(l.read(first).is_err());
+        assert!(l
+            .bind(first.scope(), first.approval, first.task, first.goal)
+            .is_err());
+        assert!(l.observe(second, 11, Observation::Confirmed(12)).is_err());
+        assert!(l.recover_stopped_owner().is_err());
+    }
+    let mut l = fixture.open().unwrap();
+    assert!(l.recovery_pending());
+    l.recover_stopped_owner().unwrap();
+    assert_eq!(l.read(first).unwrap(), Some(Effect::Unknown(9)));
+    assert_eq!(l.read(second).unwrap(), Some(Effect::Unknown(11)));
+    assert!(!l.attempt(second, 99).unwrap());
 }
 
 #[test]
