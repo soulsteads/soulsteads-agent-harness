@@ -1,5 +1,8 @@
-//! Instruction loading. Skills are a seam only in M1: `InstructionSource`s are
-//! plain text with provenance; no Agent Skills (SKILL.md) discovery exists yet.
+//! Operator-selected instructions with provenance. Untrusted skills are
+//! discovered and framed separately by `crate::skills`.
+
+mod profile;
+pub use profile::AgentContext;
 
 use crate::config::{read_bounded_text, Loaded};
 use crate::error::HarnessError;
@@ -26,6 +29,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn load(loaded: &Loaded) -> Result<Vec<InstructionSource>, HarnessError> {
     let mut out = vec![];
+    if let Some(context) = &loaded.config.agent.context {
+        out = context.load(&loaded.config_dir)?;
+    }
     if let Some(t) = &loaded.config.agent.instructions {
         out.push(InstructionSource {
             label: "config:agent.instructions".into(),

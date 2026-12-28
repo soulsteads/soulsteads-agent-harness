@@ -330,8 +330,11 @@ fn build_engine_from(
             "local [goal] does not admit workspace overrides or client MCP".into(),
         ));
     }
-    let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
+    if let Some(context) = &cfg.agent.context {
+        context.check_paths(loaded, ws_path.as_deref())?;
+    }
+    let sources = instructions::load(loaded)?;
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
     let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {

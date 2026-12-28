@@ -37,7 +37,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
 /// Agent-facing background command job tools (`[commands.jobs]`). They are
 /// granted together or not at all.
 pub const JOB_TOOLS: [&str; 4] = ["job_start", "job_status", "job_wait", "job_cancel"];
-const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
+pub(crate) const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
 
 pub use crate::tools::local_memory::Config as MemoryConfig;
 
@@ -1215,6 +1215,9 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub id: String,
+    /// An explicitly trusted, read-only OpenClaw workspace or Hermes profile.
+    #[serde(default)]
+    pub context: Option<crate::instructions::AgentContext>,
     #[serde(default)]
     pub instructions: Option<String>,
     /// Paths relative to the config file's directory.
@@ -1552,6 +1555,9 @@ impl Config {
             definition.validate("agent.definition")?;
         }
         self.provider.kind()?;
+        if let Some(context) = &self.agent.context {
+            context.validate(self)?;
+        }
         if let Some(goal) = &self.goal {
             goal.validate()?;
             if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))

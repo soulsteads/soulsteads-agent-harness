@@ -72,6 +72,17 @@ pub async fn serve_websocket(
     token_file: PathBuf,
     tls: Option<(PathBuf, PathBuf)>,
 ) -> Result<(), HarnessError> {
+    if loaded
+        .config
+        .agent
+        .context
+        .as_ref()
+        .is_some_and(|c| c.private_memory)
+    {
+        return Err(config(
+            "[agent.context] private_memory is unavailable over ACP WebSocket",
+        ));
+    }
     if tls.is_none() && !bind.ip().is_loopback() {
         return Err(config(
             "ACP WebSocket requires TLS on non-loopback listeners",
