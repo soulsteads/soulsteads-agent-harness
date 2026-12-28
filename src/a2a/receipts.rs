@@ -350,6 +350,7 @@ pub(crate) struct Reconciliation {
     pub(crate) context_sha256: String,
     pub(crate) receipt_offset: usize,
     pub(crate) receipt_sha256: String,
+    pub(crate) asynchronous: bool,
 }
 
 pub(crate) fn reconciliation(
@@ -425,6 +426,12 @@ pub(crate) fn reconciliation(
         context_sha256: context_sha256.into(),
         receipt_offset: receipt_ref.record_offset,
         receipt_sha256: receipt_ref.record_sha256.clone(),
+        asynchronous: matches!(
+            receipt.state.as_str(),
+            "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING"
+        ) || (receipt.state == "TASK_STATE_COMPLETED"
+            && serde_json::from_str::<SendArguments>(&send.call.arguments)
+                .is_ok_and(|args| args._return_immediately)),
     })
 }
 

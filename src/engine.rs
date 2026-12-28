@@ -18,6 +18,7 @@ use crate::journal::goals::{
     Disposition as GoalDisposition, Progress as GoalProgress, Resource as GoalResource,
 };
 mod jobs;
+mod review;
 mod tasks;
 pub(crate) mod workflow_deadline;
 

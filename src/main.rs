@@ -841,6 +841,37 @@ enum A2aCmd {
     /// Start the A2A listener (loopback only) and serve until SIGINT/SIGTERM.
     /// Prints one JSON line `{"type":"a2a_listening",...}` on stdout when ready.
     Serve,
+    /// Fork independent work from a completed turn with an approved review receipt.
+    ForkReview {
+        /// Original coordinator session and local attempt UUID from a2a receipts.
+        session: String,
+        attempt: String,
+        #[command(flatten)]
+        sel: Selection,
+    },
+    /// Check the original task and attach its completed report to the coordinator.
+    ReceiveReview {
+        session: String,
+        attempt: String,
+        /// Wait for up to 1–60 seconds. Without this option, check once.
+        #[arg(long, value_name="SECONDS", value_parser=clap::value_parser!(u64).range(1..=60))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        sel: Selection,
+    },
+    /// Preview both session results, or attach the reviewed fork result to the parent.
+    JoinReview {
+        /// Session ID returned by a2a fork-review.
+        fork: String,
+        /// The exact join_sha256 previously previewed.
+        #[arg(long, value_name = "SHA256")]
+        apply: Option<String>,
+        /// Acknowledge possible overlapping edits. Only text is attached.
+        #[arg(long, requires = "apply")]
+        accept_overlap: bool,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Inspect recorded sends in one local coordinator session.
     Receipts {
         /// Existing session ID for the configured agent.
@@ -2000,6 +2031,64 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
         },
+        Cmd::A2a {
+            cmd:
+                cmd @ (A2aCmd::ForkReview { .. }
+                | A2aCmd::ReceiveReview { .. }
+                | A2aCmd::JoinReview { .. }),
+        } => {
+            let sel = match &cmd {
+                A2aCmd::ForkReview { sel, .. }
+                | A2aCmd::ReceiveReview { sel, .. }
+                | A2aCmd::JoinReview { sel, .. } => sel,
+                _ => unreachable!(),
+            };
+            let workspace = match apply_selection(&mut loaded, &home, sel) {
+                Ok(w) => w,
+                Err(e) => return fail(&e, true),
+            };
+            let engine = match soulsteads_harness::build_offline_engine(&loaded, &home, workspace) {
+                Ok(e) => e,
+                Err(e) => return fail(&e, true),
+            };
+            let result = match cmd {
+                A2aCmd::ForkReview {
+                    session, attempt, ..
+                } => engine.fork_review(&loaded.config, &session, &attempt),
+                A2aCmd::ReceiveReview {
+                    session,
+                    attempt,
+                    wait,
+                    ..
+                } => {
+                    let cancel = match cli_cancel_token("receive-review") {
+                        Ok(cancel) => cancel,
+                        Err(e) => return fail(&e, true),
+                    };
+                    engine
+                        .receive_review(&loaded.config, &session, &attempt, wait, &cancel)
+                        .await
+                }
+                A2aCmd::JoinReview {
+                    fork,
+                    apply,
+                    accept_overlap,
+                    ..
+                } => engine.join_review(&loaded.config, &fork, apply.as_deref(), accept_overlap),
+                _ => unreachable!(),
+            };
+            match result {
+                Ok(view) => {
+                    println!("{view}");
+                    if view["recorded"] == false {
+                        ExitCode::from(6)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
         Cmd::A2a {
             cmd: A2aCmd::Receipts { session },
         } => {

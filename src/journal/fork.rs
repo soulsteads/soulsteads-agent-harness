@@ -41,6 +41,7 @@ pub(crate) struct Source {
     pub prefix: SessionState,
     pub lineage: Lineage,
     pub messages: Vec<Message>,
+    pub review: Option<review::Review>,
 }
 
 fn invalid(message: &str) -> HarnessError {
@@ -76,7 +77,10 @@ impl SessionStore {
         self.read_fork_parent(parent).map(|_| ())
     }
 
-    fn read_fork_parent(&self, parent: &str) -> Result<(SessionState, Vec<u8>), HarnessError> {
+    pub(super) fn read_fork_parent(
+        &self,
+        parent: &str,
+    ) -> Result<(SessionState, Vec<u8>), HarnessError> {
         let path = self.path(parent)?;
         if !crate::private::is_file(&self.home, &path) {
             return Err(HarnessError::SessionNotFound(parent.into()));
@@ -94,7 +98,7 @@ impl SessionStore {
         Ok((state, bytes))
     }
 
-    fn require_finished_parent(whole: &SessionState) -> Result<(), HarnessError> {
+    pub(super) fn require_finished_parent(whole: &SessionState) -> Result<(), HarnessError> {
         if whole.effects_unknown()
             || whole.open_run.is_some()
             || whole.pending_check.is_some()
@@ -205,6 +209,9 @@ impl SessionStore {
                 | Record::AssistantMessage { check_id: None, .. }
                 | Record::ToolResult { check_id: None, .. }
                 | Record::RunFinished { .. }
+                | Record::ParallelReview {
+                    event: review::Event::Received { .. } | review::Event::Joined { .. }
+                }
         ) && !matches!(last, Record::CompactionFinished { result } if result.status == "completed")
         {
             return Err(invalid(
@@ -244,6 +251,7 @@ impl SessionStore {
             prefix,
             lineage,
             messages,
+            review: None,
         })
     }
 
@@ -294,6 +302,11 @@ impl SessionStore {
                 .into_iter()
                 .map(|message| Record::ForkContext { message }),
         );
+        if let Some(review) = source.review {
+            initial.push(Record::ParallelReview {
+                event: review::Event::Forked { review },
+            });
+        }
         self.create_with_records(
             child,
             identity,

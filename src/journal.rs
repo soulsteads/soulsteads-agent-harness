@@ -29,6 +29,7 @@ pub mod goal_inspection;
 pub mod goals;
 pub mod jobs;
 pub mod observation;
+pub mod review;
 pub(crate) mod workflows;
 
 use crate::error::HarnessError;
@@ -350,6 +351,10 @@ pub enum Record {
     /// Inherited, admitted conversation data; never an executable tool attempt.
     ForkContext {
         message: Message,
+    },
+    /// Independent review evidence is never an executable tool or approval.
+    ParallelReview {
+        event: review::Event,
     },
     /// Operator explicitly allowed a changed instruction set on resume.
     InstructionsChanged {
@@ -2006,6 +2011,17 @@ fn apply(
     }
     match r {
         Record::Workflow { .. } => return Err(workflows::ordinary_refusal()),
+        Record::ParallelReview { event } => {
+            if st.open_run.is_some()
+                || (matches!(event, review::Event::Forked { .. })
+                    && !st.forked_from.as_ref().is_some_and(|lineage| {
+                        st.records == lineage.context_messages.saturating_add(3)
+                    }))
+            {
+                return Err(corrupt(offset, "misplaced parallel review record"));
+            }
+            st.messages.extend(event.message());
+        }
         Record::GoalBound { .. }
         | Record::GoalTeamBound { .. }
         | Record::GoalReviewerDispatchReserved { .. }

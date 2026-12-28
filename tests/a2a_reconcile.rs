@@ -1172,3 +1172,137 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     assert_eq!(board.reads.load(Relaxed), 0);
     assert_eq!(model.requests.lock().unwrap().len(), 2);
 }
+
+async fn review_cli(dir: &Path, cfg: &Path, args: &[&str], code: i32) -> Value {
+    let out = cli(dir, cfg)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg("a2a")
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+    let response = String::from_utf8(out.stdout).unwrap();
+    assert!(!response.contains(TOKEN) && !response.contains("stable-context"));
+    serde_json::from_str(&response).unwrap()
+}
+
+async fn continue_cli(dir: &Path, cfg: &Path, session: &str, task: &str) {
+    let out = cli(dir, cfg)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .args(["run", "--session", session, task])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_keeps_working_then_resumes_and_joins_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    peer.keep_working.store(true, Relaxed);
+    let mut schedule = model_schedule();
+    for text in [
+        "Parallel work finished",
+        "Review considered",
+        "Updated branch result",
+        "Combined decision",
+    ] {
+        schedule.push(ok(text_body(text)));
+    }
+    let model = start(schedule).await;
+    let d = dir.path();
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut process, parent) = coordinator(d, &cfg).await;
+    assert!(process.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let fork = review_cli(d, &cfg, &["fork-review", &parent, attempt], 0).await;
+    let child = fork["session_id"].as_str().unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(fork["parent_session_id"], parent);
+    assert_eq!(fork["task_id"], "test-task");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    let pending = review_cli(d, &cfg, &["receive-review", &parent, attempt], 6).await;
+    assert_eq!(pending["state"], "TASK_STATE_WORKING");
+    assert!(pending.get("untrusted_peer_text").is_none());
+    // Work runs while the peer is still working. A fork inherits no receipt.
+    continue_cli(d, &cfg, child, "Prepare the docs independently").await;
+    assert!(receipt(d, &cfg, child).await.is_null());
+    review_cli(d, &cfg, &["join-review", child], 2).await;
+    peer.change_context.store(true, Relaxed);
+    peer.keep_working.store(false, Relaxed);
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 2).await;
+    peer.change_context.store(false, Relaxed);
+    let received = review_cli(
+        d,
+        &cfg,
+        &["receive-review", &parent, attempt, "--wait", "3"],
+        0,
+    )
+    .await;
+    assert_eq!(received["untrusted_peer_text"], "Independent peer report.");
+    assert_eq!(received["recorded"], true);
+    assert_eq!(
+        review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await["already_recorded"],
+        true
+    );
+    continue_cli(d, &cfg, &parent, "Use this review to reconsider the patch").await;
+    let preview = review_cli(d, &cfg, &["join-review", child], 0).await;
+    assert_eq!(preview["parent_result"], "Review considered");
+    assert_eq!(preview["fork_result"], "Parallel work finished");
+    assert_eq!(preview["untrusted_peer_text"], "Independent peer report.");
+    assert_eq!(preview["applied"], false);
+    let pin = preview["join_sha256"].as_str().unwrap();
+    continue_cli(d, &cfg, child, "Check the latest documentation too").await;
+    review_cli(d, &cfg, &["join-review", child, "--apply", pin], 2).await;
+    let latest = review_cli(d, &cfg, &["join-review", child], 0).await;
+    assert_ne!(preview["join_sha256"], latest["join_sha256"]);
+    let pin = latest["join_sha256"].as_str().unwrap();
+    let join = review_cli(d, &cfg, &["join-review", child, "--apply", pin], 0).await;
+    assert_eq!(join["applied"], true);
+    assert_eq!(join["tools_replayed"], false);
+    assert_eq!(
+        review_cli(d, &cfg, &["join-review", child, "--apply", pin], 0).await["already_applied"],
+        true
+    );
+    continue_cli(d, &cfg, &parent, "Combine both results").await;
+    assert_eq!(
+        *peer.seen.lock().unwrap(),
+        ["SendMessage", "GetTask", "GetTask", "GetTask"]
+    );
+    let reqs = model.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 6);
+    assert!(!reqs[2].contains("Independent peer report."));
+    assert!(reqs[3].contains("Independent peer report."));
+    assert!(!reqs[3].contains("Parallel work finished"));
+    assert!(!reqs[4].contains("Review considered"));
+    assert!(reqs[5].contains("Review considered"));
+    assert_eq!(reqs[5].matches("Updated branch result").count(), 1);
+    assert_eq!(reqs[5].matches("Independent peer report.").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_refuses_unbound_or_changed_peers_before_network() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer1 = peer(false).await;
+    let peer2 = peer(false).await;
+    let model = start(model_schedule()).await;
+    let tools = ["a2a_send", "a2a_get_task"];
+    let cfg = config(d, &model, peer1.address, &tools, "");
+    let (mut process, parent) = coordinator(d, &cfg).await;
+    assert!(process.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    review_cli(d, &cfg, &["fork-review", &parent, "bad-attempt"], 2).await;
+    let changed = config(d, &model, peer2.address, &tools, "");
+    review_cli(d, &changed, &["fork-review", &parent, attempt], 2).await;
+    review_cli(d, &changed, &["receive-review", &parent, attempt], 2).await;
+    let revoked = config(d, &model, peer1.address, &["a2a_send"], "");
+    review_cli(d, &revoked, &["fork-review", &parent, attempt], 2).await;
+    assert_eq!(*peer1.seen.lock().unwrap(), ["SendMessage"]);
+    assert!(peer2.seen.lock().unwrap().is_empty());
+}
