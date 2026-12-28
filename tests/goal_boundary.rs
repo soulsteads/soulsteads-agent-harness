@@ -1490,9 +1490,6 @@ async fn killed_goal_resume(ambiguous: bool, foreground: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
-    use std::process::Stdio;
-    use std::time::Duration;
-
     let mut pending = epic("in_review", 5);
     pending["review"] = Value::Null;
     let mut reassigned = epic("ready", 6);
@@ -1505,7 +1502,14 @@ async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
         detail(reassigned, vec![ready_child()]),
         None,
     );
-    let board = board(vec![current(pending), changed.clone(), changed]).await;
+    let board = board(vec![
+        current(pending.clone()),
+        current(pending),
+        changed.clone(),
+        changed,
+    ])
+    .await;
+    let (review_poll, release) = board.hold_issue(2);
     let model = start(vec![ok(text_body("First report"))]).await;
     let dir = tempfile::tempdir().unwrap();
     let extra = format!(
@@ -1534,36 +1538,25 @@ async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let sid = tokio::time::timeout(Duration::from_millis(950), async {
-        loop {
-            if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
-                for path in entries.flatten().map(|entry| entry.path()) {
-                    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                        continue;
-                    }
-                    let id = path.file_stem().unwrap().to_str().unwrap();
-                    if store.records(id).is_ok_and(|records| {
-                        records.iter().any(|record| {
-                            matches!(
-                                record,
-                                soulsteads_harness::journal::Record::GoalDisposition {
-                                    disposition:
-                                        soulsteads_harness::journal::goals::Disposition::Waiting,
-                                    ..
-                                }
-                            )
-                        })
-                    }) {
-                        return id.to_owned();
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("owning run reached first Waiting before the next poll");
+    // The first observation persisted Waiting. Hold the next read so
+    // the owner cannot see reassignment before we stop it.
+    wait_for_review_poll(&mut running, review_poll)
+        .await
+        .unwrap();
     running.kill().await.unwrap();
+    drop(release);
+    let sessions = store.list().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let sid = sessions.into_iter().next().unwrap();
+    let waiting = store.records(&sid).unwrap();
+    assert_eq!(
+        soulsteads_harness::journal::goals::progress(&waiting)
+            .unwrap()
+            .unwrap()
+            .disposition,
+        soulsteads_harness::journal::goals::Disposition::Waiting
+    );
+    assert_eq!(board.seen.lock().unwrap().requests, ["DEMO-1", "DEMO-1"]);
     for _ in 0..2 {
         let result = invoke("run")
             .args(["--session", &sid, "Inspect recovery"])
@@ -1585,7 +1578,7 @@ async fn restart_never_leaves_a_previously_waiting_review_for_a_ready_child() {
     assert_eq!(model.requests.lock().unwrap().len(), 1);
     assert_eq!(
         board.seen.lock().unwrap().requests,
-        ["DEMO-1", "DEMO-1", "DEMO-1"]
+        ["DEMO-1", "DEMO-1", "DEMO-1", "DEMO-1"]
     );
 }
 
