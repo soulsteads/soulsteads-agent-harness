@@ -72,6 +72,8 @@ curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness
 
 Append `-s -- --version vX.Y.Z` to `bash` for an exact published release, or `-s -- --source` to build official main. A different installed executable is not overwritten.
 
+To install an explicitly selected prerelease before all platforms are published, use `--version vX.Y.Z` with `jq` installed. The selected archive must be available and checksum-verified; the default stable installer still requires a complete release.
+
 Or install with Homebrew:
 
 ```bash
