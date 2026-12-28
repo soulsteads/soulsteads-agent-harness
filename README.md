@@ -61,7 +61,7 @@ Harness is the agent runtime in [Soulsteads team agent infrastructure](https://g
 Install the published v0.3.0 CLI on Linux or macOS. No clone or source build needed:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 Or install with Homebrew:

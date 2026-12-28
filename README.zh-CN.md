@@ -75,7 +75,7 @@ Harness 是 [Soulsteads 团队智能体基础设施](https://github.com/soulstea
 在 Linux 或 macOS 上安装已发布的 v0.3.0 CLI。无需克隆或编译源码：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 也可以使用 Homebrew 安装：

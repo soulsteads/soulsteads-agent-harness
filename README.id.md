@@ -75,7 +75,7 @@ Harness adalah runtime agen dalam [infrastruktur tim agen Soulsteads](https://gi
 Instal CLI v0.3.0 yang telah dipublikasikan di Linux atau macOS. Tidak perlu clone atau membangun dari kode sumber:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 Atau instal dengan Homebrew:

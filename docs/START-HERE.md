@@ -22,7 +22,7 @@ On a supported Linux or macOS machine, run the Agent Harness Bash installer.
 It verifies and installs only the published Harness CLI:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 The current script is pinned to v0.3.0 and defaults to
@@ -481,13 +481,13 @@ remains source-only.
 
 ## Optional developer smoke check
 
-The repository's `install.sh` is an isolated smoke check, **not a Harness
-installer**. It uses an already installed Harness, a loopback Chat
+The optional `examples/quickstart-smoke.sh` is an isolated developer smoke
+check, separate from the root release installer. It uses an already installed Harness, a loopback Chat
 Completions test provider with tool support, and a disposable workspace.
 From the checkout, run:
 
 ```bash
-HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_FIXTURE_MODEL_ID
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash examples/quickstart-smoke.sh YOUR_FIXTURE_MODEL_ID
 ```
 
 If the verified executable is only in an unpacked archive, set

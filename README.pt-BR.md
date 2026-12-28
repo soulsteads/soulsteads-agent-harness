@@ -75,7 +75,7 @@ Harness é o ambiente de execução de agentes da [infraestrutura de equipes de 
 Instale a CLI publicada v0.3.0 no Linux ou macOS. Não é necessário clonar nem compilar o código-fonte:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 Ou instale via Homebrew:

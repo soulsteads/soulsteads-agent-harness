@@ -1,4 +1,4 @@
-"""Run the public quickstart against a disposable loopback model fixture."""
+"""Run the developer smoke example and configured first use against a loopback fixture."""
 import json
 import os
 from pathlib import Path
@@ -55,7 +55,7 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
                "NO_PROXY": "127.0.0.1"}
         env.pop("HARNESS_API_KEY", None)
         env.pop("HARNESS_BIN", None)
-        script = Path("install.sh").read_text()
+        script = Path("examples/quickstart-smoke.sh").read_text()
 
         def quickstart(label, run_env):
             server.turn = 0

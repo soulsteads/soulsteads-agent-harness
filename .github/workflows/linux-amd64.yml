@@ -84,7 +84,7 @@ jobs:
           test "$(uname -m)" = x86_64
           test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
           cargo +"$RUST_TOOLCHAIN" build --release --locked --target x86_64-unknown-linux-gnu --bin soulsteads-harness
-      - name: Run standalone Bash quickstart against a loopback model
+      - name: Run developer smoke example against a loopback model
         run: python3 tests/quickstart_smoke.py target/x86_64-unknown-linux-gnu/release/soulsteads-harness
       - name: Package and verify both distributions
         run: |
@@ -117,7 +117,12 @@ jobs:
           retention-days: 7
 
   published-bash-installer:
-    runs-on: ubuntu-24.04
+    name: Published Bash installer (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     timeout-minutes: 7
     permissions:
       contents: read
@@ -131,12 +136,14 @@ jobs:
       - name: Install the pinned published archive and exercise first use
         shell: bash
         run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/published-install.XXXXXXXX")
+          temp=$(cd "$RUNNER_TEMP" && pwd -P)
+          scratch=$(mktemp -d "$temp/published-install.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           export HOME="$scratch"
+          export TMPDIR="$temp"
           unset SOULSTEADS_BIN_DIR
           unset WORKBOARD_API_KEY WORKBOARD_ACTOR
-          install_output=$(bash < scripts/install-release.sh)
+          install_output=$(/bin/bash < install.sh)
           printf '%s\n' "$install_output"
           grep -Fx 'Next: https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.3.0/docs/START-HERE.md#set-up-your-workspace' <<< "$install_output"
           binary="$HOME/.soulsteads/bin/soulsteads-harness"

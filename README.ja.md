@@ -75,7 +75,7 @@ Harness は [Soulsteads のチーム向けエージェント基盤](https://gith
 Linux または macOS に公開済みの v0.3.0 CLI をインストールします。クローンやソースからのビルドは不要です：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
 Homebrew でもインストールできます：
