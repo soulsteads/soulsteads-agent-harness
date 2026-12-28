@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.4.0
+
+Changes since the [v0.3.0 release](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0)
+through the reviewed [source comparison](https://github.com/soulsteads/soulsteads-agent-harness/compare/v0.3.0...537d7138cd098c327b108d131c4b8af7adf972d7).
+
+### Define and coordinate work
+
+- Define a portable agent identity in reviewed, digest-pinned `AGENT.yaml`
+  or existing `AGENT.md` roles. Inspect identities offline, and run linear
+  `WORKFLOW.md` or `WORKFLOW.yaml` definitions with resumable, bounded step
+  records and explicit verifier requirements. Credentials, effective grants
+  and provider settings remain in operator configuration.
+- Fork independent work while an explicitly configured A2A peer reviews the
+  original session, then continue the original only after a usable reviewed
+  result. Keep cancellation, deadlines, delivery and durable reviewer status
+  separate from successful completion. See the [workflow guide](docs/MARKDOWN-DEFINITIONS.md).
+- Read trusted OpenClaw and Hermes Markdown profiles and local skill libraries
+  in place, with explicit formats and project scope. Select a configured local
+  skill for one CLI run or one trusted ACP-editor prompt. No automatic profile
+  migration, credentials import or grant expansion is implied. See
+  [agent context](docs/AGENT-CONTEXT.md) and [native skills](docs/NATIVE-SKILLS.md).
+
+### Manage local conversations and reviewed edits
+
+- Find, title, reopen and fork saved sessions through the terminal or supported
+  ACP operations. Organize local conversations by project and fork lineage;
+  compare model destinations before continuing reviewed conversations on a
+  different model in a child. Transfer reviewed local chat between installations
+  without carrying unrestricted journal state.
+- Review exact workspace excerpts before attaching them to a prompt. Accept
+  bounded inline ACP editor selections, and keep tool-free sessions in their
+  original reviewed project. Search and find files with bounded regex/glob
+  filters without reading unrelated file contents.
+- Preview and confirm bounded workspace edits across existing files, including
+  several exact replacements in one file. Recover interrupted edits using the
+  reviewed home/profile; refuse stale or concurrently replaced staging, and
+  report files that grew after review. See [operations](docs/OPERATIONS.md).
+
+### Terminal, installation and reliability
+
+- Improve terminal model/profile selection, saved chat recovery, project
+  navigation, preferences, search and compact layouts. Escape cancels active
+  turns without silently leaving the selected context; approval questions
+  require fresh input and deferred startup cancellation is reported.
+- Keep first-run profiles and per-user/system configuration defaults explicit.
+  Root `install.sh` installs the real published CLI; root `build.sh` provides
+  a cached locked source build with optional explicit install directory.
+- Keep generated Platform components and verified legal notices pinned,
+  while consolidating repeated code. The isolated multi-actor session/receipt
+  fixtures do not enable a production team authentication mode.
+
+### Upgrade
+
+Stop existing Harness processes and back up the configuration and session
+journal before upgrading. Verify the exact published package and checksum
+manifest when available, and read the [native release guide](docs/native-releases.md).
+Do not move an active session to a new provider or profile without reviewing
+its destination and retained context.
+
 ## 0.3.0
 
 [Published release and downloads](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0) · [First-run walkthrough](docs/START-HERE.md)
