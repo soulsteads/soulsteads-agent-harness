@@ -1069,6 +1069,11 @@ impl State {
                 a.scroll = a.scroll.min(limit);
                 a.step = height;
                 approval_visible = height > 0;
+                // Hold back the entire review, including the title and Esc
+                // hint, until fresh input can no longer be discarded.
+                if !a.ready {
+                    return;
+                }
                 a.at_end = approval_visible && a.scroll == limit;
                 frame.render_widget(
                     p.scroll((a.scroll, 0)).block(block(a.title, AMBER)),
@@ -1274,9 +1279,11 @@ impl State {
                         }
                     }
                 }
-                if !a.ready {
-                    self.dirty = true;
+                if a.ready {
+                    // Present the review before tick reads the next event.
+                    return self.draw();
                 }
+                self.dirty = true;
             }
         }
         Ok(())

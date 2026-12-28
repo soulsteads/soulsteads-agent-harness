@@ -1997,9 +1997,22 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
     pty.resize(52, 16);
     assert!(pty.wait_for_rendered("Compose", 5));
     pty.type_bytes(b"request edit once\r");
-    assert!(pty.wait_for_rendered("Review workspace edits", 5));
-    assert!(pty.wait_for_rendered("a.txt", 5));
-    pty.type_bytes(b"\x1b");
+    // Respond immediately when the title appears. The usual 20 ms polling
+    // interval would hide a redraw that discards fresh input as typeahead.
+    let start = Instant::now();
+    loop {
+        let raw = pty.text();
+        if String::from_utf8_lossy(&raw).contains("Review workspace edits") {
+            pty.type_bytes(b"\x1b");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{}",
+            pty.rendered_text()
+        );
+        std::thread::yield_now();
+    }
     assert!(pty.wait_for_rendered("Declined round complete", 5));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "apple\n");
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "berry\n");
