@@ -13,6 +13,7 @@ and developer guides are separate from published-release qualification.
 | Install Harness and send my first prompt | [Build and run Agent Harness](START-HERE.md) |
 | Set permissions, troubleshoot or recover after an interruption | [Operator guide](OPERATIONS.md) |
 | Start an alternate conversation without rewinding files | [Fork a conversation](conversation-forks.md) |
+| Work on a fork while a peer reviews, then join the answers | [Parallel review](parallel-review.md) |
 | Recall exact recorded session evidence | [Bounded current-session evidence](SESSION_EVIDENCE.md) |
 | Observe an exact run from another program | [Read-only lifecycle consumers](LIFECYCLE.md) |
 | Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |

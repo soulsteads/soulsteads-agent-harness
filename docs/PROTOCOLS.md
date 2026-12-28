@@ -604,6 +604,8 @@ checks the exact returned task ID. An explicit `--wait SECONDS` (1–60) reads
 serially until a terminal state, the first error, or expiry. Expiry reports
 the last observed state if available. Use evidence to verify completion.
 
+To work in parallel while a peer reviews, see [Keep working during an independent review](parallel-review.md). The `a2a parallel-review` command resumes the original conversation when a usable report arrives and previews the two results together.
+
 ### Reconcile a recorded independent peer send
 
 After the coordinator stops, list the original send attempts and choose the

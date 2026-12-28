@@ -36,6 +36,8 @@ To branch before a tool round, select the preceding admitted message, not the
 tool attempt record. A validated completed checkpoint contributes its marked
 untrusted summary, retained user anchors, and tail to the new session.
 
+For a fork bound to an approved A2A receipt, see [Keep working during an independent review](parallel-review.md). You can keep working, resume the original conversation on delivery and join the two answers.
+
 ## What carries over
 
 The fork does not run a model, replay tools, restore files, or carry historical
