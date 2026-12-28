@@ -344,7 +344,8 @@ impl Fixture {
             return Err("incomplete or oversized fixture");
         }
         let mut state = State::default();
-        for line in contents.lines() {
+        // Split only on LF; `.lines()` silently normalizes CRLF records.
+        for line in contents.split_terminator('\n') {
             state.apply(Event::parse(line)?)?;
         }
         let stopped_prior_owner = self.opened;
@@ -915,4 +916,32 @@ fn fixture_torn_metadata_fails_closed_without_repair() {
     let before = fs::read(&path).unwrap();
     assert!(fixture.open().is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn fixture_requires_canonical_lf_record_endings() {
+    let mut fixture = Fixture::new().unwrap();
+    let scope;
+    {
+        let mut ledger = fixture.open().unwrap();
+        scope = ledger.grant(1, 1).unwrap();
+    }
+    let path = fixture.root.join("metadata.events");
+    let canonical = fs::read(&path).unwrap();
+    assert_eq!(canonical, Event::Grant(scope).encode().as_bytes());
+    {
+        let ledger = fixture.open().unwrap();
+        assert!(ledger.state.live(scope));
+    }
+    let amended = [canonical.strip_suffix(b"\n").unwrap(), b"\r\n"].concat();
+    fs::write(&path, &amended).unwrap();
+    assert!(
+        fixture.open().is_err(),
+        "CRLF must not normalize to canonical LF"
+    );
+    assert_eq!(fs::read(&path).unwrap(), amended);
+    let extra_blank = [canonical.as_slice(), b"\n"].concat();
+    fs::write(&path, &extra_blank).unwrap();
+    assert!(fixture.open().is_err(), "a blank record is not canonical");
+    assert_eq!(fs::read(&path).unwrap(), extra_blank);
 }
