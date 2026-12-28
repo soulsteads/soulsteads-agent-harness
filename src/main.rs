@@ -3060,6 +3060,14 @@ During a turn or compaction, /stop or Ctrl-C cancels the work.
 At the prompt, Ctrl-C exits (130). SIGTERM cancels work and exits (143).
 End a line with a backslash to continue on the next line.";
 
+fn unknown_tui_command(command: &str) -> String {
+    // A full guide appended to the diagnostic can scroll the error itself
+    // out of view. The terminal already has a scrollable /help panel.
+    let command = terminal_safe(command, false);
+    let end = command.floor_char_boundary(command.len().min(64));
+    format!("unknown command {}. Use /help.", &command[..end])
+}
+
 fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
     let ids: Vec<String> = arguments.split_whitespace().map(str::to_string).collect();
     if ids.is_empty() {
@@ -3694,10 +3702,7 @@ async fn chat(
                         input.restore_next(line);
                         break;
                     }
-                    c if c.starts_with('/') => ui.notice(format!(
-                        "unknown command {}; {CHAT_HELP}",
-                        terminal_safe(c, false)
-                    )),
+                    c if c.starts_with('/') => ui.notice(unknown_tui_command(c)),
                     _ if needs_model_setup && first_run => ui.notice("Review the first profile with /config review or start setup with /config.".into()),
                     _ if needs_model_setup => ui.notice("Configure the LLM, then reopen with the saved profile.".into()),
                     _ => {
@@ -4008,7 +4013,11 @@ async fn chat(
                     false
                 }
                 c if c.starts_with('/') => {
-                    notice!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
+                    if let Some(ui) = &view {
+                        ui.notice(unknown_tui_command(c));
+                    } else {
+                        notice!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
+                    }
                     continue;
                 }
                 _ => false,

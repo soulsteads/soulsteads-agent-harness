@@ -764,13 +764,13 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     pty.type_bytes(b"/status\r");
     assert!(pty.wait_for("No turn started in this chat.", 3));
     for (input, diagnostic) in [
-        ("/stats", "unknown command /stats"),
+        ("/stats", "unknown command /stats. Use /help."),
         ("/status unexpected", "usage: /status"),
         ("/retry unexpected", "uses the current session"),
     ] {
         pty.type_bytes(format!("{input}\r").as_bytes());
         assert!(
-            pty.wait_for(diagnostic, 3),
+            pty.wait_for_rendered(diagnostic, 3),
             "missing diagnostic for {input}"
         );
     }
@@ -788,6 +788,11 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     assert!(pty.wait_for("Second saved response.", 3));
     pty.type_bytes(b"Continue on request\r");
     wait_for_provider_calls(&srv, 5);
+    assert!(pty.wait_for_rendered("Explicit continuation only.", 5));
+    pty.resize(42, 15);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/stats\r");
+    assert!(pty.wait_for_rendered("unknown command /stats. Use /help.", 5));
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(srv.requests.lock().unwrap().len(), 5);
