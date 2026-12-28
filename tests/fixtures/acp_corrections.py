@@ -14,12 +14,13 @@ from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
-from acp_approval_recovery import Client, journal, prompt
+from acp_approval_recovery import Client, journal, prompt, restored_model
 from nh1_run_scoped_evidence import tool_call, tool_result
 from nh3_job_loss_recovery import JOB_TOOLS, PROBE, wait_ready
 from scripted_provider import response
 
 WAIT = 8
+MODEL = "acp-correction-fixture"
 STEER = "_soulsteads/steer"
 STATUS = "_soulsteads/steer-status"
 FIRST = "Start one fixture job."
@@ -100,7 +101,7 @@ id = "acp-corrections"
 instructions = "Use the fixture job and ask before writing."
 [provider]
 base_url = "http://127.0.0.1:{peer.server_port}/v1"
-model = "acp-correction-fixture"
+model = "{MODEL}"
 [grants]
 workspace = {json.dumps(str(ws))}
 tools = {json.dumps([*JOB_TOOLS, "write_file"])}
@@ -240,7 +241,7 @@ max_starts = 1
             with connect("foreign") as (foreign, _):
                 refused(foreign, "foreign steer", STEER, submission(target, CORRECTION), -32002)
                 refused(foreign, "foreign status", STATUS, accepted, -32002)
-                assert call(foreign, "session/resume", {**params, **session})["result"] == {}
+                assert call(foreign, "session/resume", {**params, **session})["result"] == restored_model(MODEL)
                 state(foreign, session, "idle")
                 refused(foreign, "attached foreign steer", STEER, submission(target, CORRECTION), -32600)
                 refused(foreign, "attached foreign status", STATUS, accepted, -32002)
@@ -276,7 +277,7 @@ max_starts = 1
 
     before = path.read_bytes()
     with connect("fresh") as (client, _):
-        assert call(client, "session/resume", {**params, **session})["result"] == {}
+        assert call(client, "session/resume", {**params, **session})["result"] == restored_model(MODEL)
         assert path.read_bytes() == before and len(peer.requests) == 4
         state(client, session, "idle")
         refused(client, "fresh status", STATUS, queued, -32002)

@@ -11,6 +11,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+
+def restored_model(model):
+    """Expected ACP load/resume result for a single configured model."""
+    return {"configOptions": [{
+        "id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": model, "options": [{"value": model, "name": model}],
+    }]}
+
+
 # Loopback fixture transport. Each operation uses one absolute deadline across
 # pipe reads/writes, frame matching and, on EOF, draining plus process exit.
 def left(deadline, phase):

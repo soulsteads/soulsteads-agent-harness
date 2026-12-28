@@ -11,7 +11,7 @@ import sys
 from threading import Thread
 from time import monotonic
 
-from acp_approval_recovery import Client, journal, prompt
+from acp_approval_recovery import Client, journal, prompt, restored_model
 
 WAIT = 8
 FIRST = "Remember the handoff code copper-37. Record one invocation."
@@ -164,7 +164,7 @@ deadline_secs = 35
 
     with process("load-control") as (client, _):
         _, frames = request(client, "session/load", params)
-        assert frames[-1]["result"] == {}
+        assert frames[-1]["result"] == restored_model(MODEL)
         assert all(f["method"] == "session/update" and f["params"]["sessionId"] == sid
                    for f in frames[:-1])
         updates = [f["params"]["update"] for f in frames[:-1]]
@@ -177,11 +177,11 @@ deadline_secs = 35
 
     with process("fresh") as (client, capabilities):
         resumed = only_response(client, "session/resume", params)
-        assert resumed.get("result") == {}, f"fresh session/resume did not succeed: {resumed}"
+        assert resumed.get("result") == restored_model(MODEL), f"fresh session/resume did not succeed: {resumed}"
         assert capabilities["resume"] == {}
         assert "in flight" in busy["error"]["message"] and busy["error"]["code"] == -32600
         receipt["rejections"].append("busy")
-        assert only_response(client, "session/resume", params)["result"] == {}
+        assert only_response(client, "session/resume", params)["result"] == restored_model(MODEL)
         wrong_cwd = only_response(client, "session/resume", {**params, "cwd": str(sub)})
         assert wrong_cwd["error"]["data"]["code"] == "grants_changed"
         receipt["rejections"].append("attached grant mismatch")
@@ -222,7 +222,7 @@ deadline_secs = 35
                 assert "client_mcp_servers" in reply["error"]["message"]
             receipt["rejections"].append(label)
         # The earlier refusals released any slot they reserved.
-        assert only_response(client, "session/resume", full_params)["result"] == {}
+        assert only_response(client, "session/resume", full_params)["result"] == restored_model(MODEL)
 
     assert path.read_bytes().startswith(completed)
     records = journal(path)
