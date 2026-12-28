@@ -809,9 +809,17 @@ mod tests {
         assert!(missing[3].contains("Vision ? → off"));
     }
 
+    fn private_profile_home() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     #[test]
     fn default_profile_does_not_follow_the_shared_directory_symlink() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_profile_home();
         let unrelated = root.path().join("unrelated");
         std::fs::create_dir(&unrelated).unwrap();
         std::os::unix::fs::symlink(&unrelated, root.path().join(".soulsteads")).unwrap();
@@ -834,7 +842,7 @@ mod tests {
     fn default_profile_refuses_writable_base_and_shared_directories_without_writes() {
         use std::os::unix::fs::PermissionsExt;
         for level in 0..3 {
-            let root = tempfile::tempdir().unwrap();
+            let root = private_profile_home();
             let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
             let home = root.path().join("session-data");
             let bad = match level {
@@ -863,7 +871,7 @@ mod tests {
     #[test]
     fn existing_default_profile_suggestion_requires_private_file_and_safe_tree() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
+        let root = private_profile_home();
         let profile = root.path().join(".soulsteads/harness/llm-profile.toml");
         let (anchor, parent) = default_profile_parent(&profile, true).unwrap();
         let physical = parent.join("llm-profile.toml");
