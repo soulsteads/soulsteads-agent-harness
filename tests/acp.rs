@@ -34,16 +34,15 @@ enum Perm {
     Allow,
     Reject,
     Cancel,
-    /// Answer `cancelled` only after 3 seconds (the agent must not wait for it).
-    Slow,
-    /// Never answer (only for the live cancel scenario).
-    Hang,
+    /// Cancel the session as soon as its permission request arrives.
+    CancelSession,
 }
 
 struct Rec {
     updates: Mutex<Vec<s::SessionNotification>>,
     perms: Mutex<Vec<s::RequestPermissionRequest>>,
     mode: Mutex<Perm>,
+    cancelled_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Rec {
@@ -52,7 +51,16 @@ impl Rec {
             updates: Mutex::new(vec![]),
             perms: Mutex::new(vec![]),
             mode: Mutex::new(mode),
+            cancelled_at: Mutex::new(None),
         })
+    }
+
+    // Measure from the notification, not from an arbitrarily slow model turn.
+    // A delayed permission response can also produce a Cancelled outcome.
+    fn assert_cancel_was_prompt(&self) {
+        let sent = self.cancelled_at.lock().unwrap().expect("session cancel");
+        let elapsed = sent.elapsed();
+        assert!(elapsed.as_millis() < 2500, "cancel took {elapsed:?}");
     }
 
     fn for_session(&self, sid: &str) -> Vec<s::SessionUpdate> {
@@ -96,22 +104,20 @@ macro_rules! client {
                     async move |req: s::RequestPermissionRequest,
                                 responder,
                                 cx: ConnectionTo<Agent>| {
+                        let session = req.session_id.clone();
                         r.perms.lock().unwrap().push(req);
                         let mode = *r.mode.lock().unwrap();
                         match mode {
                             Perm::Allow => responder.respond(outcome("allow")),
                             Perm::Reject => responder.respond(outcome("reject")),
                             Perm::Cancel => responder.respond(cancelled()),
-                            Perm::Hang => {
+                            Perm::CancelSession => {
+                                // Do not answer the permission until well past the
+                                // cancellation bound. The model may be slow to ask.
+                                *r.cancelled_at.lock().unwrap() = Some(std::time::Instant::now());
+                                cx.send_notification(s::CancelNotification::new(session))?;
                                 cx.spawn(async move {
                                     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-                                    responder.respond(cancelled())
-                                })?;
-                                Ok(())
-                            }
-                            Perm::Slow => {
-                                cx.spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                                     responder.respond(cancelled())
                                 })?;
                                 Ok(())
@@ -764,28 +770,29 @@ async fn session_cancel_stops_a_run_in_flight_with_the_cancelled_stop_reason() {
 #[tokio::test]
 async fn session_cancel_while_a_permission_request_is_pending_does_not_wait_for_the_client() {
     let d = tempfile::tempdir().unwrap();
-    let srv = start(vec![ok(calls_body(&[("c1", "write_file", WRITE)]))]).await;
+    let srv = start(vec![Step {
+        delay_ms: 1200,
+        ..ok(calls_body(&[("c1", "write_file", WRITE)]))
+    }])
+    .await;
     let s = setup_ask(d.path(), &srv.url);
-    let rec = Rec::new(Perm::Slow);
+    let rec = Rec::new(Perm::CancelSession);
     client!(rec)
         .connect_with(transport(&s), async |cx| {
             init(&cx).await;
             let sid = new_session(&cx, &s.workspace()).await?;
-            let cx2 = cx.clone();
-            let sid2 = sid.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                cx2.send_notification(s::CancelNotification::new(sid2))
-                    .unwrap();
-            });
-            let t = std::time::Instant::now();
             let r = prompt(&cx, &sid, text("write a.txt")).await?;
             assert_eq!(r.stop_reason, s::StopReason::Cancelled);
-            assert!(t.elapsed().as_millis() < 2500, "{:?}", t.elapsed());
+            rec.assert_cancel_was_prompt();
             Ok(())
         })
         .await
         .unwrap();
+    assert_eq!(
+        rec.perms.lock().unwrap().len(),
+        1,
+        "expected cancellation during permission review"
+    );
     assert!(!s.workspace().join("a.txt").exists());
 }
 
@@ -3316,27 +3323,24 @@ async fn live_official_rust_client_allow_reject_and_cancel() {
         ]))
     };
     let mut transcript = vec![];
-    for (scenario, mode, file, task, cancel_ms) in [
+    for (scenario, mode, file, task) in [
         (
             "allow",
             Perm::Allow,
             "notes/rs-allowed.txt",
             "Create a file named notes/rs-allowed.txt containing exactly the text RS_ACP_OK 3306 and confirm.",
-            0u64,
         ),
         (
             "reject",
             Perm::Reject,
             "notes/rs-rejected.txt",
             "Create a file named notes/rs-rejected.txt containing exactly the text SHOULD_NOT_EXIST and say whether it worked.",
-            0,
         ),
         (
             "cancel",
-            Perm::Hang,
+            Perm::CancelSession,
             "notes/rs-cancelled.txt",
             "Create a file named notes/rs-cancelled.txt containing exactly the text SHOULD_NOT_EXIST.",
-            9000,
         ),
     ] {
         let rec = Rec::new(mode);
@@ -3346,14 +3350,10 @@ async fn live_official_rust_client_allow_reject_and_cancel() {
             .connect_with(agent(), async |cx| {
                 init(&cx).await;
                 let sid = new_session(&cx, &ws).await?;
-                if cancel_ms > 0 {
-                    let (cx2, sid2) = (cx.clone(), sid.clone());
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(cancel_ms)).await;
-                        cx2.send_notification(s::CancelNotification::new(sid2)).unwrap();
-                    });
-                }
                 let r = prompt(&cx, &sid, text(task)).await?;
+                if scenario == "cancel" {
+                    rec.assert_cancel_was_prompt();
+                }
                 *st.lock().unwrap() = format!("{:?}", r.stop_reason);
                 Ok(())
             })
@@ -3369,6 +3369,25 @@ async fn live_official_rust_client_allow_reject_and_cancel() {
         }));
     }
     std::fs::write(&out, serde_json::to_string_pretty(&transcript).unwrap()).unwrap();
+    for record in &transcript {
+        let expected = if record["scenario"] == "cancel" {
+            "Cancelled"
+        } else {
+            "EndTurn"
+        };
+        assert_eq!(record["stop_reason"], expected, "{}", record["scenario"]);
+        assert_eq!(
+            record["permission_requests"].as_array().unwrap().len(),
+            1,
+            "{}",
+            record["scenario"]
+        );
+        assert_eq!(record["artifact_exists"], record["scenario"] == "allow");
+    }
+    assert_eq!(
+        std::fs::read(ws.join("notes/rs-allowed.txt")).unwrap(),
+        b"RS_ACP_OK 3306"
+    );
 }
 
 #[test]
