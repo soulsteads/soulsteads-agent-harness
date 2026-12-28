@@ -1005,31 +1005,59 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     assert_eq!(board.reads.load(Relaxed), 0);
 
     use tokio::io::{AsyncBufReadExt, BufReader};
+    async fn snapshot(
+        rows: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) -> String {
+        tokio::time::timeout(ACK_TIMEOUT, async {
+            let mut lines = Vec::new();
+            for _ in 0..6 {
+                lines.push(rows.next_line().await.unwrap().expect("watch ended early"));
+            }
+            lines.join("\n")
+        })
+        .await
+        .expect("watch did not publish the next snapshot")
+    }
+
     let mut watch = cli(dir.path(), &cfg)
-        .args(["goal-status", &session, "--human", "--watch-secs", "4"])
+        .args(["goal-status", &session, "--human", "--watch-secs", "10"])
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut watch_rows = BufReader::new(watch.stdout.take().unwrap()).lines();
-    for _ in 0..6 {
-        assert!(tokio::time::timeout(ACK_TIMEOUT, watch_rows.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_some());
-    }
+    let working = format!("TASK_STATE_WORKING at Unix ms {}", observed["ts_ms"]);
+    let max_tools = pending["max_tools"].as_u64().unwrap();
+    let initial = snapshot(&mut watch_rows).await;
+    assert!(initial.contains(&working), "{initial}");
+    assert!(
+        initial.contains(&format!(", {} tool calls.", max_tools - 2)),
+        "{initial}"
+    );
 
-    // The owner can stop between recording a completed observation and
-    // updating the stored goal reason. Seed that exact durable boundary.
+    // The reservation consumes one tool call before the observation is
+    // recorded. Wait for this distinct snapshot so polling cannot race
+    // across the two appends or mistake it for the completed review.
+    use soulsteads_harness::journal::Record;
     let store = soulsteads_harness::journal::SessionStore::new(&dir.path().join("home"), "tester");
     {
-        use soulsteads_harness::journal::Record;
         let lock = store.lock(&session).unwrap();
         let (mut writer, _) = store.open_for_run(&session, &lock).unwrap();
         writer
             .append(&Record::GoalReviewerReadReserved { ordinal: 3 })
             .unwrap();
+    }
+    let reserved = snapshot(&mut watch_rows).await;
+    assert!(reserved.contains(&working), "{reserved}");
+    assert!(
+        reserved.contains(&format!(", {} tool calls.", max_tools - 3)),
+        "{reserved}"
+    );
+
+    // Now record completion without changing the stored goal reason.
+    {
+        let lock = store.lock(&session).unwrap();
+        let (mut writer, _) = store.open_for_run(&session, &lock).unwrap();
         writer
             .append(&Record::GoalReviewerObserved {
                 attempt_id: pending["reviewer"]["attempt_id"].as_str().unwrap().into(),
@@ -1040,26 +1068,14 @@ async fn operator_can_watch_and_cancel_an_inactive_goal_waiting_on_its_reviewer(
     let before = std::fs::read_to_string(&journal).unwrap();
     let completed_ms =
         serde_json::from_str::<Value>(before.lines().last().unwrap()).unwrap()["ts_ms"].clone();
-    let changed = tokio::time::timeout(ACK_TIMEOUT, async {
-        let mut rows = Vec::new();
-        for _ in 0..6 {
-            rows.push(watch_rows.next_line().await.unwrap().unwrap());
-        }
-        rows
-    })
-    .await
-    .unwrap();
+    let changed = snapshot(&mut watch_rows).await;
     assert!(
-        changed
-            .iter()
-            .any(|row| row.contains(&format!("TASK_STATE_COMPLETED at Unix ms {completed_ms}"))),
-        "{changed:?}"
+        changed.contains(&format!("TASK_STATE_COMPLETED at Unix ms {completed_ms}")),
+        "{changed}"
     );
     assert!(
-        changed
-            .iter()
-            .any(|row| row.contains("Waiting. Stored goal reason: waiting on the A2A reviewer.")),
-        "{changed:?}"
+        changed.contains("Waiting. Stored goal reason: waiting on the A2A reviewer."),
+        "{changed}"
     );
     let projected = goal_cli(dir.path(), &cfg)
         .args(["goal-status", &session])
