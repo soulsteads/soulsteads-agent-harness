@@ -281,13 +281,13 @@ impl Engine {
         let (overlapping_paths, untracked_effects) =
             overlap(original, work, self.grants.workspace.as_deref());
         let needs_ack = !overlapping_paths.is_empty() || untracked_effects;
-        let pin = sha256_hex(
-            format!(
-                "parallel-review-v1\0{parent}\0{}\0{child}\0{}",
-                main.sha256, fork.sha256
-            )
-            .as_bytes(),
-        );
+        let pin = review.join_digest(
+            (parent, &main.sha256),
+            (child, &fork.sha256),
+            fork_result,
+            &overlapping_paths,
+            untracked_effects,
+        )?;
         let mut report = json!({"kind":"parallel_review_join","session_id":parent,"fork_session_id":child,
             "peer":review.peer,"task_id":review.task_id,"attempt_id":review.attempt_id,
             "untrusted_peer_text":peer_text,"parent_result":parent_result,"fork_result":fork_result,
@@ -448,4 +448,47 @@ fn overlap(left: &[Record], right: &[Record], workspace: Option<&str>) -> (Vec<S
     let mut conflicts = a.intersection(&b);
     let paths = conflicts.by_ref().take(64).cloned().collect();
     (paths, x || y || conflicts.next().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempt(name: &str, arguments: Value) -> Record {
+        Record::ToolAttempt {
+            run_id: "test".into(),
+            attempt_id: "attempt".into(),
+            call_id: "call".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+            effect: "mutating".into(),
+            check_id: None,
+        }
+    }
+
+    #[test]
+    fn compare_batch_paths_and_flag_effects_without_known_destinations() {
+        let batch = attempt(
+            "edit_files",
+            json!({"edits":[
+                {"path":"/workspace/docs/./a"},
+                {"path":"./docs//b"}
+            ]}),
+        );
+        let other = [
+            attempt("edit_file", json!({"path":"docs/a"})),
+            attempt("write_file", json!({"path":"/workspace/docs/b"})),
+        ];
+        let workspace = Some("/workspace");
+        let (paths, opaque) = overlap(&[batch], &other, workspace);
+        assert_eq!(paths, ["docs/a", "docs/b"]);
+        assert!(!opaque);
+        for item in [
+            attempt("edit_files", json!({"edits":[]})),
+            attempt("write_file", json!({"path":"/unrelated/a"})),
+            attempt("run_command", json!({})),
+        ] {
+            assert!(overlap(&[item], &other, workspace).1);
+        }
+    }
 }

@@ -1428,6 +1428,11 @@ async fn parallel_review_refuses_corrupt_history_or_a_fork_after_receipt() {
     .await;
     let joined = std::fs::read_to_string(&journal).unwrap();
     let joined_event = joined.lines().last().unwrap();
+    let changed_join = |field: &str, changed: Value| {
+        let mut event: Value = serde_json::from_str(joined_event).unwrap();
+        event["event"][field] = changed;
+        joined.replace(joined_event, &event.to_string())
+    };
     let mut wrong: Value = serde_json::from_str(received).unwrap();
     wrong["event"]["review"]["receipt_sha256"] = json!("0".repeat(64));
     let invalid = [
@@ -1437,6 +1442,13 @@ async fn parallel_review_refuses_corrupt_history_or_a_fork_after_receipt() {
         format!("{after}{received}"),
         format!("{before}{joined_event}\n"),
         format!("{joined}{joined_event}\n"),
+        format!("{after}{joined_event}\n"),
+        changed_join("fork_result", json!("Unrelated answer")),
+        changed_join("overlapping_paths", json!(["changed.txt"])),
+        changed_join("untracked_effects", json!(true)),
+        changed_join("join_sha256", json!("1".repeat(64))),
+        changed_join("fork_sha256", json!("2".repeat(64))),
+        joined.replace("Review processed", "A different review"),
         format!("{before}{wrong}\n"),
         after.replace("\"decision\":\"allow\"", "\"decision\":\"deny\""),
         format!("{}\n{received}", before.lines().next().unwrap()),
@@ -1751,4 +1763,46 @@ async fn parallel_review_example_loads_with_the_documented_workspace() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_review_fork_needs_a_fresh_preview_after_another_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let peer = peer(false).await;
+    let mut schedule = model_schedule();
+    for text in ["Docs ready", "Tests ready", "Review assessed", "Combined"] {
+        schedule.push(ok(text_body(text)));
+    }
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut process, parent) = coordinator(d, &cfg).await;
+    assert!(process.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let mut children = Vec::new();
+    for task in ["Write docs", "Prepare tests"] {
+        let fork = review_cli(d, &cfg, &["fork-review", &parent, attempt], 0).await;
+        let id = fork["session_id"].as_str().unwrap();
+        continue_cli(d, &cfg, id, task).await;
+        children.push(id.to_owned());
+    }
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    continue_cli(d, &cfg, &parent, "Assess the review").await;
+    let old = review_cli(d, &cfg, &["join-review", &children[1]], 0).await;
+    for (index, child) in children.iter().enumerate() {
+        if index == 1 {
+            let stale = old["join_sha256"].as_str().unwrap();
+            review_cli(d, &cfg, &["join-review", child, "--apply", stale], 2).await;
+        }
+        let view = review_cli(d, &cfg, &["join-review", child], 0).await;
+        let pin = view["join_sha256"].as_str().unwrap();
+        review_cli(d, &cfg, &["join-review", child, "--apply", pin], 0).await;
+    }
+    continue_cli(d, &cfg, &parent, "Combine all results").await;
+    let requests = model.requests.lock().unwrap();
+    for answer in ["Docs ready", "Tests ready", "Independent peer report."] {
+        assert_eq!(requests.last().unwrap().matches(answer).count(), 1);
+    }
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
 }

@@ -3,6 +3,7 @@
 use super::*;
 use crate::instructions::sha256_hex;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 pub(crate) const MAX_RESULT_BYTES: usize = 32 * 1024;
 
@@ -14,6 +15,32 @@ pub struct Review {
     pub peer: String,
     pub task_id: String,
     pub receipt_sha256: String,
+}
+
+impl Review {
+    /// The parent can validate a recorded join on its own, even after the
+    /// child continues. Bind the displayed answer and overlap report to the
+    /// two reviewed snapshots. Neither a checksum nor a join grants authority.
+    pub(crate) fn join_digest(
+        &self,
+        parent: (&str, &str),
+        fork: (&str, &str),
+        answer: &str,
+        overlapping_paths: &[String],
+        untracked_effects: bool,
+    ) -> Result<String, HarnessError> {
+        let bytes = serde_json::to_vec(&(
+            "parallel-review-v1",
+            self,
+            parent,
+            fork,
+            answer,
+            overlapping_paths,
+            untracked_effects,
+        ))
+        .map_err(|err| HarnessError::Journal(err.to_string()))?;
+        Ok(sha256_hex(&bytes))
+    }
 }
 
 fn digest(s: &str) -> bool {
@@ -29,6 +56,8 @@ pub(super) struct History {
     through: usize,
     sends: crate::a2a::ReceiptTrace,
     joined: BTreeSet<String>,
+    hashed_through: usize,
+    parent_hash: Sha256,
 }
 
 impl History {
@@ -98,9 +127,12 @@ impl History {
                 join_sha256,
                 fork_result,
                 overlapping_paths,
+                untracked_effects,
                 ..
             } => {
-                if st.received_reviews.get(&review.attempt_id) != Some(review)
+                if st.records > evidence::MAX_RECORDS
+                    || prefix.len() >= evidence::MAX_SCAN_BYTES
+                    || st.received_reviews.get(&review.attempt_id) != Some(review)
                     || fork_session_id == &st.session_id
                     || !is_harness_id(fork_session_id)
                     || !digest(fork_sha256)
@@ -113,6 +145,20 @@ impl History {
                         .any(|p| p.is_empty() || p.len() > 512 || p.chars().any(char::is_control))
                     || !self.joined.insert(fork_session_id.clone())
                 {
+                    return Err(invalid());
+                }
+                // Hash each byte once across all joins in this scan.
+                self.parent_hash.update(&prefix[self.hashed_through..]);
+                self.hashed_through = prefix.len();
+                let parent_sha256 = format!("{:x}", self.parent_hash.clone().finalize());
+                let expected = review.join_digest(
+                    (&st.session_id, &parent_sha256),
+                    (fork_session_id, fork_sha256),
+                    fork_result,
+                    overlapping_paths,
+                    *untracked_effects,
+                )?;
+                if expected != *join_sha256 {
                     return Err(invalid());
                 }
             }
