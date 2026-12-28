@@ -8,6 +8,7 @@
 
 mod compaction;
 mod context_plan;
+pub mod continuation;
 pub use context_plan::ModelWindowEstimate;
 pub mod delegation;
 mod durable_goal;

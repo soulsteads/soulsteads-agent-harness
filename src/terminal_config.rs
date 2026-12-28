@@ -383,6 +383,8 @@ fn profile_comparison(active: &ProviderConfig, candidate: &ProviderConfig) -> Op
 }
 
 pub(crate) struct ProfileChoice {
+    pub source_sha256: String,
+    pub transfer: Option<soulsteads_harness::engine::continuation::Transfer>,
     pub id: String,
     pub model: String,
     pub origin: String,
@@ -508,6 +510,8 @@ pub(crate) fn profiles(
             continue;
         };
         choices.push(ProfileChoice {
+            source_sha256: sha256_hex(text.as_bytes()),
+            transfer: None,
             comparison,
             active: current.map_or_else(|| name == std::ffi::OsStr::new(&id), |name| name == id),
             id,

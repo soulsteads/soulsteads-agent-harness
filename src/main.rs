@@ -625,6 +625,19 @@ enum Cmd {
         #[arg(long)]
         human: bool,
     },
+    /// Review a completed conversation for transfer to another private model profile.
+    /// A matching confirmation creates a separate child and sends nothing.
+    Continue {
+        session: String,
+        /// Exact sibling profile name, such as alternate.toml.
+        #[arg(long)]
+        profile: String,
+        /// Confirmation returned by the review of this session and profile.
+        #[arg(long)]
+        confirm: Option<String>,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Create a separate conversation from a stable source record. No tools,
     /// provider requests, or workspace changes. Prints lineage as JSON.
     Fork {
@@ -2167,6 +2180,26 @@ async fn main() -> ExitCode {
             };
             print_observation(observed)
         }
+        Cmd::Continue {
+            session,
+            profile,
+            confirm,
+            sel,
+        } => match transfer_model(&loaded, &home, &sel, &session, &profile, confirm.as_deref()) {
+            Ok(choice) => {
+                println!(
+                    "{}",
+                    json!({
+                    "status":if confirm.is_some(){"created"}else{"review"},
+                    "profile":choice.id,"model":choice.model,"destination":choice.origin,
+                    "comparison":choice.comparison,"transfer":choice.transfer,
+                    "tools_replayed":false,"provider_contacted":false,
+                    })
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(&error, true),
+        },
         Cmd::Fork {
             session,
             at_record,
@@ -3571,20 +3604,90 @@ fn reset_session_input(
     acknowledgements.clear();
 }
 
+fn transfer_model(
+    loaded: &soulsteads_harness::config::Loaded,
+    home: &std::path::Path,
+    selection: &Selection,
+    parent: &str,
+    profile: &str,
+    confirmation: Option<&str>,
+) -> Result<terminal_config::ProfileChoice, HarnessError> {
+    let mut choice = terminal_config::profiles(loaded, None, selection.model.as_deref())
+        .map_err(|reason| HarnessError::Config(reason.into()))?
+        .into_iter()
+        .find(|candidate| candidate.id == profile)
+        .ok_or_else(|| {
+            HarnessError::Config(
+                "Choose a compatible private sibling profile listed by /model.".into(),
+            )
+        })?;
+    let mut config = loaded.clone();
+    let workspace = apply_selection(&mut config, home, selection)?;
+    let source = soulsteads_harness::build_offline_engine(&config, home, workspace.clone())?;
+    config.config.provider = choice.configured_provider.clone();
+    let target = soulsteads_harness::build_offline_engine(&config, home, workspace)?;
+    let pin = format!("{}:{}", choice.id, choice.source_sha256);
+    let review = source.continue_on_model(parent, &target, &pin, confirmation)?;
+    choice.comparison.push(format!(
+        "Source: {} through record {}",
+        parent, review.forked_from.parent_record
+    ));
+    choice.comparison.push(format!(
+        "{} messages including {} tool results · {} images ({} bytes)",
+        review.messages, review.tool_results, review.images, review.image_bytes
+    ));
+    if review.forked_from.checkpoint.is_some() {
+        choice
+            .comparison
+            .push("Includes a context checkpoint.".into());
+    }
+    choice
+        .comparison
+        .push("The next prompt sends this history. No tool replay.".into());
+    choice.transfer = Some(review);
+    Ok(choice)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn select_chat_profile(
     ui: &terminal_ui::View,
     loaded: &soulsteads_harness::config::Loaded,
     current: Option<&str>,
-    override_model: Option<&str>,
+    selection: &Selection,
+    session: &mut Option<String>,
+    store: &SessionStore,
     choices: &mut Vec<terminal_config::ProfileChoice>,
     line: &str,
 ) -> Option<terminal_config::ProfileChoice> {
+    if line.split_whitespace().next() == Some("/continue") {
+        choices.clear();
+        let Some(parent) = session.as_deref() else {
+            ui.notice("Open a completed conversation first.".into());
+            return None;
+        };
+        let Some(profile) = line
+            .split_once(char::is_whitespace)
+            .map(|(_, name)| name.trim())
+            .filter(|name| !name.is_empty())
+        else {
+            ui.notice("Use /continue PROFILE.toml with a saved profile listed by /model.".into());
+            return None;
+        };
+        match transfer_model(loaded, store.home(), selection, parent, profile, None) {
+            Ok(choice) => {
+                choices.push(choice);
+                ui.show_profiles(choices);
+            }
+            Err(error) => ui.notice(format!("Cannot continue: {error}")),
+        }
+        return None;
+    }
     if line.starts_with('/') {
         if !matches!(line, "/model" | "/profiles") {
             ui.notice("Use /model to review the saved profiles.".into());
             return None;
         }
-        match terminal_config::profiles(loaded, current, override_model) {
+        match terminal_config::profiles(loaded, current, selection.model.as_deref()) {
             Ok(mut profiles) => {
                 ui.show_profiles(&mut profiles);
                 *choices = profiles;
@@ -3603,11 +3706,40 @@ fn select_chat_profile(
     };
     let selected = choices.swap_remove(index);
     choices.clear();
+    if let Some(review) = selected.transfer {
+        let parent = &review.forked_from.parent_session_id;
+        if session.as_ref() != Some(parent) {
+            ui.notice("The active session changed. Review again.".into());
+            return None;
+        }
+        match transfer_model(
+            loaded,
+            store.home(),
+            selection,
+            parent,
+            &selected.id,
+            Some(&review.confirmation),
+        ) {
+            Ok(mut confirmed) => {
+                let id = confirmed.transfer.take()?.session_id?;
+                if let Err(error) = ui.switch_history(store, Some(&id)) {
+                    ui.notice(format!("Created child {id} but could not open it: {error}"));
+                    return None;
+                }
+                ui.notice(format!("Opened child {id}. Send a prompt to continue."));
+                *session = Some(id);
+                confirmed.resume = true;
+                return Some(confirmed);
+            }
+            Err(error) => ui.notice(format!("Cannot continue: {error}")),
+        }
+        return None;
+    }
     Some(selected)
 }
 
 fn is_model_navigation(command: &str) -> bool {
-    matches!(command, "/model" | "/profiles") || command.starts_with("\0profile:")
+    matches!(command, "/model" | "/profiles" | "/continue") || command.starts_with("\0profile:")
 }
 
 async fn review_chat_storage(
@@ -3960,7 +4092,9 @@ async fn chat(
                         ui,
                         &loaded,
                         active_profile.as_deref(),
-                        sel.model.as_deref(),
+                        &sel,
+                        &mut session,
+                        &session_store,
                         &mut profile_choices,
                         t,
                     ) {
@@ -4225,7 +4359,9 @@ async fn chat(
                         ui,
                         &loaded,
                         active_profile.as_deref(),
-                        sel.model.as_deref(),
+                        &sel,
+                        &mut session,
+                        &session_store,
                         &mut profile_choices,
                         t,
                     ) {

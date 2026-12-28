@@ -36,6 +36,7 @@ pub(super) struct Picker {
 enum Mode {
     Sessions,
     Profiles,
+    Continuation,
     Timeline,
 }
 
@@ -135,8 +136,17 @@ impl Picker {
                 .position(|choice| choice.active)
                 .map(|index| (index + 1).to_string()),
             heading: " Saved model profiles ",
-            mode: Mode::Profiles,
-            review: false,
+            mode: if choices
+                .first()
+                .is_some_and(|choice| choice.transfer.is_some())
+            {
+                Mode::Continuation
+            } else {
+                Mode::Profiles
+            },
+            review: choices
+                .first()
+                .is_some_and(|choice| choice.transfer.is_some()),
         }
     }
 
@@ -269,7 +279,9 @@ impl Picker {
                         .map(|line| styled(line.clone(), INK)),
                 );
                 lines.push(styled(
-                    if entry.resume {
+                    if self.mode == Mode::Continuation {
+                        "y creates child · Esc cancels"
+                    } else if entry.resume {
                         "y uses saved model · Esc cancels"
                     } else {
                         "y starts fresh · Esc cancels"
@@ -279,7 +291,9 @@ impl Picker {
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
                     .block(block(
-                        if entry.resume {
+                        if self.mode == Mode::Continuation {
+                            " Review model continuation "
+                        } else if entry.resume {
                             " Review saved model "
                         } else {
                             " Review new chat "

@@ -970,6 +970,76 @@ async fn tui_picker_resumes_and_switches_without_crossing_transcripts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_model_continuation_requires_a_visible_review_and_an_explicit_next_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let initial = start(vec![ok(text_body("Copper answer"))]).await;
+    let second = start(vec![ok(text_body("Maple answer"))]).await;
+    let setup = Setup::new(dir.path(), &initial.url);
+    let cfg = setup.config_path();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut other = Setup::new(dir.path(), &second.url);
+    other.model = "next-model";
+    let path = dir.path().join("alt.toml");
+    std::fs::write(&path, other.toml()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let home = setup.home();
+    let (id, journal) = seed_tui_session(&cfg, &home, b"Copper question\n/exit\n");
+    let before = std::fs::read(&journal).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for_rendered("Copper answer", 10));
+    pty.type_bytes(b"/continue alt.toml\ryqueued\r");
+    assert!(
+        pty.wait_for_rendered("y creates child", 5),
+        "{}",
+        pty.rendered_text()
+    );
+    assert!(pty
+        .rendered_text()
+        .contains("2 messages including 0 tool results"));
+    pty.resize(42, 14);
+    assert!(pty.wait_for_rendered("Enlarge", 5));
+    pty.type_bytes(b"y");
+    pty.resize(96, 28);
+    assert!(pty.wait_for_rendered("y creates child", 5));
+    pty.type_bytes(b"\x1b[200~y\x1b[201~");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pty.rendered_text().contains("y creates child"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Copper answer", 5));
+    pty.type_bytes(b"/continue alt.toml\r");
+    assert!(pty.wait_for_rendered("y creates child", 5));
+    std::fs::write(&path, format!("{}\n", other.toml())).unwrap();
+    pty.type_bytes(b"y");
+    assert!(
+        pty.wait_for_rendered("profile changed", 5),
+        "{}",
+        pty.rendered_text()
+    );
+    assert_eq!(setup.engine().0.store.list().unwrap().len(), 1);
+    pty.type_bytes(b"/continue alt.toml\r");
+    assert!(pty.wait_for_rendered("y creates child", 5));
+    pty.type_bytes(b"yqueued prompt\r");
+    assert!(pty.wait_for_rendered("Opened child", 5));
+    assert!(
+        pty.wait_for_rendered("Model: next-model", 5),
+        "{}",
+        pty.rendered_text()
+    );
+    assert!(second.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"Explicit next request\r");
+    assert!(pty.wait_for_rendered("Maple answer", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    let sent = second.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Copper question") && sent[0].contains("Copper answer"));
+    assert!(sent[0].contains("Explicit next request") && !sent[0].contains("queued"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

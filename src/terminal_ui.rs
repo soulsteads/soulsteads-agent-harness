@@ -178,6 +178,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "Open a saved session by ID"),
     ("/new", "Start a clean chat with this profile"),
     ("/model", "Review saved model profiles"),
+    ("/continue", "Review a child on another PROFILE.toml"),
     ("/storage", "Review terminal preferences storage"),
     ("/stop", "Cancel active work"),
     ("/compact", "Summarize context"),

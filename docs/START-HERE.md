@@ -274,6 +274,34 @@ workspace and approvals. Candidates must match the non-provider
 configuration exactly. Named profile files should have mode 0600.
 Use `/config save` to create a compatible profile alongside the current one.
 
+### Continue a conversation with another model
+
+In the current source build, use `/continue alternate.toml` to review
+moving the latest completed conversation into a new child. Choose the
+exact filename of a private profile listed by `/model`. Review the source
+record, destination, number of messages, tool results, images and any
+checkpoint. Esc cancels. Press `y` to create and open a child with that
+history. The next prompt sends the inherited history to the new provider.
+Prior tool calls are conversation data only. No tools run during the copy.
+
+To review through the CLI, use the original profile and parent session ID.
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  continue SESSION --profile alternate.toml
+```
+
+Inspect the JSON and repeat the command with `--confirm REVIEWED_DIGEST`,
+using the value from `transfer.confirmation`. Open the returned
+`transfer.session_id` with the destination profile and `chat --tui --session`.
+The original session stays bound to its original model. Use the same
+`--workspace` selection for review, confirmation and subsequent work.
+
+This operation is limited to ordinary local conversations with unchanged
+instructions and grants. A busy source, unresolved work, a changed profile
+or transcript, and incompatible image support all prevent confirmation.
+A2A, delegation, pending reviews and durable goals are outside this path.
+
 ### Keep or share terminal preferences
 
 Press F8 or enter `/storage` to open **Settings storage**. Choose SQLite
