@@ -48,6 +48,12 @@ const MAX_TOOLS: usize = 64;
 const MIN_COLUMNS: u16 = 28;
 const MIN_ROWS: u16 = 10;
 
+// Crossterm's Unix poll backend skips both buffered input and polling for
+// a zero timeout. Keep the wait bounded, including during approval prompts.
+fn input_ready() -> io::Result<bool> {
+    event::poll(std::time::Duration::from_micros(100))
+}
+
 type Screen = Terminal<CrosstermBackend<Stderr>>;
 pub(crate) struct View(Mutex<State>);
 
@@ -270,6 +276,9 @@ impl View {
                 EnterAlternateScreen,
                 event::EnableBracketedPaste
             )?;
+            // Subscribe to SIGWINCH before the first visible frame. Poll leaves
+            // any already queued keyboard input available to the normal reader.
+            input_ready()?;
             s.screen = Some(Terminal::new(CrosstermBackend::new(io::stderr()))?);
             Ok(())
         })();
@@ -429,7 +438,7 @@ impl View {
                 if let Some(line) = self.tick(during_work)? {
                     return Ok(Some(line));
                 }
-                if !event::poll(std::time::Duration::ZERO)? {
+                if !input_ready()? {
                     break;
                 }
             }
@@ -442,7 +451,7 @@ impl View {
         mut submit: impl FnMut(String) -> bool,
     ) -> io::Result<()> {
         for _ in 0..256 {
-            if !event::poll(std::time::Duration::ZERO)? {
+            if !input_ready()? {
                 return Ok(());
             }
             if let Some(line) = self.tick(true)? {
@@ -451,7 +460,7 @@ impl View {
                 }
             }
         }
-        if event::poll(std::time::Duration::ZERO)? {
+        if input_ready()? {
             return Err(io::Error::other(
                 "terminal input limit reached before first dispatch",
             ));
@@ -468,7 +477,7 @@ impl View {
             s.redraw_at = std::time::Instant::now();
             s.draw()?;
         }
-        if !event::poll(std::time::Duration::ZERO)? {
+        if !input_ready()? {
             return Ok(None);
         }
         let input = event::read()?;
@@ -1232,7 +1241,7 @@ impl State {
                 // Drop any pending type-ahead on the transition to approval.
                 // Don't arm until the prior input queue is empty.
                 for _ in 0..64 {
-                    if !event::poll(std::time::Duration::ZERO)? {
+                    if !input_ready()? {
                         a.ready = true;
                         break;
                     }

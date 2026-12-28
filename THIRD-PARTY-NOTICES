@@ -10,13 +10,13 @@ once, with the SHA-256 that identifies its exact bytes.
 The distributed native dependencies include the Rustls ring provider.
 The locked dependency graph no longer contains Strands or AWS-LC.
 
-Cargo.toml SHA-256: 5899d04b9fb4024c44b9940a6f7b38b75ac9f4df3b64fb841adf64c92f5ee3ae
-Cargo.lock SHA-256: 3ca7519043821c8327596b19ee487252a9b11fbef30632b6cacdd788fdea8ab7
-Distinct locked crates: 323
-  Linux x86-64 (x86_64-unknown-linux-gnu): 317
-  Linux ARM64 (aarch64-unknown-linux-gnu): 317
-  macOS Intel (x86_64-apple-darwin): 320
-  macOS Apple silicon (aarch64-apple-darwin): 320
+Cargo.toml SHA-256: 9a2070a3cf154014dee53189cbc2168d53da6726a6a8d71a2fd47c6635bab696
+Cargo.lock SHA-256: 373a5c7cba45874f241da6f94fb25737019df5fb3af7556a80ffa3bebca7f165
+Distinct locked crates: 326
+  Linux x86-64 (x86_64-unknown-linux-gnu): 320
+  Linux ARM64 (aarch64-unknown-linux-gnu): 320
+  macOS Intel (x86_64-apple-darwin): 323
+  macOS Apple silicon (aarch64-apple-darwin): 323
 
 DEPENDENCY INDEX
 
@@ -654,6 +654,13 @@ fastrand-2.5.0
   Archive SHA-256: da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223
   LICENSE-APACHE: text SHA-256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
   LICENSE-MIT: text SHA-256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+
+filedescriptor-0.8.3
+  Declared terms: MIT
+  Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
+  Locked source: https://static.crates.io/crates/filedescriptor/filedescriptor-0.8.3.crate
+  Archive SHA-256: e40758ed24c9b2eeb76c35fb0aebc66c626084edd827e07e1552279814c6682d
+  LICENSE.md: text SHA-256 191c46fcf52061382b1c51a70311eb9081381cc158e5899f3739473a9432185b
 
 find-msvc-tools-0.1.15
   Declared terms: MIT OR Apache-2.0
@@ -2064,11 +2071,27 @@ tempfile-3.27.0
   LICENSE-APACHE: text SHA-256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
   LICENSE-MIT: text SHA-256 8b427f5bc501764575e52ba4f9d95673cf8f6d80a86d0d06599852e1a9a20a36
 
+thiserror-1.0.69
+  Declared terms: MIT OR Apache-2.0
+  Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
+  Locked source: https://static.crates.io/crates/thiserror/thiserror-1.0.69.crate
+  Archive SHA-256: b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52
+  LICENSE-APACHE: text SHA-256 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
+  LICENSE-MIT: text SHA-256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+
 thiserror-2.0.21
   Declared terms: MIT OR Apache-2.0
   Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
   Locked source: https://static.crates.io/crates/thiserror/thiserror-2.0.21.crate
   Archive SHA-256: 09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e
+  LICENSE-APACHE: text SHA-256 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
+  LICENSE-MIT: text SHA-256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+
+thiserror-impl-1.0.69
+  Declared terms: MIT OR Apache-2.0
+  Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
+  Locked source: https://static.crates.io/crates/thiserror-impl/thiserror-impl-1.0.69.crate
+  Archive SHA-256: 4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1
   LICENSE-APACHE: text SHA-256 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
   LICENSE-MIT: text SHA-256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 
@@ -4437,6 +4460,31 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----- END NOTICE sha256:162ce11ad71338d0a0c6ebaf5c48af72c6ae237b468859d3656fe2d9ed3f3a85 -----
+
+----- BEGIN NOTICE sha256:191c46fcf52061382b1c51a70311eb9081381cc158e5899f3739473a9432185b bytes:1068 -----
+MIT License
+
+Copyright (c) 2018 Wez Furlong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----- END NOTICE sha256:191c46fcf52061382b1c51a70311eb9081381cc158e5899f3739473a9432185b -----
 
 ----- BEGIN NOTICE sha256:1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df bytes:1060 -----
 Copyright 2023 The Fuchsia Authors

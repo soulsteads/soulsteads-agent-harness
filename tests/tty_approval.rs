@@ -585,15 +585,20 @@ async fn tui_find_searches_restored_chat_without_sending_or_replacing_a_draft() 
     pty.type_bytes(b"\x1b");
     assert!(pty.wait_for_rendered("Compose", 5));
 
-    pty.type_bytes(b"Keep this unsent draft\x06absent");
-    assert!(pty.wait_for_rendered("No matching prompts", 5));
-    pty.resize(28, 10);
-    assert!(pty.wait_for_rendered("Find in transcript", 5));
-    pty.resize(27, 9);
-    assert!(pty.wait_for_rendered("Esc returns to chat", 5));
-    pty.type_bytes(b"\x1b");
-    pty.resize(42, 14);
-    assert!(pty.wait_for_rendered("Keep this unsent draft", 5));
+    pty.type_bytes(b"Keep this unsent draft");
+    // Escape and SIGWINCH can both be pending in the same input poll. No
+    // additional keystroke should be required to reveal the unchanged draft.
+    for _ in 0..6 {
+        pty.type_bytes(b"\x06absent");
+        assert!(pty.wait_for_rendered("No matching prompts", 5));
+        pty.resize(28, 10);
+        assert!(pty.wait_for_rendered("Find in transcript", 5));
+        pty.resize(27, 9);
+        assert!(pty.wait_for_rendered("Esc returns to chat", 5));
+        pty.type_bytes(b"\x1b");
+        pty.resize(42, 14);
+        assert!(pty.wait_for_rendered("Keep this unsent draft", 5));
+    }
     assert_eq!(server.requests.lock().unwrap().len(), 2);
     assert_eq!(std::fs::read(&journal).unwrap(), saved);
 
