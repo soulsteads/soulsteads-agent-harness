@@ -1,7 +1,8 @@
-//! Operator-selected Markdown inspection, pinned Agent instructions, and the
+//! Operator-selected agent identities, pinned instructions, and the
 //! bounded foreground workflow pilot. Markdown does not grant permissions.
 
 mod front_matter;
+mod identity;
 mod source;
 mod workflow;
 mod workflow_run;
@@ -19,7 +20,6 @@ use std::path::Path;
 
 const MAX_DEFINITION_BYTES: usize = 16 * 1024;
 pub(crate) const TEAMMATES_DIR: &str = "teammates";
-const AGENT_FILE: &str = "AGENT.md";
 const AGENT_BLOCK: &str = "x-soulsteads-agent";
 
 // Diagnostics deliberately contain no underlying IO or parser errors: those
@@ -36,11 +36,17 @@ pub enum InspectionError {
     Changed,
     #[error("definition must be UTF-8 with exact front matter delimiters and a nonblank body")]
     Framing,
-    #[error("front matter must be one YAML 1.2 mapping with unique string keys and no tags, anchors, aliases or merge keys, within the nesting limit")]
+    #[error("expected one YAML 1.2 mapping with unique string keys and no tags, anchors, aliases or merge keys, within the nesting limit")]
     Yaml,
     #[error("front matter does not match the legacy teammate or v1 Agent schema")]
     Schema,
-    #[error("v1 Agent name must match its selected role directory")]
+    #[error("found both AGENT.yaml and AGENT.md. Choose --format yaml or --format markdown during inspection and set format in the definition pin")]
+    Ambiguous,
+    #[error("AGENT.yaml requires version 1")]
+    IdentityVersion,
+    #[error("invalid AGENT.yaml fields. Use id, description, instructions and supported identity fields only")]
+    Identity,
+    #[error("v1 Agent name or id must match its selected role directory")]
     NameMismatch,
     #[error("agent.definition requires a versioned v1 Agent definition")]
     RuntimeVersion,
@@ -73,6 +79,8 @@ pub enum InspectionError {
 #[derive(Serialize)]
 pub struct TeammateInspection {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     description: String,
     version: &'static str,
     relative_path: String,
@@ -80,77 +88,153 @@ pub struct TeammateInspection {
     inspection_only: bool,
 }
 
-/// Inspect exactly `<root>/<role>/AGENT.md`, without loading Harness config or
-/// state. Successful metadata refers to the exact bytes read and rechecked,
-/// not a guarantee that the source will stay unchanged or is safe to run.
-pub fn inspect_teammate(root: &Path, role: &str) -> Result<TeammateInspection, InspectionError> {
+/// The file names are fixed. A role cannot specify a path or another agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentFormat {
+    Yaml,
+    Markdown,
+}
+
+impl AgentFormat {
+    pub(crate) fn filename(self) -> &'static str {
+        match self {
+            Self::Yaml => "AGENT.yaml",
+            Self::Markdown => "AGENT.md",
+        }
+    }
+}
+
+struct AgentText {
+    name: String,
+    display_name: Option<String>,
+    description: String,
+    version: &'static str,
+    body: String,
+}
+
+struct Definition {
+    format: AgentFormat,
+    sha256: String,
+    text: AgentText,
+}
+
+/// Probe just the two fixed names. An unreadable or linked entry is still
+/// present. It must never silently fall through to another parser.
+fn choose(root: &Path, role: &str) -> Result<AgentFormat, InspectionError> {
+    use AgentFormat::*;
+    let path = std::path::absolute(root.join(role)).map_err(|_| InspectionError::Unavailable)?;
+    let dir = crate::beneath::Dir::open_base(Path::new("/"))
+        .and_then(|base| base.walk(path.strip_prefix("/").expect("absolute path"), None))
+        .map_err(|_| InspectionError::Unavailable)?;
+    let present = |format: AgentFormat| match dir.stat_nofollow(Path::new(format.filename())) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(InspectionError::Unavailable),
+    };
+    match (present(Yaml)?, present(Markdown)?) {
+        (true, true) => Err(InspectionError::Ambiguous),
+        (true, false) => Ok(Yaml),
+        (false, true) => Ok(Markdown),
+        (false, false) => Err(InspectionError::Unavailable),
+    }
+}
+
+fn read_agent(
+    root: &Path,
+    role: &str,
+    selected: Option<AgentFormat>,
+) -> Result<Definition, InspectionError> {
     if !valid_id(role) {
         return Err(InspectionError::Role);
     }
-    let relative_path = format!("{role}/{AGENT_FILE}");
-    let source = source::Source::read(root, Path::new(&relative_path))?;
-    let (fields, _) = front_matter::parse(source.bytes())?;
-    let parsed = parse_teammate(&fields, role)?;
-    let inspection = TeammateInspection {
-        name: parsed.name.to_owned(),
-        description: parsed.description.to_owned(),
-        version: parsed.version,
-        relative_path,
-        sha256: sha256_hex(source.bytes()),
-        inspection_only: true,
+    let format = match selected {
+        Some(format) => format,
+        None => choose(root, role)?,
     };
+    let relative = Path::new(role).join(format.filename());
+    let source = source::Source::read(root, &relative)?;
+    let text = match format {
+        AgentFormat::Yaml => identity::parse(source.bytes(), role)?,
+        AgentFormat::Markdown => {
+            let (fields, body) = front_matter::parse(source.bytes())?;
+            let metadata = parse_teammate(&fields, role)?;
+            AgentText {
+                name: metadata.name.to_owned(),
+                display_name: None,
+                description: metadata.description.to_owned(),
+                version: metadata.version,
+                body: body.to_owned(),
+            }
+        }
+    };
+    let sha256 = sha256_hex(source.bytes());
     source.recheck()?;
-    Ok(inspection)
-}
-
-/// Load only the original body, from the exact worker path named by operator
-/// configuration. Admit the entire raw document before releasing the body.
-pub(crate) fn load_agent_body(
-    config_dir: &Path,
-    role: &str,
-    reviewed_sha256: &str,
-) -> Result<String, InspectionError> {
-    load_pinned_agent_text(config_dir, role, reviewed_sha256, |_, body| body.to_owned())
-}
-
-/// Load only the reviewed description for a coordinator's routing hint.
-pub(crate) fn load_agent_description(
-    config_dir: &Path,
-    role: &str,
-    reviewed_sha256: &str,
-) -> Result<String, InspectionError> {
-    load_pinned_agent_text(config_dir, role, reviewed_sha256, |metadata, _| {
-        metadata.description.to_owned()
+    if selected.is_none() && choose(root, role)? != format {
+        return Err(InspectionError::Changed);
+    }
+    Ok(Definition {
+        format,
+        sha256,
+        text,
     })
 }
 
-fn load_pinned_agent_text(
+/// Inspect the sole role definition without loading Harness config or state.
+pub fn inspect_teammate(root: &Path, role: &str) -> Result<TeammateInspection, InspectionError> {
+    inspect_teammate_as(root, role, None)
+}
+
+/// Explicit selection is required when both supported names exist.
+pub fn inspect_teammate_as(
+    root: &Path,
+    role: &str,
+    selected: Option<AgentFormat>,
+) -> Result<TeammateInspection, InspectionError> {
+    let def = read_agent(root, role, selected)?;
+    Ok(TeammateInspection {
+        name: def.text.name,
+        display_name: def.text.display_name,
+        description: def.text.description,
+        version: def.text.version,
+        relative_path: format!("{role}/{}", def.format.filename()),
+        sha256: def.sha256,
+        inspection_only: true,
+    })
+}
+
+fn load_pinned_agent(
     config_dir: &Path,
     role: &str,
-    reviewed_sha256: &str,
-    project: impl FnOnce(&TeammateMetadata<'_>, &str) -> String,
-) -> Result<String, InspectionError> {
-    if !valid_id(role) {
-        return Err(InspectionError::Role);
-    }
-    let root = if config_dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        config_dir
-    };
-    let relative = Path::new(TEAMMATES_DIR).join(role).join(AGENT_FILE);
-    let source = source::Source::read(root, &relative)?;
-    let (fields, body) = front_matter::parse(source.bytes())?;
-    let parsed = parse_teammate(&fields, role)?;
-    if parsed.version != "1" {
+    pin: &crate::config::AgentDefinitionConfig,
+) -> Result<Definition, InspectionError> {
+    let def = read_agent(&config_dir.join(TEAMMATES_DIR), role, pin.format)?;
+    if def.text.version != "1" {
         return Err(InspectionError::RuntimeVersion);
     }
-    if sha256_hex(source.bytes()) != reviewed_sha256 {
+    if def.sha256 != pin.sha256 {
         return Err(InspectionError::DigestMismatch);
     }
-    let text = project(&parsed, body);
-    source.recheck()?;
-    Ok(text)
+    Ok(def)
+}
+
+/// Return the selected file name with its verified instructions for the journal label.
+pub(crate) fn load_agent_body(
+    config_dir: &Path,
+    role: &str,
+    pin: &crate::config::AgentDefinitionConfig,
+) -> Result<(&'static str, String), InspectionError> {
+    let def = load_pinned_agent(config_dir, role, pin)?;
+    Ok((def.format.filename(), def.text.body))
+}
+
+/// A coordinator may use the short description only, never private instructions.
+pub(crate) fn load_agent_description(
+    config_dir: &Path,
+    role: &str,
+    pin: &crate::config::AgentDefinitionConfig,
+) -> Result<String, InspectionError> {
+    Ok(load_pinned_agent(config_dir, role, pin)?.text.description)
 }
 
 struct TeammateMetadata<'a> {

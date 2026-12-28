@@ -308,3 +308,139 @@ fn inspect_refuses_symlinked_components_and_nonregular_or_linked_leaves() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     refused(inspect(&root, "reviewer"), "FIFO leaf");
 }
+
+const YAML_AGENT: &str = r#"version: 1
+id: reviewer
+description: Review a revised change.
+instructions: |
+  # Review checklist
+
+  PRIVATE_WORKER_BODY
+  Leave **evidence** for every decision.
+"#;
+
+fn yaml_role(root: &Path, text: &str) {
+    fs::create_dir_all(root.join("reviewer")).unwrap();
+    fs::write(root.join("reviewer/AGENT.yaml"), text).unwrap();
+}
+
+fn inspect_format(root: &Path, format: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .args(["teammates", "inspect", "--root"])
+        .arg(root)
+        .args(["--format", format, "reviewer"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn yaml_agent_inspection_ignores_project_rules_and_requires_a_choice_when_both_exist() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    fs::create_dir_all(root.join("reviewer")).unwrap();
+    fs::write(root.join("reviewer/AGENTS.md"), ROLE).unwrap();
+    refused(inspect(root, "reviewer"), "project file alone");
+    yaml_role(root, YAML_AGENT);
+    let yaml = report(inspect(root, "reviewer"));
+    assert_eq!(
+        yaml,
+        json!({
+            "name":"reviewer", "description":"Review a revised change.", "version":"1",
+            "relative_path":"reviewer/AGENT.yaml", "inspection_only":true,
+            "sha256":format!("{:x}", Sha256::digest(YAML_AGENT.as_bytes()))
+        })
+    );
+    refused(
+        inspect_format(root, "markdown"),
+        "never substitute YAML for Markdown",
+    );
+    role_file(root, "reviewer", ROLE);
+    let conflict = inspect(root, "reviewer");
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--format"));
+    refused(conflict, "both formats without selection");
+    assert_eq!(report(inspect_format(root, "yaml")), yaml);
+    let md = report(inspect_format(root, "markdown"));
+    assert_eq!(md["relative_path"], "reviewer/AGENT.md");
+    assert_eq!(
+        md["sha256"],
+        format!("{:x}", Sha256::digest(ROLE.as_bytes()))
+    );
+    yaml_role(root, "invalid yaml");
+    refused(inspect_format(root, "yaml"), "no fallback on parse errors");
+    assert_eq!(report(inspect_format(root, "markdown")), md);
+    assert!(!root.join("unused-home").exists());
+}
+
+#[test]
+fn yaml_agent_refuses_invalid_names_types_controls_extra_fields_and_linked_files() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    let quoted = YAML_AGENT.replace("version: 1", "version: \"1\"");
+    yaml_role(root, &quoted);
+    assert_eq!(report(inspect(root, "reviewer"))["version"], "1");
+    for doc in [
+        YAML_AGENT.replace("version: 1", "version: 2"),
+        YAML_AGENT.replace("id: reviewer", "id: someone"),
+        YAML_AGENT.replace("description: Review a revised change.", "description: true"),
+        YAML_AGENT.replace("instructions: |", "body: |"),
+        YAML_AGENT.replace("instructions: |", "instructions: &PRIVATE_YAML |"),
+        format!("{YAML_AGENT}id: reviewer\n"),
+        format!("{YAML_AGENT}tools: [run_command]\n"),
+        format!("{YAML_AGENT}---\nid: reviewer\n"),
+        format!("{YAML_AGENT}{}", " ".repeat(16 * 1024)),
+        "version: 1\nid: reviewer\ndescription: PRIVATE_YAML\ninstructions: '  '".to_owned(),
+        "version: 1\nid: reviewer\ndescription: PRIVATE_YAML\ninstructions: false".to_owned(),
+        r#"version: 1
+id: reviewer
+description: PRIVATE_YAML
+instructions: "a\0b"
+"#
+        .to_owned(),
+    ] {
+        yaml_role(root, &doc);
+        refused(inspect(root, "reviewer"), "malformed or unsupported YAML");
+    }
+    let yaml = root.join("reviewer/AGENT.yaml");
+    yaml_role(root, YAML_AGENT);
+    fs::hard_link(&yaml, root.join("duplicate")).unwrap();
+    refused(inspect(root, "reviewer"), "hard link");
+    fs::remove_file(&yaml).unwrap();
+    std::os::unix::fs::symlink(root.join("duplicate"), &yaml).unwrap();
+    refused(inspect(root, "reviewer"), "symbolic link");
+}
+
+#[test]
+fn yaml_agent_shipped_example_has_a_stable_id_and_separate_display_name() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    let example = include_str!("../examples/teammates/reviewer/AGENT.yaml");
+    yaml_role(root, example);
+    let result = report(inspect(root, "reviewer"));
+    assert_eq!(result["name"], "reviewer");
+    assert_eq!(result["display_name"], "Quinn");
+    assert_eq!(
+        result["sha256"],
+        format!("{:x}", Sha256::digest(example.as_bytes()))
+    );
+    for private in [
+        "they/them",
+        "Curious",
+        "Reproducible evidence",
+        "Installation and restart",
+        "Review checklist",
+    ] {
+        assert!(!result.to_string().contains(private));
+    }
+    for extra in [
+        "values: []\n".to_owned(),
+        format!("boundaries: [{}]\n", ["entry"; 17].join(",")),
+        "role: true\n".to_owned(),
+        "purpose: ['plaintext']\n".to_owned(),
+        "display_name: |\n  First\n  Second\n".to_owned(),
+        "provider: {model: anything}\n".to_owned(),
+        "skills: [anything]\n".to_owned(),
+    ] {
+        yaml_role(root, &format!("{YAML_AGENT}{extra}"));
+        refused(inspect(root, "reviewer"), "invalid identity or authority");
+    }
+}

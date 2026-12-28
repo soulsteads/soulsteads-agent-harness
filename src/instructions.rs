@@ -44,11 +44,11 @@ pub fn load(loaded: &Loaded) -> Result<Vec<InstructionSource>, HarnessError> {
     }
     if let Some(definition) = &loaded.config.agent.definition {
         let role = &loaded.config.agent.id;
-        let text =
-            markdown_definitions::load_agent_body(&loaded.config_dir, role, &definition.sha256)
+        let (filename, text) =
+            markdown_definitions::load_agent_body(&loaded.config_dir, role, definition)
                 .map_err(|err| HarnessError::Config(err.to_string()))?;
         out.push(InstructionSource {
-            label: format!("file:teammates/{role}/AGENT.md"),
+            label: format!("file:teammates/{role}/{filename}"),
             text,
             sha256: definition.sha256.clone(),
         });

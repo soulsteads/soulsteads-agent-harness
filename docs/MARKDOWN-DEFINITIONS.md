@@ -1,16 +1,98 @@
-# Local Markdown definitions
+# Agent identities and Markdown workflows
 
-The Harness can inspect a selected `AGENT.md` or a complete linear v1 `WORKFLOW.md` route before you configure a model or start a session. The `inspect` commands are read-only: they do not activate a role, run a workflow, launch a verifier, create a session, or grant permissions. Use operator-controlled directories, not definitions supplied by the project you are reviewing.
+Use [`AGENT.yaml`](../examples/teammates/reviewer/AGENT.yaml) to define an
+agent you can assign work to, `AGENTS.md` for project guidance, and
+`WORKFLOW.md` for the steps to follow. The Harness can inspect an identity
+or a complete linear v1 workflow offline. Inspection never contacts a model,
+creates a session, runs a verifier or grants access.
 
-## Inspect a teammate role
+## Define an agent
+
+Save this file as `teammates/reviewer/AGENT.yaml` in an operator-controlled
+directory. The entry in `instructions` is a YAML literal block, so you can
+write Markdown inside it.
+
+```yaml
+version: 1
+id: reviewer
+display_name: Quinn
+role: Release reviewer
+description: Check a change against its acceptance criteria and release evidence.
+purpose: Help maintainers decide whether a release is ready.
+personality: Curious and candid about uncertainty.
+communication_style: Lead with the decision and cite the relevant checks.
+values: [Independent review, Reproducible evidence]
+expertise: [Installation, Restart recovery]
+boundaries:
+  - Leave publication to the maintainer.
+instructions: |
+  ## Review checklist
+
+  1. Compare the requested outcome with the recorded test results.
+  2. Identify missing checks and explain what remains to be tested.
+```
+
+| Fields | Meaning |
+| --- | --- |
+| `version`, `id` | Required. Version 1, and a stable ID matching the role directory. Use 1–64 lowercase ASCII letters, digits, underscores or hyphens. Keep this ID when the display name changes. |
+| `description` | Required. A short routing summary for an explicitly configured coordinator. Omit sensitive details. |
+| `instructions` | Required. Nonblank instructions for the worker. |
+| `display_name`, `pronouns`, `emoji`, `role` | Optional single-line identity fields. |
+| `purpose`, `personality`, `communication_style` | Optional text, including multiline text. |
+| `values`, `expertise`, `boundaries` | Optional lists of 1–16 single-line strings each. |
+
+The summary, single-line fields and list entries are each limited to 256
+UTF-8 bytes. Files are limited to 16 KiB. Unknown fields are rejected.
+Credentials, provider settings, permissions and workspace grants belong in
+the operator configuration. Boundaries describe how the agent should behave.
+Use actual Harness permissions to enforce access limits.
+
+The same ID can identify the Home, the Harness worker and its Skillstore
+profile. Each product still requires its own explicit configuration and
+authorization. Point both the role directory and `[agent].id` at the same
+identity. Changing a display name does not move session state to another ID.
+
+## Review and pin the identity
+
+Read the entire file before authorizing it. Inspect the selected bytes with
 
 ```sh
 soulsteads-harness teammates inspect --root ./teammates reviewer
 ```
 
-The command reads exactly `teammates/reviewer/AGENT.md`. It reports the name, description, version, relative path, and SHA-256 of the file. It doesn't include the private instruction body in the report. A versioned name must match the selected directory exactly. Legacy definitions containing exactly `name` and `description` still work for inspection; a malformed versioned definition is not treated as legacy.
+The JSON reports the ID as `name`, an optional `display_name`, the routing
+description, version, relative path and SHA-256. It omits the private
+instructions and personality. Put the following settings in a worker TOML
+next to the `teammates` directory. Keep the provider and limits from your
+[working agent config](START-HERE.md).
 
-Example `teammates/reviewer/AGENT.md`:
+```toml
+[agent]
+id = "reviewer"
+
+[agent.definition]
+format = "yaml"
+sha256 = "REPLACE_WITH_INSPECTED_SHA256"
+```
+
+Replace the placeholder with the reviewed file's 64 lowercase hexadecimal
+digits. Keep the TOML outside the agent's writable files. Keep the
+`teammates` directory disjoint from granted and effective workspaces and
+from command write roots. No identity is loaded without a pin.
+
+Before each new engine or A2A turn, Harness verifies the exact bytes. A
+missing, linked, malformed or changed definition prevents inference. The
+worker receives its ID, chosen identity fields and instructions after the
+other configured instruction sources. The short routing description, file
+path and hash stay out of that text. The public A2A card is unchanged.
+
+After any edit, including a metadata-only change, review the document,
+inspect it again and update the pin. Restart A2A workers and start a new
+context. The session identity includes the complete reviewed document.
+
+## Existing Markdown roles
+
+A versioned `teammates/reviewer/AGENT.md` remains supported.
 
 ```markdown
 ---
@@ -20,51 +102,30 @@ x-soulsteads-agent:
   version: "1"
   name: reviewer
 ---
-Cite the evidence for each finding and report anything you could not verify.
+Cite evidence for each finding and report anything you could not verify.
 ```
 
-## Pin a v1 Agent definition for a worker
+Existing pinned workers still receive the original body verbatim. Legacy
+two-field Markdown roles with only `name` and `description` can be inspected
+but cannot run. The plural `AGENTS.md` is never a role candidate.
 
-After reviewing the whole document, copy the inspection result's `sha256` into
-the independent worker's operator TOML. For `[agent] id = "reviewer"`, put the
-reviewed file at `teammates/reviewer/AGENT.md` **next to that TOML** (relative to
-the current directory if the TOML was given as a bare filename).
-
-```toml
-[agent.definition]
-sha256 = 'REPLACE_WITH_INSPECTED_SHA256'
-```
-
-Replace the placeholder with exactly 64 lowercase hexadecimal characters. There
-is no path override or discovery, and an A2A caller cannot select the definition.
-Keep the TOML and definitions in an operator-controlled location. When a
-worker has file tools, keep its `teammates` directory disjoint from both the
-granted and effective workspaces and from command write roots. Without
-the pin, `AGENT.md` is ignored.
-
-The worker checks the exact bytes at A2A startup and when building each turn.
-It refuses missing, unsafe, malformed, legacy, or digest-mismatched files before
-any model request. The prompt gets only the unchanged Markdown body, after the
-existing `agent.instructions` and `agent.instructions_files` (in configured
-order). Frontmatter and the digest are not model instructions. The definition
-does not change provider, workspace, tools, permissions, peer configuration, or
-the public agent card.
-
-The session's existing instruction identity also binds the whole reviewed file,
-not just the body. To approve any edit, even one that changes only metadata,
-review and inspect again, update the pin, and restart the A2A worker. Start a new
-context: A2A refuses to resume a context pinned to the prior definition. Legacy
-definitions remain inspectable but cannot be used for this runtime binding.
+With just one of the supported files, the format is optional. If both
+exist, choose `--format yaml` or `--format markdown` when inspecting and
+set the matching `format` in the operator pin. The same rule applies to
+coordinators. Harness never substitutes a different file after an error.
+To migrate, write the YAML identity, inspect and approve it explicitly,
+then retire the old file when all workers have switched.
 
 ## Give a coordinator routing hints for configured A2A peers
 
 Use `teammates inspect` to review the definition, then pin the whole file in the
 coordinator's TOML. For a configured `[a2a_peers.reviewer]`, place it at
-`teammates/reviewer/AGENT.md` next to the **coordinator's** TOML. The file must be
-a v1 Agent whose name is exactly the peer alias. Copy the inspected digest:
+`teammates/reviewer/AGENT.yaml` next to the **coordinator's** TOML. The file must be
+a v1 agent whose ID is exactly the peer alias. Copy the inspected digest:
 
 ```toml
 [a2a_role_definitions.reviewer]
+format = "yaml"
 sha256 = 'REPLACE_WITH_INSPECTED_SHA256'
 ```
 
@@ -138,13 +199,13 @@ x-soulsteads-step:
 Explain the disposition and cite the evidence.
 ```
 
-Both commands use bounded UTF-8 Markdown with YAML 1.2 frontmatter and a nonblank body. They reject documents larger than 16 KiB, duplicate keys, tags, anchors, aliases, and merge keys. A workflow must reach `end: true` within 32 distinct steps. Each step names one to eight distinct gates. Use literal relative paths: no traversal, symlinks, hardlinked documents, or path substitutions. Ordinary links and unrelated metadata do not affect the route. `AGENTS.md` and `SKILL.md` are unchanged.
+Workflow and step files use UTF-8 Markdown with YAML 1.2 frontmatter and a nonblank body. All definition readers reject documents larger than 16 KiB, duplicate keys, tags, anchors, aliases, and merge keys. A workflow must reach `end: true` within 32 distinct steps. Each step names one to eight distinct gates. Use literal relative paths: no traversal, symlinks, hardlinked documents, or path substitutions. Ordinary links and unrelated metadata do not affect the route. `AGENTS.md` and `SKILL.md` are unchanged.
 
 An `inspection_only: true` result describes the bytes read and rechecked during inspection. `route_sha256` pins the entire ordered route, including metadata-only edits. It is SHA-256 of the NUL-terminated ASCII tag `soulsteads-workflow-route-v1`, then the entry's lowercase hex SHA-256, then each step's relative path and lowercase hex SHA-256 in route order, with a NUL after each field. Review and inspect again after any edit. An inspection report is not proof that a worker is available, a gate passed, or a workflow ran.
 
 ## Run a pinned linear workflow (experimental)
 
-Use an explicit tool-less worker TOML with non-streaming Chat Completions (`openai-compat`). It may continue to pin its role's `AGENT.md` as above. For a smoke test, replace the example step bodies with instructions to reply with the lowercase name of the first and second Gregorian months, respectively, and nothing else. Review and inspect the revised route, then copy its `route_sha256`:
+Use an explicit tool-less worker TOML with non-streaming Chat Completions (`openai-compat`). It may continue to pin its `AGENT.yaml` identity as above. For a smoke test, replace the example step bodies with instructions to reply with the lowercase name of the first and second Gregorian months, respectively, and nothing else. Review and inspect the revised route, then copy its `route_sha256`:
 
 ```sh
 soulsteads-harness --config ./reviewer.toml --home ./pilot-state \

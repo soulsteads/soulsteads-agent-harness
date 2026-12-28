@@ -1220,7 +1220,7 @@ pub struct AgentConfig {
     /// Paths relative to the config file's directory.
     #[serde(default)]
     pub instructions_files: Vec<PathBuf>,
-    /// Opt-in pin for `teammates/<agent.id>/AGENT.md` next to this config.
+    /// Opt-in pin for an AGENT.yaml or AGENT.md in teammates/<agent.id>.
     #[serde(default)]
     pub definition: Option<AgentDefinitionConfig>,
 }
@@ -1229,6 +1229,8 @@ pub struct AgentConfig {
 #[serde(deny_unknown_fields)]
 pub struct AgentDefinitionConfig {
     pub sha256: String,
+    /// Required if both supported definitions exist for this role.
+    pub format: Option<crate::markdown_definitions::AgentFormat>,
 }
 
 impl AgentDefinitionConfig {

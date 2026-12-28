@@ -4460,3 +4460,101 @@ async fn a2a_history_distinguishes_two_parts_from_newline_equivalent_text() {
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
     t.srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn yaml_agent_pins_one_document_and_only_sends_its_instructions() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![ok(text_body("done"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    s.tools = &[];
+    let md = write_agent_definition(&s, &agent_definition("Unselected"));
+    let file = md.with_file_name("AGENT.yaml");
+    let yaml = "version: 1\nid: tester\ndisplay_name: Quinn\nrole: Tester\nvalues: [Candor, Respect]\ndescription: PRIVATE_YAML\ninstructions: |\n  # My checklist\n\n  Review this.\n";
+    std::fs::write(&file, yaml).unwrap();
+    let pin = definition_pin(yaml);
+    let err = start_definition_fixture(&s, &pin)
+        .await
+        .err()
+        .expect("two files must be resolved explicitly");
+    assert!(err.to_string().contains("format"), "{err}");
+    let err = start_definition_fixture(&s, &format!("{pin}format = 'markdown'\n"))
+        .await
+        .err()
+        .expect("pin mismatch");
+    assert!(err.to_string().contains("sha256"));
+    assert!(fake.requests.lock().unwrap().is_empty());
+    let worker = start_definition_fixture(&s, &format!("{pin}format = 'yaml'\n"))
+        .await
+        .unwrap();
+    let task = send_text(&worker, "review", None).await;
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+    let raw = fake.requests.lock().unwrap()[0].clone();
+    let request: Value = serde_json::from_str(&raw).unwrap();
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    for field in [
+        "Display name: Quinn",
+        "Role: Tester",
+        "- Candor",
+        "- Respect",
+    ] {
+        assert!(system.contains(field), "{system}");
+    }
+    assert!(
+        system.ends_with("# My checklist\n\nReview this.\n"),
+        "{system}"
+    );
+    for hidden in ["PRIVATE_YAML", "version: 1", "AGENT.yaml", DEFINITION_BODY] {
+        assert!(!system.contains(hidden));
+    }
+    std::fs::write(&file, yaml.replace("PRIVATE_YAML", "Updated")).unwrap();
+    let (_, changed) = worker
+        .rpc("SendMessage", json!({"message": user_msg("retry")}))
+        .await;
+    assert_eq!(reason(&changed), "INTERNAL");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    worker.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn yaml_agent_coordinator_exposes_only_the_reviewed_routing_description() {
+    let d = definition_fixture_dir();
+    let provider = start(vec![ok(text_body("done"))]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.tools = &["a2a_send"];
+    let peer = peer_config("reviewer", "127.0.0.1:47119", "YAML_ROLE_TOKEN");
+    write_role(
+        d.path(),
+        "reviewer",
+        &role_document("reviewer", "Unselected worker."),
+    );
+    let doc = include_str!("../examples/teammates/reviewer/AGENT.yaml");
+    std::fs::write(d.path().join("teammates/reviewer/AGENT.yaml"), doc).unwrap();
+    let digest = soulsteads_harness::instructions::sha256_hex(doc.as_bytes());
+    let config = format!("{peer}{}format='yaml'\n", role_pin("reviewer", &digest));
+    setup.extra_toml = &config;
+    let (engine, _) = setup.engine();
+    let outcome = engine
+        .run(
+            role_request(None),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, soulsteads_harness::RunStatus::Completed);
+    let requests = provider.requests.lock().unwrap();
+    let request = &requests[0];
+    assert!(
+        request.contains("Check a change against its acceptance criteria and release evidence.")
+    );
+    for hidden in [
+        "Quinn",
+        "they/them",
+        "Review checklist",
+        "Curious",
+        "Unselected worker.",
+        "AGENT.yaml",
+        &digest,
+    ] {
+        assert!(!request.contains(hidden), "{hidden}");
+    }
+}

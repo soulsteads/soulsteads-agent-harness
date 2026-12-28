@@ -351,7 +351,7 @@ fn build_engine_from(
                     .transpose()
                     .map_err(|_| {
                         HarnessError::Config(
-                            "cannot verify workspace for Markdown role definitions".into(),
+                            "cannot verify workspace for agent role definitions".into(),
                         )
                     })?;
                 // Compare the workspace actually bound to the tools, not a
@@ -361,7 +361,7 @@ fn build_engine_from(
                     .any(|workspace| workspace_overlaps_root(workspace, &role_root))
                 {
                     return Err(HarnessError::Config(
-                        "Markdown role definitions must be disjoint from the granted and effective workspaces".into(),
+                        "agent role definitions must be disjoint from the granted and effective workspaces".into(),
                     ));
                 }
             }
@@ -582,12 +582,11 @@ fn build_engine_from(
     let mut role_descriptions = std::collections::BTreeMap::new();
     for (alias, definition) in &cfg.a2a_role_definitions {
         // Open the original config-relative name, not a canonicalized path.
-        let description = markdown_definitions::load_agent_description(
-            &loaded.config_dir,
-            alias,
-            &definition.sha256,
-        )
-        .map_err(|err| HarnessError::Config(format!("a2a_role_definitions.{alias}: {err}")))?;
+        let description =
+            markdown_definitions::load_agent_description(&loaded.config_dir, alias, definition)
+                .map_err(|err| {
+                    HarnessError::Config(format!("a2a_role_definitions.{alias}: {err}"))
+                })?;
         role_descriptions.insert(alias.clone(), description);
         // Pin the whole document without touching the peer identity used for
         // task receipts or giving SendTool anything other than descriptions.

@@ -16,6 +16,7 @@ pub(super) enum Node {
     Text(String),
     Sequence(Vec<Node>),
     True,
+    One,
     Other,
 }
 
@@ -52,7 +53,7 @@ pub(super) fn parse(raw: &[u8]) -> Result<(Mapping, &str), InspectionError> {
     Err(InspectionError::Framing)
 }
 
-fn parse_yaml(header: &str) -> Result<Mapping, InspectionError> {
+pub(super) fn parse_yaml(header: &str) -> Result<Mapping, InspectionError> {
     // In particular a literal NUL must never become the scanner's input-end
     // sentinel. Use the YAML 1.2 printable character range before scanning.
     if !header.chars().all(|c| {
@@ -127,6 +128,8 @@ fn node(
             Node::Text(text)
         } else if matches!(text.as_str(), "true" | "True" | "TRUE") {
             Node::True
+        } else if text == "1" {
+            Node::One
         } else {
             Node::Other
         }),

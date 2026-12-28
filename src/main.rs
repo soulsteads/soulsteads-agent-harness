@@ -251,11 +251,14 @@ enum WorkspaceEditCmd {
 
 #[derive(Subcommand)]
 enum TeammatesCmd {
-    /// Preview metadata for one AGENT.md; never loads or runs the teammate.
+    /// Inspect an AGENT.yaml identity or compatible AGENT.md without running it.
     Inspect {
         /// Explicit directory containing teammate role directories.
         #[arg(long)]
         root: PathBuf,
+        /// Choose one definition if both files exist.
+        #[arg(long, value_enum)]
+        format: Option<soulsteads_harness::markdown_definitions::AgentFormat>,
         /// Exact role directory name (1–64 ASCII a-z, 0-9, _ or -).
         #[arg(allow_hyphen_values = true)]
         role: String,
@@ -1169,10 +1172,12 @@ async fn main() -> ExitCode {
         };
     }
     if let Cmd::Teammates {
-        cmd: TeammatesCmd::Inspect { root, role },
+        cmd: TeammatesCmd::Inspect { root, role, format },
     } = &cli.cmd
     {
-        return match soulsteads_harness::markdown_definitions::inspect_teammate(root, role) {
+        return match soulsteads_harness::markdown_definitions::inspect_teammate_as(
+            root, role, *format,
+        ) {
             Ok(inspection) => {
                 println!("{}", json!(inspection));
                 ExitCode::SUCCESS
