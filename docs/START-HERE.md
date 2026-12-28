@@ -2,7 +2,7 @@
 
 [Back to Agent Harness](../README.md) · [All guides](guide.md)
 
-Start with the published v0.3.0 CLI, connect it to a model you already use,
+Start with the latest stable published CLI, connect it to a model you already use,
 and let it read one file from a workspace you choose. You will finish with
 a saved session you can reopen. Harness does not install a model, create
 a provider account, or need a background service.
@@ -25,19 +25,33 @@ It verifies and installs only the published Harness CLI:
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
-The current script is pinned to v0.3.0 and defaults to
+The default resolves the latest stable release, verifies the selected archive
+against its official checksum manifest, and installs to
 `$HOME/.soulsteads/bin/soulsteads-harness`. Run it as your normal user, not
 with sudo. If it prints an `export PATH` command, run that in your terminal.
+An identical installed executable can be reused; a different executable is not overwritten.
+
+For an exact published numeric version, including a deliberately selected
+numeric-tag prerelease, replace the final `bash` with `bash -s -- --version vX.Y.Z`.
+To build official main instead, use `bash -s -- --source` with the
+[documented source build prerequisites](#install-from-source). This checks out
+the selected exact main revision, verifies the product's Platform source,
+runs its locked build, and installs only the staged CLI. If overriding
+`TMPDIR`, select a private physical scratch directory outside a Cargo workspace.
+
+Add `--dry-run` after `bash -s --` (or after the selector) to resolve the official
+version/digest or source revision without installing. An unavailable version or
+unsupported platform is refused; no source fallback is implicit.
 
 ```sh
 soulsteads-harness --version
 ```
 
-Expect version `0.3.0`. If your shell cannot find the command, check the PATH
-message from the installer. Alternatively, install from a
-[native archive or Debian package](native-releases.md). No background service
-is needed. To install a version other than the Bash installer's pin, use the
-packages on that version's release page once it is published.
+Confirm the version matches the installer output (currently the latest stable
+is `0.3.0`). If your shell cannot find the command, check the PATH message.
+The installer also prints the matching release guide. Alternatively, install
+from a [native archive or Debian package](native-releases.md). No background
+service is started or needed.
 
 ## Set up your workspace
 

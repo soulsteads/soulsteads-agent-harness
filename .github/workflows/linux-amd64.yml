@@ -133,7 +133,7 @@ jobs:
           submodules: false
       - name: Verify pinned Platform source and components
         run: bash scripts/verify-platform.sh
-      - name: Install the pinned published archive and exercise first use
+      - name: Install the latest stable archive and exercise first use
         shell: bash
         run: |
           temp=$(cd "$RUNNER_TEMP" && pwd -P)
@@ -145,7 +145,25 @@ jobs:
           unset WORKBOARD_API_KEY WORKBOARD_ACTOR
           install_output=$(/bin/bash < install.sh)
           printf '%s\n' "$install_output"
-          grep -Fx 'Next: https://github.com/soulsteads/soulsteads-agent-harness/blob/v0.3.0/docs/START-HERE.md#set-up-your-workspace' <<< "$install_output"
           binary="$HOME/.soulsteads/bin/soulsteads-harness"
-          "$binary" --version | grep -F '0.3.0'
+          reported=$("$binary" --version)
+          [[ $reported =~ ^soulsteads-harness\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          version=${BASH_REMATCH[1]}
+          grep -F "Installed harness v$version: $binary" <<< "$install_output"
+          grep -Fx "No service was started. Next: https://github.com/soulsteads/soulsteads-agent-harness/blob/v$version/docs/START-HERE.md#set-up-your-workspace" <<< "$install_output"
           python3 -B tests/quickstart_smoke.py "$binary"
+          if [[ $(uname -s):$(uname -m) == Linux:x86_64 ]]; then
+            exact="$scratch/exact"
+            mkdir -m 700 "$exact"
+            HOME="$exact" /bin/bash -s -- --version v0.2.0 < install.sh
+            test "$("$exact/.soulsteads/bin/soulsteads-harness" --version)" = 'soulsteads-harness 0.2.0'
+            before=$(shasum -a 256 "$binary")
+            if [[ $version != 0.2.0 ]]; then
+              if /bin/bash -s -- --version v0.2.0 < install.sh; then
+                printf '%s\n' 'Unexpected installation over a different executable.' >&2
+                exit 1
+              fi
+              test "$before" = "$(shasum -a 256 "$binary")"
+            fi
+            /bin/bash -s -- --source --dry-run < install.sh
+          fi

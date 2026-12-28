@@ -72,11 +72,13 @@ Harness est l’environnement d’exécution des agents de [l’infrastructure S
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Installez l’interface en ligne de commande v0.3.0 publiée sur Linux ou macOS. Aucun clonage ni compilation des sources n’est nécessaire :
+Installez la dernière version stable publiée de l’interface en ligne de commande sur Linux ou macOS. Aucun clonage ni compilation des sources n’est nécessaire :
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
+
+Ajoutez après `bash` `-s -- --version vX.Y.Z` pour sélectionner une version publiée exacte ou `-s -- --source` pour compiler la branche main officielle. Un exécutable existant différent n’est pas écrasé.
 
 Vous pouvez aussi l’installer avec Homebrew :
 

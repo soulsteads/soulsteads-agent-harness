@@ -72,11 +72,13 @@ Harness adalah runtime agen dalam [infrastruktur tim agen Soulsteads](https://gi
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Instal CLI v0.3.0 yang telah dipublikasikan di Linux atau macOS. Tidak perlu clone atau membangun dari kode sumber:
+Instal CLI stabil terbaru yang telah dipublikasikan di Linux atau macOS. Tidak perlu clone atau membangun dari kode sumber:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
+
+Tambahkan setelah `bash` opsi `-s -- --version vX.Y.Z` untuk memilih versi terbitan tertentu atau `-s -- --source` untuk membangun dari branch main resmi. Eksekutabel berbeda yang sudah ada tidak ditimpa.
 
 Atau instal dengan Homebrew:
 

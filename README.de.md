@@ -72,11 +72,13 @@ Harness ist die Agentenlaufzeit der [Soulsteads-Infrastruktur für Agententeams]
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Installieren Sie die veröffentlichte CLI v0.3.0 unter Linux oder macOS. Klonen oder Kompilieren des Quellcodes ist nicht nötig:
+Installieren Sie die neueste stabile veröffentlichte CLI unter Linux oder macOS. Klonen oder Kompilieren des Quellcodes ist nicht nötig:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
+
+Fügen Sie nach `bash` `-s -- --version vX.Y.Z` für eine konkrete veröffentlichte Version oder `-s -- --source` für einen Build aus dem offiziellen Main-Branch hinzu. Eine abweichende vorhandene ausführbare Datei wird nicht überschrieben.
 
 Alternativ Installation mit Homebrew:
 

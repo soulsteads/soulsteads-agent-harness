@@ -72,11 +72,13 @@ Harness — среда выполнения агентов в [инфрастр�
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Установите опубликованный CLI v0.3.0 в Linux или macOS. Не нужно клонировать репозиторий или собирать из исходного кода:
+Установите последнюю опубликованную стабильную версию CLI в Linux или macOS. Не нужно клонировать репозиторий или собирать из исходного кода:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
+
+После `bash` добавьте `-s -- --version vX.Y.Z`, чтобы выбрать точную опубликованную версию, или `-s -- --source`, чтобы собрать официальный main. Отличающийся существующий исполняемый файл не перезаписывается.
 
 Либо установите через Homebrew:
 
