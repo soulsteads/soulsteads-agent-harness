@@ -147,6 +147,11 @@ impl Engine {
                 return Err(invalid("A2A review receipt changed"));
             }
             if result.peer_reported_completed() {
+                if result.observation["peer_reported_truncated"] == true {
+                    return Err(HarnessError::A2aReadback(
+                        "review_report_truncated: peer hit its output limit. Inspect the original task before requesting another review"
+                    ));
+                }
                 break result.observation["untrusted_peer_text"]
                     .as_str()
                     .filter(|text| !text.trim().is_empty())
@@ -271,8 +276,8 @@ impl Engine {
         })?;
         let work = &fork.records[lineage.context_messages + 3..];
         let original = &main.records[lineage.parent_record..];
-        let parent_result = last_answer(&main.records[review_index + 1..])?;
-        let fork_result = last_answer(work)?;
+        let parent_result = last_answer(&main.records[review_index + 1..], "original session")?;
+        let fork_result = last_answer(work, "working fork")?;
         let (overlapping_paths, untracked_effects) =
             overlap(original, work, self.grants.workspace.as_deref());
         let needs_ack = !overlapping_paths.is_empty() || untracked_effects;
@@ -317,23 +322,34 @@ impl Engine {
     }
 }
 
-fn last_answer(records: &[Record]) -> Result<&str, HarnessError> {
+fn last_answer<'a>(records: &'a [Record], branch: &str) -> Result<&'a str, HarnessError> {
     let missing = || {
         invalid("finish a normal turn in the working fork and a turn after review in the original session")
     };
-    let (run, end) = records
+    let (run, end, status, reason) = records
         .iter()
         .enumerate()
         .rev()
         .find_map(|(i, r)| match r {
-            Record::RunFinished { run_id, status, .. } => Some((run_id, (i, status))),
+            Record::RunFinished {
+                run_id,
+                status,
+                reason,
+                ..
+            } => Some((run_id, i, status, reason)),
             _ => None,
         })
         .ok_or_else(missing)?;
-    if end.1 != "completed" {
+    if status != "completed" {
         return Err(missing());
     }
-    let text = records[..end.0]
+    if reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("finish_reason=length"))
+    {
+        return Err(invalid(&format!("the {branch} reached its output limit. Ask for a shorter complete answer before joining")));
+    }
+    let text = records[..end]
         .iter()
         .rev()
         .find_map(|r| match r {

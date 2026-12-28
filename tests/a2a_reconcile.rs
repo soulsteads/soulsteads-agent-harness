@@ -20,6 +20,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_TEXT: &str = "Synthetic acknowledgement marker.";
 
 struct Peer {
+    clipped: Arc<std::sync::atomic::AtomicBool>,
     report: Arc<Mutex<Option<String>>>,
     address: std::net::SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
@@ -39,6 +40,8 @@ async fn peer(hold_ack: bool) -> Peer {
     let change_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let report = Arc::new(Mutex::new(Some(String::from("Independent peer report."))));
     let current = report.clone();
+    let clipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let partial = clipped.clone();
     let get_task_entered = Arc::new(Notify::new());
     let release_get_task = Arc::new(Notify::new());
     let pause_get_task = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -56,6 +59,7 @@ async fn peer(hold_ack: bool) -> Peer {
     );
     let app = Router::new().route("/a2a", post(move |headers: HeaderMap, body: Bytes| {
         let current = current.clone();
+        let partial=partial.clone();
         let (requests, notify, context, working) = (requests.clone(), notify.clone(), context.clone(), working.clone());
         let (entered, release, pause) = (entered.clone(), release.clone(), pause.clone());
         async move {
@@ -92,6 +96,9 @@ async fn peer(hold_ack: bool) -> Peer {
                     if let Some(text)=current.lock().unwrap().as_ref() {
                         task["artifacts"] = json!([{"artifactId":"report", "parts":[{"text":text}]}]);
                     }
+                    if partial.load(std::sync::atomic::Ordering::Relaxed) {
+                        task["metadata"] = json!({"soulsteads":{"reason":"finish_reason=length: output may be truncated"}});
+                    }
                     task
                 }
                 _ => panic!("unexpected method {method}"),
@@ -101,6 +108,7 @@ async fn peer(hold_ack: bool) -> Peer {
     }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Peer {
+        clipped,
         report,
         address,
         seen,
@@ -1658,4 +1666,65 @@ async fn parallel_review_requires_a_report_before_recording_or_continuing() {
         *peer.seen.lock().unwrap(),
         ["SendMessage", "GetTask", "GetTask", "GetTask", "GetTask"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_refuses_partial_answers_from_either_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer = peer(false).await;
+    let mut schedule = model_schedule();
+    let mut cut: Value = serde_json::from_str(&text_body("The reason is that")).unwrap();
+    cut["choices"][0]["finish_reason"] = json!("length");
+    schedule.extend([
+        ok(cut.to_string()),
+        ok(text_body("Completed review")),
+        ok(text_body("Complete fork")),
+        ok(cut.to_string()),
+        ok(text_body("Final parent")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut sender, parent) = coordinator(d, &cfg).await;
+    assert!(sender.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let fork = review_cli(d, &cfg, &["fork-review", &parent, attempt], 0).await;
+    let child = fork["session_id"].as_str().unwrap();
+    continue_cli(d, &cfg, child, "Describe the entire change").await;
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    continue_cli(d, &cfg, &parent, "Inspect the review").await;
+    let refused = review_cli(d, &cfg, &["join-review", child], 2).await;
+    assert!(refused.to_string().contains("shorter"));
+    continue_cli(d, &cfg, child, "Summarize briefly").await;
+    let preview = review_cli(d, &cfg, &["join-review", child], 0).await;
+    let digest = preview["join_sha256"].as_str().unwrap();
+    continue_cli(d, &cfg, &parent, "Give a long explanation").await;
+    review_cli(d, &cfg, &["join-review", child, "--apply", digest], 2).await;
+    review_cli(d, &cfg, &["join-review", child], 2).await;
+    continue_cli(d, &cfg, &parent, "Give a brief answer").await;
+    let final_view = review_cli(d, &cfg, &["join-review", child], 0).await;
+    assert_eq!(final_view["fork_result"], "Complete fork");
+    assert_eq!(final_view["parent_result"], "Final parent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_declines_an_explicitly_clipped_peer_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer = peer(false).await;
+    let model = start(model_schedule()).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut sender, parent) = coordinator(d, &cfg).await;
+    assert!(sender.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    peer.clipped
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let journal = d.join(format!("home/agents/tester/sessions/{parent}.jsonl"));
+    let original = std::fs::read(&journal).unwrap();
+    let refusal = review_cli(d, &cfg, &["receive-review", &parent, attempt], 2).await;
+    assert!(refusal.to_string().contains("truncated"));
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
 }

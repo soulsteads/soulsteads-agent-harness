@@ -744,6 +744,7 @@ impl PeerMetadata {
 #[serde(rename_all = "camelCase")]
 struct SoulsteadsMetadata {
     workboard_delivery_verified: Option<bool>,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -916,6 +917,16 @@ fn project_receipt(
             json!({"task_id":task_id,"state":state,"peer_context_sha256": context_pin(&task.context_id)})
         }
     };
+    // The Harness peer keeps the protocol state Completed when a provider
+    // hits its output limit. Preserve that warning when selecting the artifact
+    // instead of the status text, without forwarding arbitrary peer metadata.
+    if expected_id.is_some()
+        && state == "TASK_STATE_COMPLETED"
+        && matches!(&task.metadata, Some(PeerMetadata::Workboard { soulsteads })
+            if soulsteads.reason.as_deref().is_some_and(|r| r.starts_with("finish_reason=length")))
+    {
+        base["peer_reported_truncated"] = json!(true);
+    }
     if let Some(verified) = peer_text_budget
         .and(task.metadata)
         .and_then(PeerMetadata::workboard_claim)
