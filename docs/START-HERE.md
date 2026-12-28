@@ -152,6 +152,44 @@ to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
 
+### Review a file excerpt before sending
+
+In the current source build, enter `/attach README.md:2-6` in the terminal.
+The range includes both endpoints, starting at line 1. Review the model,
+endpoint origin, byte count and exact quoted text. Page Down shows the rest
+of a long excerpt. Esc cancels. Press `y` at the end to put the reviewed
+snapshot into the editable draft. Add a question and press Enter to send.
+Later file changes do not change the draft.
+
+To review the same range from the CLI, run
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  excerpt README.md:2-6
+```
+
+Check the JSON `destination` and `attachment`. Replace `REVIEWED_DIGEST`
+below with the returned `confirmation` value. A change to the selected
+text, agent, workspace, model or endpoint requires a new review.
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  run --attach README.md:2-6 --confirm-excerpt REVIEWED_DIGEST \
+  'Summarize the attached lines.'
+```
+
+Review is local. Sending stores the excerpt in the session as part of your
+prompt. The JSON text preserves tabs and line endings. Existing tool grants
+remain in force, so the model can still request other permitted reads.
+
+Use an ordinary local session with `read_file` granted and effective approval
+`allow`. Keep the workspace separate from the Harness home and control files.
+Choose a relative filename without a colon, symlinks or additional hard links.
+Only UTF-8 text files up to 8 MiB are supported. Select up to 200 complete
+lines within `limits.tool_output_max_bytes` and the 64 KiB draft budget,
+including JSON escaping and framing. An oversized or incomplete range is
+refused in full.
+
 ### Find text in the open conversation
 
 Press Ctrl-F to search while keeping your draft, or enter `/find text`.

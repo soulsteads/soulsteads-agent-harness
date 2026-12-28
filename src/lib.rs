@@ -16,6 +16,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod excerpt;
 pub mod followup;
 pub mod goal;
 pub mod goal_worker;

@@ -150,6 +150,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Copy latest answer; /copy code copies its last code block",
     ),
     ("/status", "Session details"),
+    ("/attach", "Review PATH:START-END for the draft"),
     ("/session", "Session ID"),
     ("/sessions", "Find and reopen a saved session"),
     ("/timeline", "Fork from a completed turn"),
@@ -323,6 +324,20 @@ impl View {
     ) {
         let mut s = self.0.lock().unwrap();
         s.sessions = Some(sessions::Picker::new(recent, current));
+        s.dirty = true;
+    }
+
+    pub(crate) fn show_excerpt(&self, review: soulsteads_harness::excerpt::Review) {
+        let mut s = self.0.lock().unwrap();
+        if s.model_mismatch() {
+            s.push_notice("Choose this chat's saved model first with F7 or /model.");
+        } else if s.editor.lines().iter().any(|line| !line.is_empty())
+            || s.editor.lines().len() != 1
+        {
+            s.push_notice("Finish the current draft before attaching an excerpt.");
+        } else {
+            s.transcript_panel = Some(transcript::Panel::excerpt(review));
+        }
         s.dirty = true;
     }
 
@@ -634,6 +649,13 @@ impl View {
             }
             match panel.input(&input) {
                 transcript::Action::Keep => return Ok(None),
+                transcript::Action::Draft(text) => {
+                    s.transcript_panel = None;
+                    s.editor.insert_str(text);
+                    s.editor.insert_newline();
+                    s.push_notice("Excerpt in draft. Add a question and press Enter to send.");
+                    return Ok(None);
+                }
                 transcript::Action::Close => {
                     s.transcript_panel = None;
                     return Ok(None);

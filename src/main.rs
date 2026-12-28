@@ -432,6 +432,13 @@ enum Cmd {
         #[arg(long = "ask-tty")]
         ask_tty: bool,
     },
+    /// Preview a local workspace excerpt and its destination without sending it.
+    Excerpt {
+        /// Workspace-relative PATH:START-END (inclusive, numbered from 1).
+        range: String,
+        #[command(flatten)]
+        sel: Selection,
+    },
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
@@ -474,6 +481,12 @@ enum Cmd {
         /// (nothing written, nothing sent) if unsupported; never dropped.
         #[arg(long = "image")]
         image: Vec<PathBuf>,
+        /// Attach a reviewed PATH:START-END as untrusted text. Preview with excerpt.
+        #[arg(long, requires = "confirm_excerpt", conflicts_with_all = ["resume_goal", "wait_for_review", "recover_once", "remote_skill_origin", "remote_skill_uri"])]
+        attach: Option<String>,
+        /// Confirmation from excerpt for these bytes, workspace, agent and model.
+        #[arg(long, requires = "attach")]
+        confirm_excerpt: Option<String>,
         /// Configured MCP server label for the one remote SKILL.md entry point to
         /// frame into this fresh run. Requires --remote-skill-uri.
         #[arg(
@@ -1547,6 +1560,13 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
+        Cmd::Excerpt { range, sel } => match reviewed_excerpt(&loaded, &home, &sel, &range) {
+            Ok(review) => {
+                println!("{}", json!(review));
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(&error, true),
+        },
         Cmd::WorkspaceEdit { cmd } => execute_workspace_edit(&loaded, &home, cmd).await,
         Cmd::Settings { .. }
         | Cmd::Teammates { .. }
@@ -1715,6 +1735,8 @@ async fn main() -> ExitCode {
             approve_ask,
             ask_tty,
             image,
+            attach,
+            confirm_excerpt,
             remote_skill_origin,
             remote_skill_uri,
             sel,
@@ -1796,6 +1818,23 @@ async fn main() -> ExitCode {
                     return fail(&HarnessError::Io(e.to_string()), jsonl);
                 }
                 s
+            } else {
+                task
+            };
+            let task = if let Some(range) = attach {
+                let review = match reviewed_excerpt(&loaded, &home, &sel, &range) {
+                    Ok(review) => review,
+                    Err(error) => return fail(&error, jsonl),
+                };
+                if Some(&review.confirmation) != confirm_excerpt.as_ref() {
+                    return fail(
+                        &HarnessError::Config(
+                            "excerpt or destination changed, run excerpt again".into(),
+                        ),
+                        jsonl,
+                    );
+                }
+                format!("{task}\n\n{}", review.attachment)
             } else {
                 task
             };
@@ -3302,6 +3341,17 @@ fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
     note
 }
 
+fn reviewed_excerpt(
+    loaded: &soulsteads_harness::config::Loaded,
+    home: &std::path::Path,
+    selection: &Selection,
+    spec: &str,
+) -> Result<soulsteads_harness::excerpt::Review, HarnessError> {
+    let mut config = loaded.clone();
+    let workspace = apply_selection(&mut config, home, selection)?;
+    soulsteads_harness::excerpt::review(&config, home, workspace.as_deref(), spec)
+}
+
 fn is_session_navigation(command: &str) -> bool {
     matches!(
         command,
@@ -3319,6 +3369,24 @@ async fn navigate_chat(
     selection: &Selection,
 ) -> bool {
     let arguments = arguments.trim();
+    if command == "/attach" {
+        let (config, selection, home, spec) = (
+            loaded.clone(),
+            selection.clone(),
+            store.home().to_owned(),
+            arguments.to_owned(),
+        );
+        match tokio::task::spawn_blocking(move || {
+            reviewed_excerpt(&config, &home, &selection, &spec)
+        })
+        .await
+        {
+            Ok(Ok(review)) => ui.show_excerpt(review),
+            Ok(Err(error)) => ui.notice(format!("Cannot attach: {error}")),
+            Err(_) => ui.notice("Excerpt review interrupted.".into()),
+        }
+        return false;
+    }
     if matches!(command, "/timeline" | "/fork") {
         if !arguments.is_empty() {
             ui.notice("usage: /timeline".into());
@@ -3843,7 +3911,7 @@ async fn chat(
                     }
                     continue;
                 }
-                if is_session_navigation(command) {
+                if command == "/attach" || is_session_navigation(command) {
                     if navigate_chat(
                         ui,
                         &session_store,
@@ -4115,7 +4183,7 @@ async fn chat(
                 }
                 continue;
             }
-            if is_session_navigation(command) {
+            if command == "/attach" || is_session_navigation(command) {
                 if let Some(ui) = &view {
                     if navigate_chat(
                         ui,

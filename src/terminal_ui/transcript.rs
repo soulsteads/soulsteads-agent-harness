@@ -15,14 +15,33 @@ pub(super) enum Action {
     Keep,
     Close,
     ResumeInput,
+    Draft(String),
 }
 
 pub(super) enum Panel {
-    Help { scroll: u16, page: u16 },
+    Help {
+        scroll: u16,
+        page: u16,
+    },
     Find(Finder),
+    Excerpt {
+        review: soulsteads_harness::excerpt::Review,
+        scroll: u16,
+        page: u16,
+        at_end: bool,
+    },
 }
 
 impl Panel {
+    pub(super) fn excerpt(review: soulsteads_harness::excerpt::Review) -> Self {
+        Self::Excerpt {
+            review,
+            scroll: 0,
+            page: 1,
+            at_end: false,
+        }
+    }
+
     pub(super) fn help() -> Self {
         Self::Help { scroll: 0, page: 1 }
     }
@@ -38,6 +57,7 @@ impl Panel {
     pub(super) fn input(&mut self, input: &Event) -> Action {
         let key = match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            Event::Paste(_) if matches!(self, Self::Excerpt { .. }) => return Action::Keep,
             Event::Paste(text) => {
                 if let Self::Find(finder) = self {
                     finder.append(text.lines().next().unwrap_or_default());
@@ -51,6 +71,23 @@ impl Panel {
             return Action::Close;
         }
         match self {
+            Self::Excerpt {
+                review,
+                scroll,
+                page,
+                at_end,
+            } => match key.code {
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(*page),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(*page),
+                KeyCode::Char('y')
+                    if *at_end && key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+                {
+                    return Action::Draft(std::mem::take(&mut review.attachment))
+                }
+                _ => {}
+            },
             Self::Help { scroll, page } => match key.code {
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
@@ -92,6 +129,7 @@ impl Panel {
     ) {
         let (title, hint) = match self {
             Self::Help { .. } => (" Chat help ", "↑/↓ or PgUp/PgDn · Esc"),
+            Self::Excerpt { .. } => (" Review excerpt ", ""),
             Self::Find(_) => (" Find in transcript ", "↑/↓ results · Esc close"),
         };
         let outline = block(title, EDGE);
@@ -129,6 +167,31 @@ impl Panel {
                 *scroll = (*scroll).min(max as u16);
                 *page = body.height.saturating_sub(1).max(1);
                 frame.render_widget(help.scroll((*scroll, 0)), body);
+            }
+            Self::Excerpt {
+                review,
+                scroll,
+                page,
+                at_end,
+            } => {
+                let text = format!(
+                    "{}\n{} of {} bytes · stored in chat when sent\n{}",
+                    review.destination, review.bytes, review.limit, review.attachment
+                );
+                let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+                let max = paragraph
+                    .line_count(body.width)
+                    .saturating_sub(body.height as usize);
+                *scroll = (*scroll).min(max as u16);
+                *page = body.height.saturating_sub(1).max(1);
+                *at_end = body.height > 0 && footer.height > 0 && usize::from(*scroll) == max;
+                frame.render_widget(paragraph.scroll((*scroll, 0)), body);
+                let hint = if *at_end {
+                    "y to draft · Esc cancel"
+                } else {
+                    "PgDn to review · Esc"
+                };
+                frame.render_widget(Paragraph::new(styled(hint, TEAL)), footer);
             }
             Self::Find(finder) => finder.render(frame, body, turns),
         }

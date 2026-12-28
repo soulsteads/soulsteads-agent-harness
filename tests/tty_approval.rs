@@ -2067,6 +2067,79 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Excerpt received"))]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let file = setup.workspace().join("notes");
+    std::fs::write(setup.workspace().join("long"), "review this ".repeat(95)).unwrap();
+    std::fs::write(&file, "hidden-before\nselected418\nhidden-after").unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(
+        &pty,
+        &setup.config_path(),
+        &setup.home(),
+        true,
+        true,
+        true,
+        None,
+    );
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.resize(44, 16);
+    pty.type_bytes(b"/attach long:1-1\r");
+    assert!(pty.wait_for_rendered("PgDn to review", 5));
+    pty.type_bytes(b"y");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(pty.rendered_text().contains("Review excerpt"));
+    for _ in 0..8 {
+        if pty.rendered_text().contains("y to draft") {
+            break;
+        }
+        pty.type_bytes(b"\x1b[6~");
+        std::thread::sleep(Duration::from_millis(65));
+    }
+    assert!(pty.wait_for_rendered("y to draft", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.resize(96, 28);
+    pty.type_bytes(b"/attach notes:2-2\r");
+    assert!(pty.wait_for_rendered("y to draft", 5));
+    let visible = pty.rendered_text();
+    assert!(visible.contains("selected418") && visible.contains("fake-model"));
+    assert!(!visible.contains("hidden"));
+    pty.type_bytes(b"\x1b[200~y\r\x1b[201~");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(pty.rendered_text().contains("Review excerpt"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    assert!(server.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"/attach notes:2-2\r");
+    assert!(pty.wait_for_rendered("y to draft", 5));
+    std::fs::write(&file, "hidden-before\nchanged\nhidden-after").unwrap();
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("Excerpt in draft", 5));
+    assert!(server.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"Describe this selection\r");
+    assert!(pty.wait_for_rendered("Excerpt received", 10));
+    pty.type_bytes(b"/attach notes:2-2\r");
+    assert!(pty.wait_for_rendered("y to draft", 5));
+    assert!(pty.rendered_text().contains("changed"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert!(sent.contains("Describe this selection") && sent.contains("selected418"));
+    assert!(
+        !sent.contains("hidden-after")
+            && !sent.contains("hidden-before")
+            && !sent.contains("changed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_timeline_forks_only_the_reviewed_turn_and_never_replays_work() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![
