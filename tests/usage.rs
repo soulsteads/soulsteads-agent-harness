@@ -741,6 +741,7 @@ fn run_usage_coverage_keeps_response_evidence_separate_from_an_unknown_tail() {
 
 #[tokio::test]
 async fn a_compaction_that_hits_its_deadline_is_not_counted_as_unknown_usage() {
+    use soulsteads_harness::journal::Record;
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
         calls_used(&[("a", "read_file", r#"{"path":"old.txt"}"#)], 30, 10),
@@ -754,11 +755,10 @@ async fn a_compaction_that_hits_its_deadline_is_not_counted_as_unknown_usage() {
         },
     ])
     .await;
-    let mut s = Setup::new(d.path(), &srv.url);
-    s.limits = "deadline_secs = 1";
+    let s = Setup::new(d.path(), &srv.url);
     std::fs::write(s.workspace().join("old.txt"), "17.50\n".repeat(1200)).unwrap();
     std::fs::write(s.workspace().join("new.txt"), "recent").unwrap();
-    let (e, _) = s.engine();
+    let (mut e, _) = s.engine();
     let a = e
         .run(
             request(None, "Keep the exact amount."),
@@ -766,17 +766,30 @@ async fn a_compaction_that_hits_its_deadline_is_not_counted_as_unknown_usage() {
         )
         .await
         .unwrap();
-    e.run(
-        request(Some(&a.session_id), "Correction."),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    assert_eq!(a.status, RunStatus::Completed);
+    let b = e
+        .run(
+            request(Some(&a.session_id), "Correction."),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.status, RunStatus::Completed);
+
+    // Only the summary request should race the short deadline.
+    e.policy.limits.deadline_secs = 1;
     assert!(e
         .compact(request(Some(&a.session_id), ""), CancellationToken::new())
         .await
         .is_err());
-    let u = usage_of(&s, &a.session_id);
+    let records = SessionStore::new(&s.home(), "tester")
+        .records(&a.session_id)
+        .unwrap();
+    assert!(matches!(
+        records.last(),
+        Some(Record::CompactionFinished { result }) if result.status == "deadline_exceeded"
+    ));
+    let u = SessionUsage::from_records(&records);
     assert_eq!(u.compaction.requests, 0, "a deadline is not a response");
     assert_eq!(u.unknown_requests(), 0);
     let reported = serde_json::to_value(&u).unwrap();
