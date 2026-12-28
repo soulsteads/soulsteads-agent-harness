@@ -30,6 +30,7 @@ fn inspect(root: &Path, gates: &[&str]) -> Output {
 fn inspect_with_limit(root: &Path, gates: &[&str], nofile: Option<libc::rlim_t>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     command
+        .env("TOKIO_WORKER_THREADS", "2")
         .args(["--config", "absent.toml", "--home"])
         .arg(root.join("unused-home"))
         .args(["workflows", "inspect", "--root"])
@@ -90,6 +91,9 @@ fn home_command(root: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     command
         .kill_on_drop(true)
+        // This suite starts many CLI processes concurrently. Give each a
+        // small scheduler so contention cannot exhaust its workflow budget.
+        .env("TOKIO_WORKER_THREADS", "2")
         .current_dir(root)
         .env_remove("SOULSTEADS_HARNESS_CONFIG")
         .env("NO_PROXY", "127.0.0.1")
@@ -645,14 +649,14 @@ mod durable_workflows {
             ok(text_body(LAST_LITERAL)),
         ])
         .await;
-        config(root, &server.url, "[limits]\ndeadline_secs = 2\n");
+        config(root, &server.url, "[limits]\ndeadline_secs = 4\n");
         let hash = route_hash(root).unwrap();
         stop_at_checkpoint(root, &hash).await;
         assert_eq!(server.requests.lock().unwrap().len(), 1);
 
         // A complete budget after observing the checkpoint is necessarily past the
         // original ingress deadline, without guessing how long the first step took.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
         let expired = cli_output(&mut durable_action(root, "resume", &hash, FIRST_LITERAL)).await;
         assert_eq!(expired.status.code(), Some(1), "{expired:?}");
         assert_eq!(server.requests.lock().unwrap().len(), 1);
@@ -1698,16 +1702,16 @@ async fn both_steps_share_one_deadline() {
     // Either response fits the full budget, but both cannot. Leave margin
     // for process and journal setup while other tests run on the same host.
     let server = start(
-        [FIRST_LITERAL, LAST_LITERAL]
-            .map(|text| Step {
-                delay_ms: 2300,
+        [(FIRST_LITERAL, 2000), (LAST_LITERAL, 4600)]
+            .map(|(text, delay_ms)| Step {
+                delay_ms,
                 status: 200,
                 body: text_body(text),
             })
             .into(),
     )
     .await;
-    config(root, &server.url, "[limits]\ndeadline_secs = 4\n");
+    config(root, &server.url, "[limits]\ndeadline_secs = 6\n");
     let output = run_route(root, &route_hash(root).unwrap()).await;
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let result = report(&output);

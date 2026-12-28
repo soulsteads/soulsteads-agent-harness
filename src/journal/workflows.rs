@@ -179,10 +179,17 @@ fn validate_binding(binding: &WorkflowBinding) -> Result<(), &'static str> {
     {
         return Err("invalid workflow binding");
     }
+    // An entry uses one inline list or follows linked documents, never
+    // both. Offline status must enforce the same rule as inspection.
+    fn fragment_entry(step: &WorkflowStep) -> Option<&str> {
+        step.relative_path.split_once('#').map(|(entry, _)| entry)
+    }
+    let entry = fragment_entry(&binding.steps[0]);
     let mut paths = BTreeSet::new();
     for step in &binding.steps {
         let mut gates = BTreeSet::new();
         if !valid_step_location(&step.relative_path)
+            || fragment_entry(step) != entry
             || !paths.insert(&step.relative_path)
             || !is_sha256_hex(&step.sha256)
             || !(1..=MAX_GATES).contains(&step.gates.len())
@@ -639,6 +646,28 @@ mod tests {
                 sha256: "a".repeat(64),
                 gates: vec!["ok".into(), "accepted".into()],
             }],
+        }
+    }
+
+    #[test]
+    fn a_journal_cannot_mix_step_sources() {
+        let mut route = binding();
+        let mut next = route.steps[0].clone();
+        next.relative_path = "WORKFLOW.yaml#two".into();
+        route.steps.push(next);
+        assert!(validate_binding(&route).is_err());
+        route.steps[0].relative_path = "WORKFLOW.md#one".into();
+        assert!(validate_binding(&route).is_err());
+        route.steps[0].relative_path = "WORKFLOW.yaml#one".into();
+        assert!(validate_binding(&route).is_ok());
+        for bad in [
+            "WORKFLOW.yaml#../one",
+            "other.yaml#one",
+            "WORKFLOW.yaml#one#two",
+            "WORKFLOW.yaml#",
+        ] {
+            route.steps[0].relative_path = bad.into();
+            assert!(validate_binding(&route).is_err());
         }
     }
 
