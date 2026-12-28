@@ -1,7 +1,7 @@
 //! Operator-selected agent identities, pinned instructions, and the
 //! bounded foreground workflow pilot. Markdown does not grant permissions.
 
-mod front_matter;
+pub(crate) mod front_matter;
 mod identity;
 mod source;
 mod workflow;

@@ -9,19 +9,20 @@ use yaml_rust2::{
 };
 
 const MAX_NESTING: usize = 64;
-pub(super) type Mapping = BTreeMap<String, Node>;
+pub(crate) type Mapping = BTreeMap<String, Node>;
 
-pub(super) enum Node {
+pub(crate) enum Node {
     Mapping(Mapping),
     Text(String),
     Sequence(Vec<Node>),
     True,
+    False,
     One,
     Other,
 }
 
 impl Node {
-    pub(super) fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
             _ => None,
@@ -53,7 +54,7 @@ pub(super) fn parse(raw: &[u8]) -> Result<(Mapping, &str), InspectionError> {
     Err(InspectionError::Framing)
 }
 
-pub(super) fn parse_yaml(header: &str) -> Result<Mapping, InspectionError> {
+pub(crate) fn parse_yaml(header: &str) -> Result<Mapping, InspectionError> {
     // In particular a literal NUL must never become the scanner's input-end
     // sentinel. Use the YAML 1.2 printable character range before scanning.
     if !header.chars().all(|c| {
@@ -128,6 +129,8 @@ fn node(
             Node::Text(text)
         } else if matches!(text.as_str(), "true" | "True" | "TRUE") {
             Node::True
+        } else if matches!(text.as_str(), "false" | "False" | "FALSE") {
+            Node::False
         } else if text == "1" {
             Node::One
         } else {

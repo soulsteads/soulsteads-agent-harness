@@ -463,31 +463,33 @@ fn build_engine_from(
         }
     }
     // Skills: discovered from this agent's explicit roots only.
-    let skill_set: Option<Arc<skills::SkillSet>> =
-        if !cfg.skills.roots.is_empty() && cfg.skills.approval != policy::ApprovalMode::Deny {
-            let roots: Vec<PathBuf> = cfg
-                .skills
-                .roots
-                .iter()
-                .map(|r| loaded.config_dir.join(r))
-                .collect();
-            // Fail closed: the built-in write tools must not be able to reach
-            // skill files (canonicalized comparison, both directions, against
-            // the operator's workspace grant AND the effective workspace).
-            let mut reach: Vec<&Path> = vec![];
-            if let Some(g) = &cfg.grants.workspace {
-                reach.push(g);
-            }
-            if let Some(w) = &ws_path {
-                reach.push(w);
-            }
-            skills::refuse_overlap(&roots, &reach)?;
-            let set = skills::discover_with(&roots, &cfg.limits, cfg.grants_commands());
-            skill_admission(&set)?;
-            Some(Arc::new(set))
-        } else {
-            None
-        };
+    let skill_set: Option<Arc<skills::SkillSet>> = if !cfg.skills.roots.is_empty()
+        && cfg.skills.approval != policy::ApprovalMode::Deny
+    {
+        let roots: Vec<PathBuf> = cfg
+            .skills
+            .roots
+            .iter()
+            .map(|r| loaded.config_dir.join(r))
+            .collect();
+        // Fail closed: the built-in write tools must not be able to reach
+        // skill files (canonicalized comparison, both directions, against
+        // the operator's workspace grant AND the effective workspace).
+        let mut reach: Vec<&Path> = vec![];
+        if let Some(g) = &cfg.grants.workspace {
+            reach.push(g);
+        }
+        if let Some(w) = &ws_path {
+            reach.push(w);
+        }
+        skills::refuse_overlap(&roots, &reach)?;
+        let set =
+            skills::discover_configured(&roots, &cfg.limits, cfg.grants_commands(), &cfg.skills);
+        skill_admission(&set)?;
+        Some(Arc::new(set))
+    } else {
+        None
+    };
     let mut tool_names: Vec<String> = cfg.grants.tools.clone();
     const MEMORY: &str = tools::local_memory::NAME;
     let memory_approval = cfg
@@ -815,6 +817,21 @@ pub fn check_workspace_edit_authority(
             "edit_files is available to ordinary local coding sessions".into(),
         ));
     }
+    // Standalone preview and apply do not build the engine, so recheck
+    // active skill roots even if the user presents an older edit receipt.
+    if loaded.config.skills.approval != policy::ApprovalMode::Deny {
+        let roots: Vec<_> = loaded
+            .config
+            .skills
+            .roots
+            .iter()
+            .map(|root| loaded.config_dir.join(root))
+            .collect();
+        let reach: Vec<_> = std::iter::once(workspace)
+            .chain(loaded.config.grants.workspace.as_deref())
+            .collect();
+        skills::refuse_overlap(&roots, &reach)?;
+    }
     check_read_batch_authority(loaded, home, workspace, &[]).map_err(|_| HarnessError::Config(
         "edit_files requires a workspace disjoint from the Harness home and agent control files".into()
     ))
@@ -985,7 +1002,12 @@ pub fn check_command_authority(
         }
     }
     if cfg.skills.approval != policy::ApprovalMode::Deny {
-        skill_admission(&skills::discover_with(&skill_roots, &cfg.limits, true))?;
+        skill_admission(&skills::discover_configured(
+            &skill_roots,
+            &cfg.limits,
+            true,
+            &cfg.skills,
+        ))?;
     }
     for (wname, w) in &roots {
         for (what, d) in &dirs {

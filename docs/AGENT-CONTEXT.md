@@ -7,6 +7,11 @@ an existing OpenClaw workspace or Hermes profile. Harness reads the files in
 place when building the engine. No import command, conversion, environment
 variable, home-directory search or profile migration is needed.
 
+To use the same profile's [native skills](NATIVE-SKILLS.md), configure
+`[skills]` separately. Set its `format` to match the profile and include
+the profile's `skills` directory in `roots`. Loading profile Markdown
+alone leaves skill discovery unchanged.
+
 **Only select directories whose authors you trust with system instructions.**
 Review their contents first. The model provider receives the selected text on
 every turn. Replies, tool calls and saved session history can include details

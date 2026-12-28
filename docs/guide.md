@@ -42,6 +42,7 @@ and developer guides are separate from published-release qualification.
 | Neovim with CodeCompanion | [Neovim through ACP](EDITORS.md) |
 | ACP, MCP, A2A, providers, plugins or Agent Skills | [Protocols and integrations](PROTOCOLS.md) |
 | OpenClaw workspaces or Hermes profiles | [Read native Markdown in place](AGENT-CONTEXT.md) |
+| OpenClaw or Hermes skill libraries | [Use native skills in place](NATIVE-SKILLS.md) |
 | A curated local project-memory source | [Scoped local memory](SCOPED_LOCAL_MEMORY.md) |
 | Pinned public documents and verifiable citations | [Read pinned public documentation](PINNED_WEB.md) |
 | Supported working-model reasoning effort | [Working-model reasoning effort](reasoning-effort.md) |

@@ -2025,6 +2025,7 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         .map(|s| {
             s.skills
                 .iter()
+                .filter(|k| k.user_invocable && k.model_invocable)
                 .map(|k| (k.name.clone(), k.description.clone()))
                 .collect()
         })

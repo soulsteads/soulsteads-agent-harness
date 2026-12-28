@@ -10,13 +10,13 @@ once, with the SHA-256 that identifies its exact bytes.
 The distributed native dependencies include the Rustls ring provider.
 The locked dependency graph no longer contains Strands or AWS-LC.
 
-Cargo.toml SHA-256: ae525da9fe60fb4faa54db06e76f00cd6388440e95916627366224b29fc8065f
-Cargo.lock SHA-256: f1f770d67462d19927e66fc246ebbbac769cd2eca52d84298b056bc6169accbf
-Distinct locked crates: 329
-  Linux x86-64 (x86_64-unknown-linux-gnu): 323
-  Linux ARM64 (aarch64-unknown-linux-gnu): 323
-  macOS Intel (x86_64-apple-darwin): 326
-  macOS Apple silicon (aarch64-apple-darwin): 326
+Cargo.toml SHA-256: a45998ecece27d8a04fee4a103bf732ce36c8b503c6ce7c8344f530ca1213989
+Cargo.lock SHA-256: a0bc110222a03147daf6e3adb27ce3d689d4db35944a189630e30717d916270f
+Distinct locked crates: 331
+  Linux x86-64 (x86_64-unknown-linux-gnu): 325
+  Linux ARM64 (aarch64-unknown-linux-gnu): 325
+  macOS Intel (x86_64-apple-darwin): 328
+  macOS Apple silicon (aarch64-apple-darwin): 328
 
 DEPENDENCY INDEX
 
@@ -1097,6 +1097,13 @@ itoa-1.0.19
   Archive SHA-256: 3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4
   LICENSE-APACHE: text SHA-256 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
   LICENSE-MIT: text SHA-256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+
+json5-1.3.9
+  Declared terms: MIT
+  Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
+  Locked source: https://static.crates.io/crates/json5/json5-1.3.9.crate
+  Archive SHA-256: 0d1672679379015593bb4adffc62d139851f65db627fafc8eb140efef83cfab6
+  LICENSE: text SHA-256 c931dca796a7d87513e1cf3b7b92d5228c901328eb999d353f3923f29815b7c7
 
 jsonschema-0.61.2
   Declared terms: MIT
@@ -2313,6 +2320,14 @@ typenum-1.20.1
   LICENSE: text SHA-256 db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a
   LICENSE-APACHE: text SHA-256 516b24e051bf5630880ebbd55c40a25ce9552ebaf8970a53e8976eb70e522406
   LICENSE-MIT: text SHA-256 a825bd853ab71619a4923d7b4311221427848070ff44d990da39b0b274c1683f
+
+ucd-trie-0.1.8
+  Declared terms: MIT OR Apache-2.0
+  Targets: Linux x86-64, Linux ARM64, macOS Intel, macOS Apple silicon
+  Locked source: https://static.crates.io/crates/ucd-trie/ucd-trie-0.1.8.crate
+  Archive SHA-256: 8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6
+  LICENSE-APACHE: text SHA-256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+  LICENSE-MIT: text SHA-256 0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f
 
 unicase-2.10.0
   Declared terms: MIT OR Apache-2.0
@@ -14401,6 +14416,31 @@ THE SOFTWARE.
 
 
 ----- END NOTICE sha256:c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb -----
+
+----- BEGIN NOTICE sha256:c931dca796a7d87513e1cf3b7b92d5228c901328eb999d353f3923f29815b7c7 bytes:1070 -----
+MIT License
+
+Copyright (c) 2025 Callum Oakley
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----- END NOTICE sha256:c931dca796a7d87513e1cf3b7b92d5228c901328eb999d353f3923f29815b7c7 -----
 
 ----- BEGIN NOTICE sha256:c962ee4d1d05ddc138b202b2540219ebc57893fcf97b364852094a9a94ce1365 bytes:281 -----
 Copyright 2012-2016 The Rust Project Developers.

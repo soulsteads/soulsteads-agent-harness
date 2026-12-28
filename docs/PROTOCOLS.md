@@ -764,14 +764,17 @@ custom CA files, use an operator-managed `[[mcp_servers]]` entry instead.
 
 ## Agent Skills
 
-Set `[skills] roots` to explicit local directories. Each valid package
-contains a `SKILL.md` with supported frontmatter and a matching ASCII name.
-Hermes-style files use the same discovery and explicit skill-loading workflow.
-The harness accepts `metadata.hermes` and the top-level Hermes annotations
+Set `[skills] roots` to explicit local directories. To read existing grouped
+libraries directly, choose `format = "openclaw"` or `format = "hermes"`.
+See [native skill libraries](NATIVE-SKILLS.md) for configuration, package
+filters and invocation rules.
+
+By default the portable parser reads immediate subdirectories. Each valid
+package contains a `SKILL.md` with supported frontmatter and a matching
+ASCII name. The portable parser accepts `metadata.hermes` and the top-level
+Hermes annotations
 `version`, `author`, `platforms`, `tags`, `related_skills`, and `requires_toolsets`.
-These annotations are inert: they neither grant tools nor enforce Hermes-specific
-availability or platform rules. For libraries organized into categories, configure
-the category directories as skill roots.
+These annotations are inert in portable mode.
 The harness offers a bounded catalog and read-only activation and resource
 tools. In chat, `/skill NAME TASK` activates an eligible skill for one turn.
 Use `[skills] approval = "deny"` to disable skills or `"ask"` to require

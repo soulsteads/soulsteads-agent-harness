@@ -721,10 +721,15 @@ impl A2aPeerConfig {
 #[serde(deny_unknown_fields)]
 pub struct SkillsConfig {
     /// Explicit skill roots for THIS agent (relative to the config file's
-    /// directory). Each immediate subdirectory containing `SKILL.md` is a
-    /// skill. Nothing else is ever scanned.
+    /// directory). Native formats also support bounded category directories.
     #[serde(default)]
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub format: crate::skills::SkillFormat,
+    /// Operator declarations for native offer-time requirements. Only
+    /// names are needed. Imported metadata never resolves credentials.
+    #[serde(default)]
+    pub available: crate::skills::Availability,
     /// Approval mode of the harness-provided `skill_activate` / `skill_read`
     /// tools: `allow` (default), `ask`, or `deny` (skills disabled entirely:
     /// roots are not even scanned, nothing is offered and NO skill pins are
@@ -741,6 +746,8 @@ impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
             roots: vec![],
+            format: Default::default(),
+            available: Default::default(),
             approval: allow_mode(),
         }
     }

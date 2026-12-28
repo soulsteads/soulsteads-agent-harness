@@ -183,6 +183,8 @@ struct RunInputs {
     images: Vec<crate::image::ImageRef>,
     /// Framed local skill text for working requests in this run only.
     local_skill: Option<String>,
+    /// Only the selected manual skill gains resource access for this turn.
+    local_skill_access: Option<Arc<crate::skills::SkillSet>>,
     /// Framed remote entry text overlaid only on final provider requests.
     /// It must never become a history or journal input.
     remote_skill: Option<String>,
@@ -1298,13 +1300,25 @@ impl Engine {
                 "/skill requires effective approval allow for skill_activate".into(),
             ));
         }
-        let tool = self
+        let mut tool = self
             .registry
             .get(ACTIVATE)
             .ok_or_else(|| HarnessError::Config("skill_activate is unavailable".into()))?;
         let args = serde_json::json!({"name": name});
         let limits = &self.policy.limits;
         let deadline = Instant::now() + Duration::from_secs(limits.deadline_secs);
+        let local_skill_access = self
+            .skills
+            .as_ref()
+            .map(|set| set.for_operator(name))
+            .transpose()?
+            .flatten();
+        if let Some(set) = &local_skill_access {
+            tool = Arc::new(crate::skills::SkillActivate {
+                set: set.clone(),
+                max_bytes: limits.skills_max_skill_md_bytes,
+            });
+        }
         let skill = guarded(tool.call(&args, &cancel), &cancel, deadline)
             .await
             .map_err(|s| HarnessError::Config(format!("skill load stopped: {}", stop_reason(s))))?
@@ -1328,6 +1342,7 @@ impl Engine {
             RunInputs {
                 images: vec![],
                 local_skill: Some(skill),
+                local_skill_access,
                 remote_skill: None,
                 deadline: Some(deadline),
                 ..RunInputs::default()
@@ -1871,6 +1886,7 @@ impl Engine {
         RunInputs {
             images,
             local_skill,
+            local_skill_access,
             remote_skill,
             deadline,
             fresh_goal,
@@ -2182,6 +2198,12 @@ impl Engine {
         let mut last_active_checkpoint_bytes = None;
         let mut last_active_checkpoint_estimate = None;
         let mut registry = self.registry.clone();
+        if let Some(set) = local_skill_access {
+            registry.register(Arc::new(crate::skills::SkillRead {
+                set,
+                max_bytes: limits.skills_max_resource_bytes,
+            }));
+        }
         let mcp_selected = self
             .mcp
             .as_ref()

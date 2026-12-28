@@ -2975,6 +2975,16 @@ async fn main() -> ExitCode {
                     }
                 }});
                 let before_tool = loaded.config.hooks.before_tool;
+                if let Some(set) = e.skills.as_ref().filter(|_| {
+                    loaded.config.skills.format != soulsteads_harness::skills::SkillFormat::Portable
+                }) {
+                    let skills = &mut report["protocols"]["agent_skills"];
+                    skills["format"] = json!(loaded.config.skills.format);
+                    skills["packages"] = json!(set.skills.iter().map(|s| json!({
+                        "name": s.name, "path": s.dir_name, "user_invocable": s.user_invocable, "model_invocable": s.model_invocable
+                    })).collect::<Vec<_>>());
+                    skills["diagnostics"] = json!(set.diagnostics);
+                }
                 if before_tool.is_configured() {
                     report["hooks"] = json!({"before_tool": before_tool});
                 }
