@@ -54,6 +54,24 @@ fn input_ready() -> io::Result<bool> {
     event::poll(std::time::Duration::from_micros(100))
 }
 
+// A review and the resulting draft each require a fresh gesture. A large
+// paste must not overflow the bounded drain into a confirmation or submit.
+fn discard_excerpt_typeahead() -> io::Result<()> {
+    for _ in 0..256 {
+        if !input_ready()? {
+            return Ok(());
+        }
+        if let KeyEvent::Key(key) = event::read()? {
+            if interrupt(key) {
+                interrupt_process();
+            }
+        }
+    }
+    Err(io::Error::other(
+        "input limit reached during excerpt review",
+    ))
+}
+
 type Screen = Terminal<CrosstermBackend<Stderr>>;
 pub(crate) struct View(Mutex<State>);
 
@@ -650,6 +668,7 @@ impl View {
             match panel.input(&input) {
                 transcript::Action::Keep => return Ok(None),
                 transcript::Action::Draft(text) => {
+                    discard_excerpt_typeahead()?;
                     s.transcript_panel = None;
                     s.editor.insert_str(text);
                     s.editor.insert_newline();
@@ -933,6 +952,13 @@ impl State {
     }
 
     fn draw(&mut self) -> io::Result<()> {
+        // Drain before showing a new confirmation, including when paging to
+        // the end or returning from a terminal too small to show the review.
+        if let Some(transcript::Panel::Excerpt { at_end, .. }) = &self.transcript_panel {
+            if !at_end || !self.keyboard_visible {
+                discard_excerpt_typeahead()?;
+            }
+        }
         let model_mismatch = self.model_mismatch();
         let working = self
             .current

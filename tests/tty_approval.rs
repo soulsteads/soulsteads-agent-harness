@@ -2067,6 +2067,42 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_excerpt_drops_typeahead_before_review_and_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Unexpected dispatch"))]).await;
+    let setup = Setup::new(dir.path(), &server.url);
+    std::fs::write(setup.workspace().join("sample"), "selection382").unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(
+        &pty,
+        &setup.config_path(),
+        &setup.home(),
+        true,
+        true,
+        true,
+        None,
+    );
+    assert!(pty.wait_for_rendered("Compose", 10));
+    pty.type_bytes(b"/attach sample:1-1\ry\r");
+    assert!(pty.wait_for_rendered("Review excerpt", 5));
+    std::thread::sleep(Duration::from_millis(200));
+    let visible = pty.rendered_text();
+    assert!(
+        visible.contains("y to draft") && !visible.contains("Excerpt in draft"),
+        "{visible}"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"y\r");
+    assert!(pty.wait_for_rendered("Excerpt in draft", 5));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(pty.rendered_text().contains("selection382"));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().join("agents/tester/sessions").exists());
+    pty.type_bytes(b"\x03");
+    let _ = finish(child, 10);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tui_excerpt_reviews_a_snapshot_before_inserting_an_unsent_draft() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(vec![ok(text_body("Excerpt received"))]).await;

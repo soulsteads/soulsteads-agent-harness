@@ -154,3 +154,28 @@ fn confines_files_and_refuses_missing_lines_or_unsafe_bytes_without_truncating()
     fs::write(narrowed.join("a"), "ok").unwrap();
     assert!(review(&config, &narrowed.join("home"), Some(&narrowed), "a:1-1").is_err());
 }
+
+#[test]
+fn excerpt_rejects_active_skill_roots_inside_the_workspace_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Setup::new(dir.path(), "http://localhost:9000/v1");
+    s.tools = &["read_file"];
+    let ws = s.workspace();
+    let skill = ws.join("skills/queue");
+    let work = ws.join("work");
+    fs::create_dir_all(&skill).unwrap();
+    fs::create_dir(&work).unwrap();
+    fs::write(skill.join("SKILL.md"), "private instructions").unwrap();
+    fs::write(work.join("notes"), "selected").unwrap();
+    s.extra_toml = "[skills]\nroots=['ws/skills']";
+    for (selected, spec) in [
+        (None, "skills/queue/SKILL.md:1-1"),
+        (Some(work.as_path()), "notes:1-1"),
+    ] {
+        assert!(
+            review(&s.loaded(), &s.home(), selected, spec).is_err(),
+            "{spec}"
+        );
+    }
+    assert!(!s.home().join("agents").exists());
+}

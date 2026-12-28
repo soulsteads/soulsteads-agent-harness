@@ -834,6 +834,19 @@ fn check_read_batch_authority(
     if let Some(context) = &loaded.config.agent.context {
         context.check_paths(loaded, Some(workspace), !client_mcp.is_empty())?;
     }
+    // Offline previews must observe the same skill boundaries as the
+    // engine, including the original grant when the selection is narrower.
+    let cfg = &loaded.config;
+    if !cfg.skills.roots.is_empty() && cfg.skills.approval != policy::ApprovalMode::Deny {
+        let roots: Vec<_> = cfg
+            .skills
+            .roots
+            .iter()
+            .map(|r| loaded.config_dir.join(r))
+            .collect();
+        let grant = cfg.grants.workspace.as_deref().unwrap_or(workspace);
+        skills::refuse_overlap(&roots, &[grant, workspace])?;
+    }
     let overlaps = workspace_overlaps_home(workspace, home);
     let config_files = std::iter::once(loaded.config_file.clone())
         .chain(
