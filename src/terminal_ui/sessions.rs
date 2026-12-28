@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
     Frame,
 };
-use soulsteads_harness::journal::RecentSessions;
+use soulsteads_harness::journal::{fork::TurnPoint, RecentSessions};
 use std::time::{Duration, SystemTime};
 
 struct Entry {
@@ -17,6 +17,7 @@ struct Entry {
     age: String,
     searchable: String,
     resume: bool,
+    turn: Option<TurnPoint>,
 }
 
 pub(super) struct Picker {
@@ -34,6 +35,7 @@ pub(super) struct Picker {
 enum Mode {
     Sessions,
     Profiles,
+    Timeline,
 }
 
 pub(super) enum KeyAction {
@@ -41,6 +43,7 @@ pub(super) enum KeyAction {
     Close,
     Open(String),
     Profile(usize),
+    Fork(TurnPoint),
 }
 
 impl Picker {
@@ -65,6 +68,7 @@ impl Picker {
                         age: age(now.duration_since(session.modified).unwrap_or_default()),
                         searchable,
                         resume: false,
+                        turn: None,
                     }
                 })
                 .collect(),
@@ -91,6 +95,7 @@ impl Picker {
                     searchable: format!("{} {} {}", choice.model, choice.id, choice.origin)
                         .to_lowercase(),
                     resume: choice.resume,
+                    turn: None,
                 })
                 .collect(),
             query: String::new(),
@@ -102,6 +107,34 @@ impl Picker {
                 .map(|index| (index + 1).to_string()),
             limited: false,
             mode: Mode::Profiles,
+            review: false,
+        }
+    }
+
+    pub(super) fn timeline(turns: Vec<TurnPoint>) -> Self {
+        Self {
+            entries: turns
+                .into_iter()
+                .map(|turn| {
+                    let title = safe(turn.preview(), 204, false);
+                    let id = turn.record().to_string();
+                    Entry {
+                        searchable: format!("{id} {title}").to_lowercase(),
+                        title,
+                        id,
+                        age: String::new(),
+                        model: String::new(),
+                        resume: false,
+                        turn: Some(turn),
+                    }
+                })
+                .collect(),
+            query: String::new(),
+            selected: 0,
+            page_size: 0,
+            current: None,
+            limited: false,
+            mode: Mode::Timeline,
             review: false,
         }
     }
@@ -125,11 +158,15 @@ impl Picker {
                     .matching()
                     .nth(self.selected)
                     .map_or(KeyAction::Keep, |entry| {
-                        KeyAction::Profile(entry.id.parse().expect("profile index"))
+                        if let Some(turn) = &entry.turn {
+                            KeyAction::Fork(turn.clone())
+                        } else {
+                            KeyAction::Profile(entry.id.parse().expect("profile index"))
+                        }
                     });
             }
             KeyCode::Enter if !self.review && self.page_size != 0 => {
-                if self.mode == Mode::Profiles && self.matching().nth(self.selected).is_some() {
+                if self.mode != Mode::Sessions && self.matching().nth(self.selected).is_some() {
                     self.review = true;
                     self.page_size = 0;
                     return KeyAction::Keep;
@@ -173,6 +210,17 @@ impl Picker {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect, compact: bool) {
         if self.review {
             let details = self.matching().nth(self.selected).map(|entry| {
+                if self.mode == Mode::Timeline {
+                    return Paragraph::new(vec![
+                        styled(format!("Through record {}", entry.id), INK),
+                        styled(format!("Prompt: {}", safe(&entry.title, 240, false)), INK),
+                        styled("Keeps current files and original session.", MUTED),
+                        styled("No tools replayed.", MUTED),
+                        styled("y forks · Esc cancels", TEAL),
+                    ])
+                    .wrap(Wrap { trim: false })
+                    .block(block(" Review fork ", EDGE));
+                }
                 Paragraph::new(vec![
                     styled(format!("Model: {}", safe(&entry.title, 256, false)), INK),
                     styled(format!("Profile: {}", safe(&entry.model, 120, false)), INK),
@@ -203,8 +251,12 @@ impl Picker {
                 );
                 if self.page_size == 0 {
                     frame.render_widget(
-                        Paragraph::new("Enlarge to review the complete profile.\nEsc cancels.")
-                            .wrap(Wrap { trim: true }),
+                        Paragraph::new(if self.mode == Mode::Timeline {
+                            "Enlarge to review the fork.\nEsc cancels."
+                        } else {
+                            "Enlarge to review the complete profile.\nEsc cancels."
+                        })
+                        .wrap(Wrap { trim: true }),
                         area,
                     );
                 } else {
@@ -230,7 +282,13 @@ impl Picker {
         let mut lines = Vec::new();
         if entries.is_empty() {
             lines.push(styled(
-                if self.query.is_empty() && self.mode == Mode::Profiles {
+                if self.mode == Mode::Timeline {
+                    if self.query.is_empty() {
+                        "  No completed turns"
+                    } else {
+                        "  No matching turns"
+                    }
+                } else if self.query.is_empty() && self.mode == Mode::Profiles {
                     "  No compatible profiles"
                 } else if self.mode == Mode::Profiles {
                     "  No matching profiles"
@@ -268,7 +326,9 @@ impl Picker {
                 styled(label, INK)
             });
             if !compact {
-                let detail = if self.mode == Mode::Profiles {
+                let detail = if self.mode == Mode::Timeline {
+                    format!("   Through record {}", entry.id)
+                } else if self.mode == Mode::Profiles {
                     format!("   {} · {}", entry.model, entry.age)
                 } else {
                     format!("   {} · {} · {}", entry.age, entry.model, entry.id)
@@ -276,7 +336,9 @@ impl Picker {
                 lines.push(styled(detail, MUTED));
             }
         }
-        let title = if self.mode == Mode::Profiles {
+        let title = if self.mode == Mode::Timeline {
+            " Recent completed turns "
+        } else if self.mode == Mode::Profiles {
             " Saved model profiles "
         } else if self.limited {
             " Recent sessions "
@@ -284,7 +346,7 @@ impl Picker {
             " Saved sessions "
         };
         frame.render_widget(Paragraph::new(lines).block(block(title, EDGE)), items);
-        let shortcuts = if self.mode == Mode::Profiles {
+        let shortcuts = if self.mode != Mode::Sessions {
             " ↑↓ · Enter review · Esc back"
         } else if compact {
             " ↑↓ · Enter open · Esc back"
@@ -298,7 +360,9 @@ impl Picker {
                     .get(self.selected)
                     .map_or_else(String::new, |entry| {
                         let short_id = entry.id.chars().take(8).collect::<String>();
-                        if self.mode == Mode::Profiles {
+                        if self.mode == Mode::Timeline {
+                            format!(" Through record {}", entry.id)
+                        } else if self.mode == Mode::Profiles {
                             format!(" Profile: {}", safe(&entry.model, 120, false))
                         } else {
                             format!(" {} · {}", short_id, entry.model)

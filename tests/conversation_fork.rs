@@ -222,3 +222,46 @@ async fn ordinary_cli_fork_rejects_foreign_and_unresolved_parent_even_at_safe_ea
         .count();
     assert_eq!(list, 1, "rejected forks never created a child journal");
 }
+
+#[tokio::test]
+async fn reviewed_turn_refuses_a_changed_or_busy_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Done")), ok(text_body("Next"))]).await;
+    let s = Setup::new(dir.path(), &server.url);
+    let (engine, _) = s.engine();
+    let session = engine
+        .run(
+            soulsteads_harness::RunRequest {
+                task: "First".into(),
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .session_id;
+    let store = soulsteads_harness::journal::SessionStore::new(&s.home(), "tester");
+    let turns = store.fork_turns(&session).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].preview(), "First");
+    let lock = store.lock(&session).unwrap();
+    assert!(store.fork_turns(&session).is_err());
+    assert!(engine.fork_reviewed_turn(&turns[0]).is_err());
+    drop(lock);
+    let next = cli(&s, &["run", "Second", "--session", &session]).await;
+    assert!(next.status.success());
+    let original = std::fs::read(s.session_path(&session)).unwrap();
+    let err = engine.fork_reviewed_turn(&turns[0]).unwrap_err();
+    assert!(err.to_string().contains("changed since review"), "{err}");
+    let fresh = store.fork_turns(&session).unwrap();
+    assert_eq!(fresh.len(), 2);
+    assert_eq!(fresh[0].preview(), "Second");
+    assert_eq!(fresh[1].record(), turns[0].record());
+    let (_, lineage) = engine.fork_reviewed_turn(&fresh[1]).unwrap();
+    assert_eq!(lineage.parent_record, turns[0].record());
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(s.session_path(&session)).unwrap(), original);
+}

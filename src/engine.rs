@@ -984,7 +984,15 @@ impl Engine {
         parent: &str,
         at: Option<usize>,
     ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
-        self.fork_session_for(parent, at, None)
+        self.fork_session_for(parent, at, None, None)
+    }
+
+    /// Fork only if the selected turn still belongs to the reviewed snapshot.
+    pub fn fork_reviewed_turn(
+        &self,
+        turn: &crate::journal::fork::TurnPoint,
+    ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
+        self.fork_session_for(&turn.parent, Some(turn.record), None, Some(&turn.snapshot))
     }
 
     pub(crate) fn fork_acp_session(
@@ -992,7 +1000,7 @@ impl Engine {
         parent: &str,
         cwd: &Path,
     ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
-        self.fork_session_for(parent, None, Some(cwd))
+        self.fork_session_for(parent, None, Some(cwd), None)
     }
 
     fn fork_session_for(
@@ -1000,6 +1008,7 @@ impl Engine {
         parent: &str,
         at: Option<usize>,
         acp_cwd: Option<&Path>,
+        reviewed: Option<&str>,
     ) -> Result<(String, crate::journal::fork::Lineage), HarnessError> {
         if self.delegation.is_some() {
             return Err(HarnessError::SessionInvalid(
@@ -1009,7 +1018,7 @@ impl Engine {
         // Refuse a missing or foreign parent before opening a lock sidecar.
         self.store.inspect_fork_parent(parent)?;
         let lock = self.store.lock(parent)?;
-        let source = self.store.fork_source(parent, at, &lock)?;
+        let source = self.store.fork_source(parent, at, reviewed, &lock)?;
         if let Some(cwd) = acp_cwd {
             source.whole.check_acp_cwd(cwd)?;
         }

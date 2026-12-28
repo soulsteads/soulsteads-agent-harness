@@ -101,6 +101,7 @@ struct State {
     keyboard_visible: bool,
     approval: Option<Approval>,
     sessions: Option<sessions::Picker>,
+    reviewed_turn: Option<soulsteads_harness::journal::fork::TurnPoint>,
     storage_menu: Option<String>,
     transcript_panel: Option<transcript::Panel>,
 }
@@ -151,6 +152,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Session details"),
     ("/session", "Session ID"),
     ("/sessions", "Find and reopen a saved session"),
+    ("/timeline", "Fork from a completed turn"),
     ("/resume", "Open a saved session by ID"),
     ("/new", "Start a clean chat with this profile"),
     ("/model", "Review saved model profiles"),
@@ -237,6 +239,7 @@ impl View {
             keyboard_visible: false,
             approval: None,
             sessions: None,
+            reviewed_turn: None,
             storage_menu: None,
             transcript_panel: None,
         })))
@@ -323,6 +326,19 @@ impl View {
         s.dirty = true;
     }
 
+    pub(crate) fn show_timeline(&self, turns: Vec<soulsteads_harness::journal::fork::TurnPoint>) {
+        let mut s = self.0.lock().unwrap();
+        s.reviewed_turn = None;
+        s.sessions = Some(sessions::Picker::timeline(turns));
+        s.dirty = true;
+    }
+
+    pub(crate) fn take_reviewed_turn(
+        &self,
+    ) -> Option<soulsteads_harness::journal::fork::TurnPoint> {
+        self.0.lock().unwrap().reviewed_turn.take()
+    }
+
     pub(crate) fn set_model(&self, provider: Option<&dyn Provider>, profile: &str) {
         let mut s = self.0.lock().unwrap();
         s.model = provider.map(ModelIdentity::from_provider);
@@ -367,6 +383,7 @@ impl View {
         let mut s = self.0.lock().unwrap();
         s.current = None;
         s.past.clear();
+        s.reviewed_turn = None;
         s.notices.clear();
         s.saved_summary = None;
         s.saved_model = None;
@@ -595,6 +612,11 @@ impl View {
                     sessions::KeyAction::Open(command) => {
                         s.sessions = None;
                         return Ok(Some(command));
+                    }
+                    sessions::KeyAction::Fork(turn) => {
+                        s.sessions = None;
+                        s.reviewed_turn = Some(turn);
+                        return Ok(Some("\0fork".into()));
                     }
                     sessions::KeyAction::Profile(index) => {
                         s.sessions = None;

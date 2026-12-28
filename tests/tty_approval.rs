@@ -2051,3 +2051,85 @@ async fn tui_reviews_multi_file_edits_and_refuses_stale_or_unapproved_changes() 
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_timeline_forks_only_the_reviewed_turn_and_never_replays_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("Copper answer")),
+        ok(text_body("Opal answer")),
+        ok(text_body("Branch reply")),
+        ok(text_body("Second branch reply")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let cfg = setup.config_path();
+    let home = setup.home();
+    let (id, journal) = seed_tui_session(&cfg, &home, b"Copper question\nOpal question\n/exit\n");
+    let original = std::fs::read(&journal).unwrap();
+    let count = || {
+        std::fs::read_dir(journal.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|x| x == "jsonl"))
+            .count()
+    };
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for_rendered("Opal answer", 10));
+    pty.type_bytes(b"/timeline\r");
+    assert!(pty.wait_for_rendered("Recent completed turns", 5));
+    pty.type_bytes(b"Copper");
+    assert!(pty.wait_for_rendered("Filter: Copper", 5));
+    assert!(!pty.rendered_text().contains("Opal question"));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Review fork", 5));
+    pty.resize(25, 8);
+    assert!(pty.wait_for_rendered("Enlarge terminal", 5));
+    pty.type_bytes(b"y");
+    std::thread::sleep(Duration::from_millis(100));
+    pty.resize(100, 28);
+    assert!(pty.wait_for_rendered("Review fork", 5));
+    pty.type_bytes(b"\x1b[200~y\x1b[201~");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pty.rendered_text().contains("Review fork"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Opal answer", 5));
+    assert_eq!(count(), 1);
+
+    pty.type_bytes(b"/fork\r");
+    assert!(pty.wait_for_rendered("Recent completed turns", 5));
+    pty.type_bytes(b"\x1b[B\r");
+    assert!(pty.wait_for_rendered("Prompt: Copper question", 5));
+    assert!(pty.wait_for_rendered("y forks", 5));
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("Opened fork", 5));
+    assert_eq!(count(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    pty.type_bytes(b"Continue branch\r");
+    assert!(pty.wait_for_rendered("Branch reply", 10));
+    pty.type_bytes(b"/timeline\r");
+    assert!(pty.wait_for_rendered("Recent completed turns", 5));
+    assert!(pty.rendered_text().contains("Continue branch"));
+    assert!(!pty.rendered_text().contains("Copper question"));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("y forks", 5));
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("Opened fork", 5));
+    assert_eq!(count(), 3);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    pty.type_bytes(b"Continue again\r");
+    assert!(pty.wait_for_rendered("Second branch reply", 10));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[2..] {
+        assert!(request.contains("Copper question"));
+        assert!(request.contains("Copper answer"));
+        assert!(request.contains("Continue branch"));
+        assert!(!request.contains("Opal"));
+    }
+}

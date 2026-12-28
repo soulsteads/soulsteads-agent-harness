@@ -3046,6 +3046,7 @@ const CHAT_HELP: &str = r"Chat commands
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /sessions             Browse saved sessions (TUI only)
+  /timeline             Fork from a completed turn (TUI only)
   /resume <session>     Open a saved session (TUI only)
   /new                  Start a fresh chat with the current profile (TUI only)
   /compact              Summarize older context
@@ -3073,7 +3074,10 @@ fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
 }
 
 fn is_session_navigation(command: &str) -> bool {
-    matches!(command, "/sessions" | "/resume" | "/new")
+    matches!(
+        command,
+        "/sessions" | "/resume" | "/new" | "/timeline" | "/fork" | "\0fork"
+    )
 }
 
 async fn navigate_chat(
@@ -3082,8 +3086,59 @@ async fn navigate_chat(
     session: &mut Option<String>,
     command: &str,
     arguments: &str,
+    loaded: &soulsteads_harness::config::Loaded,
+    selection: &Selection,
 ) -> bool {
     let arguments = arguments.trim();
+    if matches!(command, "/timeline" | "/fork") {
+        if !arguments.is_empty() {
+            ui.notice("usage: /timeline".into());
+            return false;
+        }
+        let Some(parent) = session.clone() else {
+            ui.notice("Open a session with a completed turn first.".into());
+            return false;
+        };
+        let store = store.clone();
+        match tokio::task::spawn_blocking(move || store.fork_turns(&parent)).await {
+            Ok(Ok(turns)) => ui.show_timeline(turns),
+            Ok(Err(error)) => ui.notice(format!("Could not open timeline: {error}")),
+            Err(_) => ui.notice("Opening the timeline was interrupted.".into()),
+        }
+        return false;
+    }
+    if command == "\0fork" {
+        let Some(turn) = ui.take_reviewed_turn() else {
+            ui.notice("Open /timeline and review a turn first.".into());
+            return false;
+        };
+        let mut config = loaded.clone();
+        let selection = selection.clone();
+        let home = store.home().to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            let workspace = apply_selection(&mut config, &home, &selection)?;
+            let engine = soulsteads_harness::build_offline_engine(&config, &home, workspace)?;
+            engine.fork_reviewed_turn(&turn)
+        })
+        .await;
+        match result {
+            Ok(Ok((id, source))) => {
+                if let Err(error) = ui.switch_history(store, Some(&id)) {
+                    ui.notice(format!("Created fork {id} but could not open it: {error}"));
+                    return false;
+                }
+                ui.notice(format!(
+                    "Opened fork {id} through record {}. Files unchanged.",
+                    source.parent_record
+                ));
+                *session = Some(id);
+                return true;
+            }
+            Ok(Err(error)) => ui.notice(format!("Could not fork: {error}")),
+            Err(_) => ui.notice("Fork interrupted. Check /sessions.".into()),
+        }
+        return false;
+    }
     if command == "/sessions" {
         if !arguments.is_empty() {
             ui.notice("usage: /sessions".into());
@@ -3560,7 +3615,17 @@ async fn chat(
                     continue;
                 }
                 if is_session_navigation(command) {
-                    if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                    if navigate_chat(
+                        ui,
+                        &session_store,
+                        &mut session,
+                        command,
+                        arguments,
+                        &loaded,
+                        &sel,
+                    )
+                    .await
+                    {
                         reset_session_input(ui, &mut input, &mut ack);
                         allow_instruction_change = false;
                         allow_grants_change = false;
@@ -3826,7 +3891,17 @@ async fn chat(
             }
             if is_session_navigation(command) {
                 if let Some(ui) = &view {
-                    if navigate_chat(ui, &session_store, &mut session, command, arguments).await {
+                    if navigate_chat(
+                        ui,
+                        &session_store,
+                        &mut session,
+                        command,
+                        arguments,
+                        &loaded,
+                        &sel,
+                    )
+                    .await
+                    {
                         reset_session_input(ui, &mut input, &mut ack);
                         allow_instruction_change = false;
                         allow_grants_change = false;

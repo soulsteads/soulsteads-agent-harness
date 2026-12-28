@@ -6,6 +6,20 @@ Choose a fork to try a different conversational approach from an existing
 record while retaining the parent session. This creates another session ID;
 it does not undo prior tool effects or rewind the worktree.
 
+### Pick a completed turn in the terminal
+
+Use `/timeline` or `/fork` in `chat --tui`. The picker lists the most recent
+256 completed user turns in this session, newest first. Type part of a
+prompt or a record number to filter, move with the arrow keys, and press
+Enter to review the selected prompt excerpt and journal position. Press
+`y` to open a new session through that record or Escape to cancel.
+If the parent changes during review, open the timeline again.
+
+The new chat inherits context through that turn. Its own timeline starts
+empty. Shared workspace files keep their current contents.
+
+### Fork from the command line
+
 Use the same agent configuration and workspace selection as the original
 session. A fork gets a new session ID. Continue it as you would any session:
 

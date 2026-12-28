@@ -16,6 +16,26 @@ pub struct Lineage {
     pub checkpoint: Option<compaction::Selection>,
 }
 
+/// A completed turn in a single bounded journal snapshot. Keep the record
+/// number and reviewed snapshot together through the confirmation step.
+#[derive(Clone)]
+pub struct TurnPoint {
+    pub(crate) parent: String,
+    pub(crate) record: usize,
+    pub(crate) snapshot: String,
+    preview: String,
+}
+
+impl TurnPoint {
+    pub fn record(&self) -> usize {
+        self.record
+    }
+
+    pub fn preview(&self) -> &str {
+        &self.preview
+    }
+}
+
 pub(crate) struct Source {
     pub whole: SessionState,
     pub prefix: SessionState,
@@ -74,13 +94,7 @@ impl SessionStore {
         Ok((state, bytes))
     }
 
-    pub(crate) fn fork_source(
-        &self,
-        parent: &str,
-        at: Option<usize>,
-        _lock: &SessionLock,
-    ) -> Result<Source, HarnessError> {
-        let (whole, bytes) = self.read_fork_parent(parent)?;
+    fn require_finished_parent(whole: &SessionState) -> Result<(), HarnessError> {
         if whole.effects_unknown()
             || whole.open_run.is_some()
             || whole.pending_check.is_some()
@@ -90,6 +104,67 @@ impl SessionStore {
         {
             return Err(invalid(
                 "the parent has unfinished or unresolved effects; inspect the original session",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Recent completed user turns, newest first. No locks or writes. The
+    /// actual fork checks this snapshot again under the parent writer lock.
+    pub fn fork_turns(&self, parent: &str) -> Result<Vec<TurnPoint>, HarnessError> {
+        if self.writer_live(parent)? {
+            return Err(HarnessError::SessionLocked(self.writer_pid(parent)));
+        }
+        let (whole, bytes) = self.read_fork_parent(parent)?;
+        Self::require_finished_parent(&whole)?;
+        let snapshot = crate::instructions::sha256_hex(&bytes);
+        let mut turns = std::collections::VecDeque::new();
+        let mut prompt = None;
+        let mut offset = 0;
+        for (i, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+            let line =
+                decode_line(raw, offset)?.ok_or_else(|| invalid("the source is incomplete"))?;
+            offset += raw.len();
+            match line.record {
+                Record::UserMessage {
+                    run_id, content, ..
+                } => prompt = Some((run_id, content)),
+                Record::RunFinished { run_id, status, .. } => {
+                    if let Some((_, mut preview)) = prompt
+                        .take()
+                        .filter(|(id, _)| id == &run_id && status == "completed")
+                    {
+                        if preview.len() > 200 {
+                            preview.truncate(preview.floor_char_boundary(200));
+                            preview.push('…');
+                        }
+                        turns.push_front(TurnPoint {
+                            parent: parent.into(),
+                            record: i + 1,
+                            snapshot: snapshot.clone(),
+                            preview,
+                        });
+                        turns.truncate(256);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(turns.into())
+    }
+
+    pub(crate) fn fork_source(
+        &self,
+        parent: &str,
+        at: Option<usize>,
+        reviewed: Option<&str>,
+        _lock: &SessionLock,
+    ) -> Result<Source, HarnessError> {
+        let (whole, bytes) = self.read_fork_parent(parent)?;
+        Self::require_finished_parent(&whole)?;
+        if reviewed.is_some_and(|hash| hash != crate::instructions::sha256_hex(&bytes)) {
+            return Err(invalid(
+                "session changed since review. Open /timeline again",
             ));
         }
         let mut end = 0;

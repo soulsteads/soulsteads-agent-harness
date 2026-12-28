@@ -25,7 +25,13 @@ impl History {
                 "Saved session · last recorded: {}",
                 status(run.status, &run.engine_status)
             ),
-            None => "Saved session · no recorded turns".into(),
+            None => match &state.forked_from {
+                Some(source) => format!(
+                    "Fork · {} inherited messages through record {}",
+                    source.context_messages, source.parent_record
+                ),
+                None => "Saved session · no recorded turns".into(),
+            },
         };
         if writer_live {
             summary.push_str(" · another writer observed at reopen");
