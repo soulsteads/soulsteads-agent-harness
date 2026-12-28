@@ -1,5 +1,5 @@
 use super::{block, safe, styled, EDGE, INK, MUTED, TEAL};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
@@ -178,11 +178,18 @@ impl Picker {
         })
     }
 
+    pub(super) fn opening_review(&self, visible: bool) -> bool {
+        self.review && (!visible || self.page_size == 0)
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent) -> KeyAction {
         match key.code {
             KeyCode::Esc | KeyCode::F(6) | KeyCode::F(7) => return KeyAction::Close,
             KeyCode::Char('y')
-                if self.review && self.page_size != 0 && key.modifiers.is_empty() =>
+                if self.review
+                    && self.page_size != 0
+                    && key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty() =>
             {
                 return self
                     .matching()

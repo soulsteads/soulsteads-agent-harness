@@ -1024,7 +1024,7 @@ async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     assert!(pty.wait_for_rendered("Review saved model profiles", 5));
     pty.type_bytes(b"\t\ralternate");
     assert!(pty.wait_for_rendered("alternate-review-model", 5));
-    pty.type_bytes(b"\r");
+    pty.type_bytes(b"\ryqueued\r");
     assert!(pty.wait_for_rendered("Review new chat", 5));
     assert!(pty.wait_for_rendered("Profile: alternate.toml", 5));
     let origin = |url: &str| {
@@ -1039,7 +1039,7 @@ async fn tui_profile_picker_reviews_before_starting_a_separate_chat() {
     assert!(pty.wait_for_rendered("Declared settings · same grants", 5));
     assert!(pty.wait_for_rendered("y starts fresh", 5));
     assert!(alternate.requests.lock().unwrap().is_empty());
-    pty.type_bytes(b"y");
+    pty.type_bytes(b"yqueued prompt\r");
     assert!(pty.wait_for_rendered("no work started", 5));
     assert!(pty.wait_for_rendered("Model: alternate-review-model", 5));
     assert!(!pty.rendered_text().contains("reply from initial"));
@@ -2221,7 +2221,7 @@ async fn tui_timeline_forks_only_the_reviewed_turn_and_never_replays_work() {
     pty.type_bytes(b"Copper");
     assert!(pty.wait_for_rendered("Filter: Copper", 5));
     assert!(!pty.rendered_text().contains("Opal question"));
-    pty.type_bytes(b"\r");
+    pty.type_bytes(b"\ryqueued\r");
     assert!(pty.wait_for_rendered("Review fork", 5));
     pty.resize(25, 8);
     assert!(pty.wait_for_rendered("Enlarge terminal", 5));
@@ -2241,7 +2241,7 @@ async fn tui_timeline_forks_only_the_reviewed_turn_and_never_replays_work() {
     pty.type_bytes(b"\x1b[B\r");
     assert!(pty.wait_for_rendered("Prompt: Copper question", 5));
     assert!(pty.wait_for_rendered("y forks", 5));
-    pty.type_bytes(b"y");
+    pty.type_bytes(b"yqueued prompt\r");
     assert!(pty.wait_for_rendered("Opened fork", 5));
     assert_eq!(count(), 2);
     assert_eq!(server.requests.lock().unwrap().len(), 2);
