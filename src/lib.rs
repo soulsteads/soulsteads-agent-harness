@@ -332,7 +332,11 @@ fn build_engine_from(
     }
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     if let Some(context) = &cfg.agent.context {
-        context.check_paths(loaded, ws_path.as_deref())?;
+        context.check_paths(
+            loaded,
+            ws_path.as_deref(),
+            !opts.client_mcp.is_empty() || opts.mcp.is_some(),
+        )?;
     }
     let sources = instructions::load(loaded)?;
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;

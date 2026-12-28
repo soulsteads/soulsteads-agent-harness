@@ -111,12 +111,13 @@ impl AgentContext {
         Ok(())
     }
 
-    /// The selected directories contain instructions with system authority.
-    /// Keep both the grant and a narrowed client workspace outside them.
+    /// Never expose profiles to workspace tools. An explicitly selected
+    /// project may double as a workspace for read-only code review.
     pub(crate) fn check_paths(
         &self,
         loaded: &Loaded,
         workspace: Option<&Path>,
+        external_tools: bool,
     ) -> Result<(), HarnessError> {
         let config = &loaded.config;
         let mut reach: Vec<_> = workspace
@@ -124,6 +125,9 @@ impl AgentContext {
             .chain(config.grants.workspace.as_deref())
             .map(crate::resolved)
             .collect();
+        if let Some(children) = config.delegation.as_ref().filter(|d| d.enabled) {
+            reach.push(crate::resolved(&children.children_root));
+        }
         if let Some(commands) = config
             .commands
             .as_ref()
@@ -136,13 +140,30 @@ impl AgentContext {
                     .map(|p| crate::resolved(&loaded.config_dir.join(p))),
             );
         }
-        for selected in std::iter::once(&self.root).chain(&self.project) {
+        // The allowlist makes future tools opt in to this exception. A
+        // configured or client-provided MCP server can have write access.
+        let read_only = !external_tools
+            && config.mcp_servers.is_empty()
+            && config.grants.tools.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "read_file"
+                        | "list_dir"
+                        | "search_files"
+                        | crate::tools::READ_BATCH
+                        | "session_search"
+                        | "session_read"
+                        | "task_list"
+                )
+            });
+        let protected_project = self.project.as_ref().filter(|_| !read_only);
+        for selected in std::iter::once(&self.root).chain(protected_project) {
             for protected in crate::protected_forms(&loaded.config_dir.join(selected)) {
                 if reach
                     .iter()
                     .any(|path| path.starts_with(&protected) || protected.starts_with(path))
                 {
-                    return Err(bad("root and project must be disjoint from workspace and command writable roots"));
+                    return Err(bad("profile must be outside workspaces and command writable roots. Project overlap requires read-only file and session tools without MCP"));
                 }
             }
         }
@@ -191,7 +212,7 @@ impl AgentContext {
         let first = files.sources.first_mut().ok_or_else(|| {
             bad("no non-empty context files found in the selected profile or project")
         })?;
-        first.text.insert_str(0, "The following profile and project labels identify read-only sources outside the tool workspace. Resolve file tool paths relative to the workspace root.\n\n");
+        first.text.insert_str(0, "The following profile and project labels identify read-only instruction sources. Resolve file tool paths relative to the workspace root.\n\n");
         Ok(files.sources)
     }
 }

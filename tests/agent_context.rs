@@ -196,6 +196,29 @@ fn untrusted_paths_and_invalid_mix_of_options_are_refused() {
 }
 
 #[test]
+fn selected_hermes_project_can_be_the_read_only_workspace_but_never_a_writer_or_profile_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(dir, "profile/SOUL.md", "reviewer");
+    write(dir, "ws/app/sub/HERMES.md", "review this package");
+    let context = HERMES.replace("project='project'", "project='ws'");
+    let mut setup = Setup::new(dir, "http://localhost:8000/v1");
+    setup.tools = &["read_file", "list_dir", "search_files", "read_batch"];
+    setup.extra_toml = &context;
+    let e = build_offline_engine(&setup.loaded(), &setup.home(), None).unwrap();
+    assert!(e.system_prompt.contains("review this package"));
+    for tool in ["write_file", "edit_file"] {
+        let grants = ["read_file", tool];
+        let mut loaded = setup.loaded();
+        loaded.config.grants.tools = grants.map(str::to_owned).to_vec();
+        assert!(build_offline_engine(&loaded, &setup.home(), None).is_err());
+    }
+    let profile_overlap = context.replace("root='profile'", "root='ws'");
+    setup.extra_toml = &profile_overlap;
+    assert!(build_offline_engine(&setup.loaded(), &setup.home(), None).is_err());
+}
+
+#[test]
 fn reads_are_bounded_regular_single_link_and_never_follow_descendant_links() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

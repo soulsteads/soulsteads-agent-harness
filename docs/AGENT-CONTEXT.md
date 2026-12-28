@@ -85,10 +85,13 @@ file digests. A changed system prompt triggers the normal
 `instructions_changed` check on resume. Start a new session or review the
 change before accepting it with `run --allow-instruction-change`.
 
-Keep both selected directories separate from the granted and effective
-workspace and any Landlock writable directories. For example, grant file
-tools a disposable worktree and keep the reviewed project rules in the
-original checkout. Unsandboxed commands and external MCP servers still run
+Keep the profile root outside the granted and effective workspaces, child
+workspaces and any Landlock writable directories. For read-only code review,
+you can point Hermes `project` and `grants.workspace` at the same checkout.
+Grant only `read_file`, `list_dir`, `search_files`, `read_batch`,
+`session_search`, `session_read` or `task_list` and omit MCP servers. For
+editing, use a separate worktree and keep the reviewed project rules in
+the original checkout. Unsandboxed commands and external MCP servers still run
 with their own access. The context reader accepts regular, single-link
 UTF-8 files only, rejects symlinks below selected roots, and limits reads
 to 64 KiB per file and 256 KiB combined. Missing files are optional. At
