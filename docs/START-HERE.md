@@ -228,8 +228,9 @@ Open it from `/sessions archived` or `/branches archived`, then use
 `/restore` to list it again. Archive preserves the journal and workspace.
 Inspection and management make no model requests.
 
-The CLI offers the same operations. Add `--workspace /absolute/subdirectory`
-when the session used a narrower workspace.
+The CLI offers the same operations. If `grants.workspace` is relative,
+start Harness from the same directory you used to create the session.
+Add `--workspace /absolute/subdirectory` when the session used a narrower workspace.
 
 ```sh
 soulsteads-harness sessions list

@@ -48,6 +48,55 @@ async fn start_session(s: &Setup<'_>, project: &Path, prompt: &str) -> String {
 }
 
 #[tokio::test]
+async fn relative_configured_project_matches_the_invoking_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Project answer"))]).await;
+    let s = Setup::new(root.path(), &server.url);
+    let config = root.path().join("profiles/test.toml");
+    fs::create_dir_all(root.path().join("profiles/ws")).unwrap();
+    fs::write(
+        &config,
+        s.toml().replace(s.workspace().to_str().unwrap(), "ws"),
+    )
+    .unwrap();
+    let invoke = async |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .current_dir(root.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(s.home())
+            .args(args)
+            .output()
+            .await
+            .unwrap()
+    };
+    let run = invoke(&["run", "First question"]).await;
+    assert!(run.status.success(), "{run:?}");
+    let list = value(invoke(&["sessions", "list"]).await);
+    let session = &list["sessions"][0];
+    assert_eq!(
+        session["project"],
+        s.workspace().canonicalize().unwrap().to_str().unwrap()
+    );
+    let id = session["session_id"].as_str().unwrap();
+    value(invoke(&["sessions", "rename", id, "My project"]).await);
+    let fork = value(invoke(&["fork", id]).await);
+    let branches = value(invoke(&["sessions", "list", "--branches-of", id]).await);
+    assert_eq!(branches["sessions"][0]["session_id"], fork["session_id"]);
+    value(invoke(&["sessions", "archive", id]).await);
+    let hidden = value(invoke(&["sessions", "list", "--archived"]).await);
+    assert_eq!(hidden["sessions"][0]["title"], "My project");
+    value(invoke(&["sessions", "restore", id]).await);
+    // CLI overrides remain absolute and can only narrow the configured root.
+    for path in ["ws", root.path().to_str().unwrap()] {
+        let denied = invoke(&["sessions", "list", "--workspace", path]).await;
+        assert!(!denied.status.success(), "{denied:?}");
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn project_inventory_scopes_tool_free_sessions_and_preserves_lineage() {
     let root = tempfile::tempdir().unwrap();
     let server = start(vec![

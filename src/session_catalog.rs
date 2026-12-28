@@ -35,14 +35,26 @@ pub(crate) fn project(
     loaded: &Loaded,
     workspace: Option<&Path>,
 ) -> Result<Option<PathBuf>, HarnessError> {
-    if workspace.is_some() && loaded.config.grants.workspace.is_none() {
-        return Err(HarnessError::Config(
-            "--workspace requires grants.workspace".into(),
-        ));
+    if let Some(path) = workspace {
+        if loaded.config.grants.workspace.is_none() {
+            return Err(HarnessError::Config(
+                "--workspace requires grants.workspace".into(),
+            ));
+        }
+        return permitted_workspace(loaded, path).map(Some);
     }
-    workspace
-        .or(loaded.config.grants.workspace.as_deref())
-        .map(|path| permitted_workspace(loaded, path))
+    // The engine resolves a configured root from the invoking directory.
+    // Only an explicit --workspace override must already be absolute.
+    loaded
+        .config
+        .grants
+        .workspace
+        .as_deref()
+        .map(|root| {
+            let path = std::path::absolute(root)
+                .map_err(|e| HarnessError::Config(format!("grants.workspace: {e}")))?;
+            permitted_workspace(loaded, &path)
+        })
         .transpose()
 }
 
