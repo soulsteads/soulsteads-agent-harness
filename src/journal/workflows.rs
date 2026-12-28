@@ -1170,7 +1170,7 @@ mod tests {
                     .open_for_recovery(OWNER, &lock, &crate::instructions::sha256_hex(&bytes))
                     .err(),
             );
-            refused(store.fork_source(OWNER, None, &lock).err());
+            refused(store.fork_source(OWNER, None, None, &lock).err());
             assert_eq!(std::fs::read(path).unwrap(), bytes);
             let mut names = crate::private::list_names(&store.home, &store.dir).unwrap();
             names.sort();
