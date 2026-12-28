@@ -18,6 +18,7 @@ and developer guides are separate from published-release qualification.
 | Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |
 | Work toward an independently reviewed epic | [Work toward a Workboard epic](WORKBOARD-GOALS.md) |
 | Check one file against an independently approved digest | [Verify one local artifact](LOCAL-GOALS.md) |
+| Inspect and run pinned AGENT.md and WORKFLOW.md files | [Markdown definitions](MARKDOWN-DEFINITIONS.md) |
 
 ## Architecture and verification
 

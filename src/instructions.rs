@@ -3,6 +3,7 @@
 
 use crate::config::{read_bounded_text, Loaded};
 use crate::error::HarnessError;
+use crate::markdown_definitions;
 use sha2::{Digest, Sha256};
 
 pub const BASE_PREAMBLE: &str = "You are an agent running inside the Soulsteads native harness. \
@@ -39,6 +40,17 @@ pub fn load(loaded: &Loaded) -> Result<Vec<InstructionSource>, HarnessError> {
             label: format!("file:{}", f.display()),
             sha256: sha256_hex(text.as_bytes()),
             text,
+        });
+    }
+    if let Some(definition) = &loaded.config.agent.definition {
+        let role = &loaded.config.agent.id;
+        let text =
+            markdown_definitions::load_agent_body(&loaded.config_dir, role, &definition.sha256)
+                .map_err(|err| HarnessError::Config(err.to_string()))?;
+        out.push(InstructionSource {
+            label: format!("file:teammates/{role}/AGENT.md"),
+            text,
+            sha256: definition.sha256.clone(),
         });
     }
     Ok(out)

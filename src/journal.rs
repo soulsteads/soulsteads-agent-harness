@@ -28,6 +28,7 @@ pub mod goal_inspection;
 pub mod goals;
 pub mod jobs;
 pub mod observation;
+pub(crate) mod workflows;
 
 use crate::error::HarnessError;
 use crate::events::now_ms;
@@ -99,6 +100,11 @@ pub struct A2aTextPartBoundary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
+    /// Owner-only workflow event. Older readers reject the unknown kind;
+    /// ordinary readers in this build reject it before projecting any session.
+    Workflow {
+        event: workflows::WorkflowEvent,
+    },
     GoalBound {
         binding: goals::Binding,
     },
@@ -1130,6 +1136,27 @@ impl SessionStore {
         initial: &[Record],
         acp_cwd: Option<&str>,
     ) -> Result<Journal, HarnessError> {
+        let header = Record::SessionStarted {
+            agent_id: self.agent_id.clone(),
+            session_id: session_id.to_string(),
+            provider: id.provider.clone(),
+            endpoint_sha256: id.endpoint_sha256.clone(),
+            model: id.model.clone(),
+            system_sha256: id.system_sha256.clone(),
+            instructions: id.instructions.clone(),
+            workspace: id.workspace.clone(),
+            acp_cwd: acp_cwd.map(str::to_owned),
+            tools: Some(id.tools.clone()),
+        };
+        self.publish_session_records(session_id, &header, initial)
+    }
+
+    fn publish_session_records(
+        &self,
+        session_id: &str,
+        header: &Record,
+        initial: &[Record],
+    ) -> Result<Journal, HarnessError> {
         let path = self.path(session_id)?;
         crate::private::ensure_dirs(&self.home, &self.dir)?;
         // Atomic creation: the header is written and fsynced into a hidden
@@ -1149,18 +1176,7 @@ impl SessionStore {
         // Any failure after the temp file exists removes it (best effort, so a
         // retry with the same id is not stuck on `AlreadyExists`).
         let made = j
-            .append(&Record::SessionStarted {
-                agent_id: self.agent_id.clone(),
-                session_id: session_id.to_string(),
-                provider: id.provider.clone(),
-                endpoint_sha256: id.endpoint_sha256.clone(),
-                model: id.model.clone(),
-                system_sha256: id.system_sha256.clone(),
-                instructions: id.instructions.clone(),
-                workspace: id.workspace.clone(),
-                acp_cwd: acp_cwd.map(str::to_owned),
-                tools: Some(id.tools.clone()),
-            })
+            .append(header)
             .and_then(|_| initial.iter().try_for_each(|r| j.append(r)))
             .and_then(|_| {
                 self.rename_into_place(&tmp, &path)
@@ -1487,10 +1503,21 @@ impl SessionStore {
     /// that use this lock; it is not meaningful on filesystems with unreliable
     /// flock (some network mounts).
     pub fn lock(&self, session_id: &str) -> Result<SessionLock, HarnessError> {
+        self.lock_session(session_id, false)
+    }
+
+    fn lock_session(
+        &self,
+        session_id: &str,
+        check_link: bool,
+    ) -> Result<SessionLock, HarnessError> {
         let jp = self.path(session_id)?;
         let lp = jp.with_extension("lock");
         crate::private::ensure_dirs(&self.home, &self.dir)?;
         let mut f = crate::private::open_lock(&self.home, &lp)?;
+        if check_link {
+            self.check_link(&f, &lp)?;
+        }
         match f.try_lock() {
             Ok(()) => {
                 let mut guard = SessionLock { _file: f };
@@ -1600,20 +1627,28 @@ impl Journal {
     }
 
     pub fn append(&mut self, r: &Record) -> Result<(), HarnessError> {
-        let mut s = serde_json::to_string(&Line {
-            ts_ms: now_ms(),
-            record: r.clone(),
-        })
-        .map_err(|e| HarnessError::Journal(e.to_string()))?;
-        s.push('\n');
+        self.append_encoded(&encode_line(r, now_ms())?)
+    }
+
+    fn append_encoded(&mut self, bytes: &[u8]) -> Result<(), HarnessError> {
         let mut file = self
             .file
             .lock()
             .map_err(|_| HarnessError::Journal("journal writer poisoned".into()))?;
-        file.write_all(s.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_data()?;
         Ok(())
     }
+}
+
+fn encode_line(record: &Record, ts_ms: u128) -> Result<Vec<u8>, HarnessError> {
+    let mut bytes = serde_json::to_vec(&Line {
+        ts_ms,
+        record: record.clone(),
+    })
+    .map_err(|e| HarnessError::Journal(e.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Bounded read-only session data for an operator display.
@@ -1898,8 +1933,24 @@ pub fn read_state(home: &Path, path: &Path) -> Result<SessionState, HarnessError
     parse_state(&bytes)
 }
 
-/// Decode a single line, including its newline if present. `None` is a torn tail.
+/// Ordinary record consumers, including secondary reads after inspection,
+/// never admit workflow owner records.
 fn decode_line(raw: &[u8], offset: usize) -> Result<Option<Line>, HarnessError> {
+    match decode_record_line(raw, offset) {
+        Ok(Some(line)) if matches!(line.record, Record::Workflow { .. }) => {
+            Err(workflows::ordinary_refusal())
+        }
+        // A future or malformed owner event is still not an ordinary journal.
+        // Recognize the envelope on the error path as well, so ordinary open
+        // does not write its corruption marker in the workflow namespace.
+        Err(_) if workflows::has_owner_kind(raw) => Err(workflows::ordinary_refusal()),
+        result => result,
+    }
+}
+
+/// Shared framing. Decode one line, including its newline if present. `None`
+/// is a torn tail, which the workflow projector never accepts.
+fn decode_record_line(raw: &[u8], offset: usize) -> Result<Option<Line>, HarnessError> {
     let terminated = raw.strip_suffix(b"\n");
     let value = terminated.unwrap_or(raw);
     let error = match serde_json::from_slice(value) {
@@ -2024,6 +2075,7 @@ fn apply(
         ));
     }
     match r {
+        Record::Workflow { .. } => return Err(workflows::ordinary_refusal()),
         Record::GoalBound { .. }
         | Record::GoalTeamBound { .. }
         | Record::GoalReviewerDispatchReserved { .. }

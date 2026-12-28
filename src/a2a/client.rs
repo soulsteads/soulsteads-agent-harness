@@ -31,7 +31,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) struct SendTool {
     review_mode: bool,
     peers: BTreeMap<String, A2aPeerConfig>,
-    purpose_hints: String,
+    peer_description: Option<String>,
     output_bytes: usize,
 }
 
@@ -44,11 +44,33 @@ struct CheckedSend<'a> {
 }
 
 impl SendTool {
-    pub(crate) fn new(config: &Config) -> Self {
+    pub(crate) fn new(config: &Config, role_descriptions: BTreeMap<String, String>) -> Self {
         let reviewer = config
             .goal
             .as_ref()
             .and_then(crate::goal::GoalConfig::independent_reviewer);
+        let mut hints = Vec::new();
+        if reviewer.is_none() && !config.a2a_preferences.is_empty() {
+            let preferences = config
+                .a2a_preferences
+                .iter()
+                .map(|(purpose, alias)| format!("{purpose}: {alias}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            hints.push(format!(
+                "Optional operator preferences by task: {preferences}."
+            ));
+        }
+        if reviewer.is_none() && !role_descriptions.is_empty() {
+            let roles =
+                serde_json::to_string(&role_descriptions).expect("role descriptions serialize");
+            hints.push(format!(
+                "Optional operator role descriptions by peer: {roles}."
+            ));
+        }
+        let peer_description = (!hints.is_empty()).then(|| {
+            format!("{} Choose an explicit peer alias; these hints do not grant permission or bypass approval.", hints.join(" "))
+        });
         Self {
             review_mode: reviewer.is_some(),
             peers: config
@@ -57,12 +79,7 @@ impl SendTool {
                 .filter(|(alias, _)| reviewer.is_none_or(|target| target == alias.as_str()))
                 .map(|(alias, peer)| (alias.clone(), peer.clone()))
                 .collect(),
-            purpose_hints: config
-                .a2a_preferences
-                .iter()
-                .map(|(purpose, alias)| format!("{purpose}: {alias}"))
-                .collect::<Vec<_>>()
-                .join(", "),
+            peer_description,
             output_bytes: config.limits.tool_output_max_bytes.min(OUTPUT_BYTES),
         }
     }
@@ -390,11 +407,8 @@ impl Tool for SendTool {
 
     fn parameters(&self) -> Value {
         let mut peer = json!({"type":"string","enum":self.peers.keys().collect::<Vec<_>>()});
-        if !self.review_mode && !self.purpose_hints.is_empty() {
-            peer["description"] = json!(format!(
-                "Optional operator preferences by task: {}. Choose an explicit peer alias; these hints do not grant permission or bypass approval.",
-                self.purpose_hints
-            ));
+        if let Some(description) = &self.peer_description {
+            peer["description"] = json!(description);
         }
         let mut schema = json!({"type":"object","properties":{
             "peer":peer,
@@ -1058,7 +1072,7 @@ mod tests {
             Config::load(&path)
         };
         let first = config("['a2a_send']", "").unwrap();
-        let default = SendTool::new(&first.config).parameters();
+        let default = SendTool::new(&first.config, BTreeMap::new()).parameters();
         assert_eq!(
             default["properties"]["peer"],
             json!({"type":"string","enum":["ember","sage"]})
@@ -1069,7 +1083,7 @@ mod tests {
             "[a2a_preferences]\nresearch = 'sage'\nsecond_opinion = 'ember'\n",
         )
         .unwrap();
-        let configured_tool = SendTool::new(&configured.config);
+        let configured_tool = SendTool::new(&configured.config, BTreeMap::new());
         let mut schema = configured_tool.parameters();
         let hint = schema["properties"]["peer"]
             .as_object_mut()
@@ -1357,7 +1371,7 @@ mod tests {
         std::env::set_var(&token_env, TOKEN);
         let tool = SendTool {
             review_mode: false,
-            purpose_hints: String::new(),
+            peer_description: None,
             peers: BTreeMap::from([(
                 "reviewer".into(),
                 A2aPeerConfig {

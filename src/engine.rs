@@ -19,6 +19,7 @@ use crate::journal::goals::{
 };
 mod jobs;
 mod tasks;
+pub(crate) mod workflow_deadline;
 
 use crate::error::HarnessError;
 use crate::events::{now_ms, Envelope, Event, EventSink};
@@ -193,6 +194,9 @@ struct RunInputs {
     fresh_goal: Option<FreshGoalSession>,
     /// A Workboard group's tool-less advisory role requires a complete reply.
     require_complete_advisory: bool,
+    /// A pinned workflow step neither accepts steering nor retries or tool rounds.
+    workflow_turn: bool,
+    workflow_attempt: Option<(crate::journal::workflows::StepReservation, u64)>,
     review: ReviewRun,
     recovery: Option<Arc<GoalRecovery>>,
     acp_cancellation: Option<AcpCancellation>,
@@ -947,6 +951,10 @@ impl Engine {
         }
     }
 
+    pub(crate) fn workflow_identity(&self) -> SessionIdentity {
+        self.identity(&sha256_hex(self.system_pin_text.as_bytes()))
+    }
+
     /// Create a session (journal header only, no run) bound to this engine's
     /// provider, model, endpoint, instructions and grants. Returns its id.
     /// Used by surfaces that must hand out a session id before the first turn.
@@ -1234,6 +1242,33 @@ impl Engine {
         self.auto_compact_if_due(&req, &cancel).await;
         self.run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    pub(crate) async fn run_workflow_turn(
+        &self,
+        task: String,
+        cancel: CancellationToken,
+        deadline: Instant,
+        workflow_attempt: Option<(crate::journal::workflows::StepReservation, u64)>,
+    ) -> Result<RunOutcome, HarnessError> {
+        self.run_owned(
+            RunRequest {
+                task,
+                session_id: None,
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs {
+                deadline: Some(deadline),
+                workflow_turn: true,
+                workflow_attempt,
+                ..RunInputs::default()
+            },
+        )
+        .await
     }
 
     /// Run one operator-invoked chat turn with a configured skill. Use the
@@ -1831,6 +1866,8 @@ impl Engine {
             deadline,
             fresh_goal,
             require_complete_advisory,
+            workflow_turn,
+            workflow_attempt,
             review,
             recovery,
             acp_cancellation,
@@ -1853,9 +1890,14 @@ impl Engine {
         let deadline =
             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(limits.deadline_secs));
         let resumed = req.session_id.is_some();
+        let (workflow_reservation, boot_expiry) = match workflow_attempt {
+            Some((step, expiry)) => (Some(step), Some(expiry)),
+            None => (None, None),
+        };
         let session_id = req
             .session_id
             .clone()
+            .or_else(|| workflow_reservation.as_ref().map(|r| r.session_id.clone()))
             .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let acquired;
@@ -2404,7 +2446,9 @@ impl Engine {
             None
         };
         // ---- admit the run ----
-        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_id = workflow_reservation
+            .map(|r| r.run_id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         ctx.run_id = Some(run_id.clone());
         // Admission (accepted, reconciled), then the user message, then the
         // explicit start: all durable BEFORE the first model request.
@@ -2444,7 +2488,9 @@ impl Engine {
         drop(worker_control);
         // Reopen only after the durable run start. Terminal settle fences this
         // same admission boundary before taking its final inbox snapshot.
-        crate::followup::activate(&self.store, &session_id)?;
+        if !workflow_turn {
+            crate::followup::activate(&self.store, &session_id)?;
+        }
         // The checker is text-only. Place bounded attachment metadata before
         // the task so its text cap cannot hide that the pixels are absent.
         let task_text = if self.before_stop.is_some() && !images.is_empty() {
@@ -2548,7 +2594,7 @@ impl Engine {
         let mut reasoning = crate::reasoning::RunEffort::new(self.provider.reasoning_policy());
         // A failed stream can consume unreported tokens. Do not retry it in
         // sessions with a token ceiling or in a shared delegation budget.
-        let stream_recovery = limits.retry_interrupted_stream
+        let stream_recovery = !workflow_turn && limits.retry_interrupted_stream
             && limits.max_session_tokens == 0
             && ctx.budget.is_none()
             && self.provider.capabilities().streaming
@@ -2616,14 +2662,16 @@ impl Engine {
                         if let Some(jc) = &self.jobs {
                             jobs::inject_notifications(&mut ctx, &mut state.messages, jc.cfg.status_tail_bytes).await?;
                         }
-                        crate::followup::drain(
-                            &self.store,
-                            &mut ctx.journal,
-                            &session_id,
-                            &run_id,
-                            &mut state.messages,
-                            cancel.is_cancelled(),
-                        )?;
+                        if !workflow_turn {
+                            crate::followup::drain(
+                                &self.store,
+                                &mut ctx.journal,
+                                &session_id,
+                                &run_id,
+                                &mut state.messages,
+                                cancel.is_cancelled(),
+                            )?;
+                        }
                         turns += 1;
                         let PreparedRequest {
                             mut messages,
@@ -2765,7 +2813,7 @@ impl Engine {
                                     Some(serde_json::json!({"code": c.code(), "message": c.message(), "usage": usage}))).await?;
                             }
                         };
-                        let mut router_retry_available = true;
+                        let mut router_retry_available = !workflow_turn;
                         let (resp, ordinal) = loop {
                             ctx.emit(Event::ModelRequest {
                                 turn: turns,
@@ -2795,7 +2843,8 @@ impl Engine {
                                     ctx.emit_shared(Event::AssistantDelta { text: t.to_string() });
                                 }
                             };
-                            let streamed = guarded(
+                            let streamed = workflow_deadline::protect(
+                                boot_expiry,
                                 async {
                                     if let Some(b) = &budget {
                                         b.append(&Record::ProviderDispatch {
@@ -3036,6 +3085,12 @@ impl Engine {
                             ).await?;
                         }
                         ctx.emit(response_event);
+                        if workflow_turn && (!resp.tool_calls.is_empty()
+                            || !matches!(resp.finish_reason.as_deref(), Some("stop" | "length")))
+                        {
+                            break 'run self.finish(&mut ctx, &run_id, RunStatus::Failed,
+                                Some("incomplete_workflow_turn".into()), None, turns, used, None).await?;
+                        }
                         if require_complete_advisory
                             && (resp.finish_reason.as_deref() != Some("stop")
                                 || !resp.tool_calls.is_empty()

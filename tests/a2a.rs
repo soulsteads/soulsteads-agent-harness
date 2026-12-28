@@ -693,6 +693,854 @@ async fn send_text(t: &T, text: &str, ctx: Option<&str>) -> Value {
     b["result"]["task"].clone()
 }
 
+const DEFINITION_BODY: &str = "\r\n  Review the pinned change.\r\n\tReport evidence. \r\n\r\n";
+const DEFINITION_OPERATOR_FILE: &str = "Preserve the operator's file instructions.\n";
+
+fn definition_fixture_dir() -> tempfile::TempDir {
+    // macOS may spell its temporary directory through /var -> /private/var.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
+fn agent_definition(description: &str) -> String {
+    format!(
+        "---\r\ntype: Agent\r\ndescription: {description}\r\nx-soulsteads-agent:\r\n  version: '1'\r\n  name: tester\r\n---\r\n{DEFINITION_BODY}"
+    )
+}
+
+fn write_agent_definition(s: &Setup<'_>, bytes: &str) -> std::path::PathBuf {
+    let path = s.dir.join("teammates").join(s.agent).join("AGENT.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn definition_pin(document: &str) -> String {
+    let sha256 = soulsteads_harness::instructions::sha256_hex(document.as_bytes());
+    format!("[agent.definition]\nsha256 = '{sha256}'\n")
+}
+
+const ROLE_BODY: &str = "Worker-only private body, not a coordinator instruction.";
+
+fn role_document(alias: &str, description: &str) -> String {
+    format!("---\ntype: Agent\ndescription: {description}\nx-soulsteads-agent:\n  version: '1'\n  name: {alias}\n---\n{ROLE_BODY}\n")
+}
+
+fn write_role(dir: &std::path::Path, alias: &str, document: &str) -> String {
+    let path = dir.join("teammates").join(alias).join("AGENT.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, document).unwrap();
+    soulsteads_harness::instructions::sha256_hex(document.as_bytes())
+}
+
+fn role_pin(alias: &str, pin: &str) -> String {
+    format!("\n[a2a_role_definitions.{alias}]\nsha256 = '{pin}'\n")
+}
+
+fn peer_config(alias: &str, address: &str, token_env: &str) -> String {
+    format!("\n[a2a_peers.{alias}]\naddress = '{address}'\ntoken_env = '{token_env}'\n")
+}
+
+fn role_request(session_id: Option<String>) -> soulsteads_harness::RunRequest {
+    soulsteads_harness::RunRequest {
+        task: "Choose a peer for this task.".into(),
+        session_id,
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    }
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_only_enrich_the_existing_provider_peer_description() {
+    use tokio_util::sync::CancellationToken;
+
+    let d = definition_fixture_dir();
+    let provider = start(vec![ok(text_body("done")); 4]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.tools = &["a2a_send"];
+    let address = "127.0.0.1:47119";
+    let token_env = "ROLE_SCHEMA_FIXTURE_TOKEN_ENV";
+    let peers = ["reviewer", "unmapped", "analyst"]
+        .map(|alias| peer_config(alias, address, token_env))
+        .concat();
+    let preferences = format!("{peers}\n[a2a_preferences]\nreview = 'reviewer'\n");
+    let reviewer = write_role(
+        d.path(),
+        "reviewer",
+        &role_document("reviewer", "Review evidence."),
+    );
+    let analyst = write_role(
+        d.path(),
+        "analyst",
+        &role_document("analyst", "Analyze results."),
+    );
+    write_role(
+        d.path(),
+        "unmapped",
+        &role_document("unmapped", "UNMAPPED_HINT"),
+    );
+    // An unrelated unsafe definition is never read during admission.
+    write_role(d.path(), "unlisted", "not an Agent document");
+    let roles = format!(
+        "{}{}",
+        role_pin("reviewer", &reviewer),
+        role_pin("analyst", &analyst)
+    );
+    let both = format!("{preferences}{roles}");
+    let only_roles = format!("{peers}{roles}");
+    let mut grant_identities = Vec::new();
+    for config in [&peers, &preferences, &only_roles, &both] {
+        setup.extra_toml = config;
+        let (engine, _) = setup.engine();
+        grant_identities.push(engine.grants.tools.clone());
+        assert_eq!(
+            engine
+                .run(role_request(None), CancellationToken::new())
+                .await
+                .unwrap()
+                .status,
+            soulsteads_harness::RunStatus::Completed
+        );
+    }
+    assert_eq!(grant_identities[0], grant_identities[1]);
+    assert_eq!(grant_identities[2], grant_identities[3]);
+    assert!(grant_identities[0]
+        .iter()
+        .all(|old| grant_identities[2].contains(old)));
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let tool_schema = |request: &str| {
+        let request: Value = serde_json::from_str(request).unwrap();
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "a2a_send")
+            .unwrap()
+            .clone()
+    };
+    let legacy = tool_schema(&requests[0]);
+    assert_eq!(
+        legacy["function"]["parameters"],
+        json!({
+            "type":"object", "properties":{
+                "peer":{"type":"string","enum":["analyst","reviewer","unmapped"]},
+                "brief":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes."},
+                "return_immediately":{"type":"boolean","default":false,"description":"Ask for a task receipt as soon as the peer admits the brief."},
+                "workboard":{"type":"object","properties":{"issueKey":{"type":"string"},"afterRevision":{"type":"integer","minimum":1}},"required":["issueKey","afterRevision"],"additionalProperties":false}
+            },"required":["peer","brief"],"additionalProperties":false
+        })
+    );
+    for (n, request) in requests.iter().enumerate() {
+        for hidden in [
+            ROLE_BODY,
+            "UNMAPPED_HINT",
+            address,
+            token_env,
+            &reviewer,
+            &analyst,
+            "AGENT.md",
+        ] {
+            assert!(
+                !request.contains(hidden),
+                "provider request exposed {hidden}"
+            );
+        }
+        let mut schema = tool_schema(request);
+        let description = schema["function"]["parameters"]["properties"]["peer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("description");
+        assert_eq!(schema, legacy, "only the peer description may change");
+        let preference = "Optional operator preferences by task: review: reviewer.";
+        let roles = r#"Optional operator role descriptions by peer: {"analyst":"Analyze results.","reviewer":"Review evidence."}."#;
+        let disclaimer = "Choose an explicit peer alias; these hints do not grant permission or bypass approval.";
+        match n {
+            0 => assert_eq!(description, None),
+            1 => assert_eq!(
+                description,
+                Some(json!(format!("{preference} {disclaimer}")))
+            ),
+            2 => assert_eq!(description, Some(json!(format!("{roles} {disclaimer}")))),
+            3 => assert_eq!(
+                description,
+                Some(json!(format!("{preference} {roles} {disclaimer}")))
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_reject_invalid_operator_bindings() {
+    use soulsteads_harness::config::Config;
+    let d = definition_fixture_dir();
+    let provider = start(vec![]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    let config = d.path().join("coordinator.toml");
+    let peer = peer_config("reviewer", "127.0.0.1:47119", "ROLE_CONFIG_FIXTURE_TOKEN");
+    let pin = write_role(
+        d.path(),
+        "reviewer",
+        &role_document("reviewer", "Review evidence."),
+    );
+    let role = role_pin("reviewer", &pin);
+    let goal = "\n[goal]\nurl = 'http://127.0.0.1:47120'\nviewer_key_env = 'ROLE_GOAL_FIXTURE_TOKEN'\nproject = 'DEMO'\nepic = 'DEMO-1'\ncreated_at = 123\nworker = 'tester'\nindependent_reviewer = 'reviewer'\n";
+    setup.tools = &["a2a_send", "a2a_get_task"];
+    std::fs::write(&config, format!("{}{peer}{goal}", setup.toml())).unwrap();
+    Config::load(&config).expect("the independent reviewer config works without the role hint");
+
+    let mut too_many = String::new();
+    for index in 0..9 {
+        too_many.push_str(&role_pin(&format!("role_{index}"), &pin));
+    }
+    for (tools, tables, expected) in [
+        (&[][..], role.clone(), "requires a2a_send"),
+        (
+            &["a2a_send"][..],
+            role_pin("unconfigured", &pin),
+            "configured peer",
+        ),
+        (
+            &["a2a_send"][..],
+            format!("{role}path = '/alternate/AGENT.md'\n"),
+            "unknown field `path`",
+        ),
+        (
+            &["a2a_send"][..],
+            "[a2a_role_definitions.reviewer]\n".into(),
+            "missing field `sha256`",
+        ),
+        (
+            &["a2a_send"][..],
+            role_pin("reviewer", &"A".repeat(64)),
+            "64 lowercase ASCII hexadecimal characters",
+        ),
+        (
+            &["a2a_send"][..],
+            role_pin("reviewer", &"a".repeat(63)),
+            "64 lowercase ASCII hexadecimal characters",
+        ),
+        (&["a2a_send"][..], too_many, "configured peer"),
+        (
+            &["a2a_send", "a2a_get_task"][..],
+            format!("{role}{goal}"),
+            "independent_reviewer",
+        ),
+    ] {
+        setup.tools = tools;
+        std::fs::write(&config, format!("{}{peer}{tables}", setup.toml())).unwrap();
+        let err = Config::load(&config).expect_err("must reject the invalid role binding");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_refuse_mcp_before_startup() {
+    use soulsteads_harness::{config::Config, connect_mcp};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let path = dir.path().join("lead.toml");
+    let model = start(vec![]).await;
+    let mcp = start(vec![ok(text_body("not a valid MCP handshake"))]).await;
+    let workspace = dir.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let setup = format!("[agent]\nid = 'lead'\n[provider]\nbase_url = '{}'\nmodel = 'fixture'\n[grants]\nworkspace = '{}'\ntools = ['a2a_send']\n", model.url, workspace.display())
+        + &peer_config("reviewer", "127.0.0.1:1", "A2A_ROLE_MCP_FIXTURE_KEY");
+    let mcp_config = format!(
+        "\n[[mcp_servers]]\nname = 'fixture'\ntransport = 'http'\nurl = '{}/mcp'\n",
+        mcp.url
+    );
+    std::fs::write(&path, format!("{setup}{mcp_config}")).unwrap();
+    let baseline = Config::load(&path).unwrap();
+    assert!(connect_mcp(&baseline, &[], None, &CancellationToken::new())
+        .await
+        .is_err());
+    assert_eq!(
+        mcp.requests.lock().unwrap().len(),
+        1,
+        "baseline did not reach MCP"
+    );
+
+    let document = role_document("reviewer", "Select for code review.");
+    let pin = write_role(dir.path(), "reviewer", &document);
+    for digest in [pin, "0".repeat(64)] {
+        let opt_in = format!("{setup}{}", role_pin("reviewer", &digest));
+        std::fs::write(&path, format!("{opt_in}{mcp_config}")).unwrap();
+        let error = Config::load(&path)
+            .err()
+            .expect("operator MCP must be refused at configuration admission");
+        assert!(
+            error
+                .to_string()
+                .contains("A2A role definitions do not support MCP"),
+            "{error}"
+        );
+
+        std::fs::write(&path, opt_in).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let error = connect_mcp(
+            &loaded,
+            &baseline.config.mcp_servers,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("client MCP must be refused before startup");
+        assert!(
+            error
+                .to_string()
+                .contains("A2A role definitions do not support MCP"),
+            "{error}"
+        );
+    }
+    assert_eq!(mcp.requests.lock().unwrap().len(), 1);
+    assert!(model.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_require_exact_safe_v1_bytes_at_startup_and_each_turn() {
+    let d = definition_fixture_dir();
+    let provider = start(vec![ok(text_body("admitted"))]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.tools = &["a2a_send"];
+    let doc = role_document("reviewer", "Review evidence.");
+    let pin = write_role(d.path(), "reviewer", &doc);
+    let peer = peer_config("reviewer", "127.0.0.1:47119", "ROLE_SOURCE_FIXTURE_TOKEN");
+    for (document, configured_pin, expected) in [
+        (
+            doc.clone(),
+            "0".repeat(64),
+            "does not match the reviewed sha256",
+        ),
+        (
+            role_document("other", "Review evidence."),
+            String::new(),
+            "match its selected role directory",
+        ),
+        (
+            "---\nname: reviewer\ndescription: Legacy\n---\nBody.\n".into(),
+            String::new(),
+            "requires a versioned v1 Agent definition",
+        ),
+        (
+            role_document("reviewer", &"a".repeat(257)),
+            String::new(),
+            "at most 256 UTF-8 bytes",
+        ),
+    ] {
+        let actual = write_role(d.path(), "reviewer", &document);
+        let pin = if configured_pin.is_empty() {
+            &actual
+        } else {
+            &configured_pin
+        };
+        let role = role_pin("reviewer", pin);
+        let err = match start_definition_fixture(&setup, &format!("{peer}{role}")).await {
+            Ok(server) => {
+                server.srv.shutdown().await;
+                panic!("accepted an unreviewed or invalid role file");
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    write_role(d.path(), "reviewer", &doc);
+    let role = role_pin("reviewer", &pin);
+    let server = start_definition_fixture(&setup, &format!("{peer}{role}"))
+        .await
+        .unwrap();
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let first = send_text(&server, "control", None).await;
+    assert_eq!(first["status"]["state"], "TASK_STATE_COMPLETED", "{first}");
+    let context = first["contextId"].as_str().unwrap();
+    let journal = setup.session_path(context);
+    let before = std::fs::read(&journal).unwrap();
+
+    write_role(d.path(), "reviewer", &format!("{doc}Edited body only.\n"));
+    let mut followup = user_msg("try changed bytes");
+    followup["contextId"] = json!(context);
+    let (_, response) = server
+        .rpc("SendMessage", json!({"message": followup}))
+        .await;
+    server.srv.shutdown().await;
+    assert_eq!(reason(&response), "INTERNAL", "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "internal error: config_invalid"
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_metadata_only_reapproval_refuses_old_session() {
+    use tokio_util::sync::CancellationToken;
+    let d = definition_fixture_dir();
+    let provider = start(vec![ok(text_body("first")), ok(text_body("fresh"))]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.tools = &["a2a_send"];
+    let peer = peer_config("reviewer", "127.0.0.1:47119", "ROLE_RESUME_FIXTURE_TOKEN");
+    let doc = role_document("reviewer", "Review evidence.");
+    let old = write_role(d.path(), "reviewer", &doc);
+    let config = format!("{peer}{}", role_pin("reviewer", &old));
+    setup.extra_toml = &config;
+    let first = setup
+        .engine()
+        .0
+        .run(role_request(None), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(first.status, soulsteads_harness::RunStatus::Completed);
+    let path = setup.session_path(&first.session_id);
+    let before = std::fs::read(&path).unwrap();
+
+    // Change metadata that is NOT rendered, preserving both description and body.
+    let revised = doc.replace("type: Agent\n", "type: Agent\ntitle: Updated label\n");
+    let new = write_role(d.path(), "reviewer", &revised);
+    let config = format!("{peer}{}", role_pin("reviewer", &new));
+    setup.extra_toml = &config;
+    let (engine, _) = setup.engine();
+    let resumed = engine
+        .run(
+            role_request(Some(first.session_id)),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            resumed,
+            Err(soulsteads_harness::HarnessError::GrantsChanged { .. })
+        ),
+        "{resumed:?}"
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(
+        engine
+            .run(role_request(None), CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        soulsteads_harness::RunStatus::Completed
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a2a_role_definitions_reject_workspace_overlap_and_symlink_sources() {
+    use soulsteads_harness::{build_engine_with, events::NullSink, EngineOptions};
+    use std::sync::Arc;
+    let d = definition_fixture_dir();
+    let provider = start(vec![]).await;
+    let mut setup = Setup::new(d.path(), &provider.url);
+    setup.tools = &["a2a_send", "write_file"];
+    let peer = peer_config(
+        "reviewer",
+        "127.0.0.1:47119",
+        "ROLE_WORKSPACE_FIXTURE_TOKEN",
+    );
+    let doc = role_document("reviewer", "Review evidence.");
+    let pin = write_role(d.path(), "reviewer", &doc);
+    let config = format!("{peer}{}", role_pin("reviewer", &pin));
+    setup.extra_toml = &config;
+    let root = d.path().join("teammates");
+    let alias = d.path().join("workspace-alias");
+    std::os::unix::fs::symlink(root.join("reviewer"), &alias).unwrap();
+    let override_path = setup.workspace();
+    for (grant, effective) in [
+        (d.path(), &override_path),
+        (override_path.as_path(), &alias),
+    ] {
+        let toml = setup.toml().replace(
+            &format!("workspace = \"{}\"", override_path.display()),
+            &format!("workspace = \"{}\"", grant.display()),
+        );
+        let path = d.path().join("coordinator.toml");
+        std::fs::write(&path, toml).unwrap();
+        let loaded = soulsteads_harness::config::Config::load(&path).unwrap();
+        let err = build_engine_with(
+            &loaded,
+            &setup.home(),
+            Arc::new(NullSink),
+            EngineOptions {
+                workspace: Some(effective.clone()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("overlapping workspace must refuse the engine");
+        assert!(
+            err.to_string()
+                .contains("role definitions must be disjoint"),
+            "{err}"
+        );
+    }
+    let relocated = d.path().join("elsewhere");
+    std::fs::rename(&root, &relocated).unwrap();
+    std::os::unix::fs::symlink(&relocated, &root).unwrap();
+    let err = match start_definition_fixture(&setup, "").await {
+        Ok(server) => {
+            server.srv.shutdown().await;
+            panic!("symlink resolves to identical bytes but must be refused");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("without following symlinks"),
+        "{err}"
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_active_agent_definition_is_also_a_control_file_for_cli_edits_and_commands() {
+    let d = definition_fixture_dir();
+    let mut setup = Setup::new(d.path(), "http://127.0.0.1:9/v1");
+    setup.tools = &["edit_files", "run_command"];
+    let document = agent_definition("Review releases.");
+    let role = write_agent_definition(&setup, &document);
+    let extra = format!(
+        "{}\n[commands]\nsandbox = 'landlock'\nallow = [['true']]\nwritable = ['teammates/tester']\n",
+        definition_pin(&document),
+    );
+    setup.extra_toml = &extra;
+    let loaded = setup.loaded();
+    let edit = |root: &std::path::Path| {
+        soulsteads_harness::check_workspace_edit_authority(&loaded, &setup.home(), root)
+    };
+    edit(&setup.workspace()).unwrap();
+    let err = edit(role.parent().unwrap()).unwrap_err();
+    assert!(err.to_string().contains("control files"), "{err}");
+    let err =
+        soulsteads_harness::check_command_authority(&loaded, &setup.home(), None).unwrap_err();
+    assert!(err.to_string().contains("role definitions"), "{err}");
+}
+
+#[test]
+fn a2a_role_definitions_are_outside_extra_command_write_roots() {
+    let d = definition_fixture_dir();
+    let mut setup = Setup::new(d.path(), "http://127.0.0.1:9/v1");
+    setup.tools = &["a2a_send", "run_command"];
+    let peer = peer_config("reviewer", "127.0.0.1:47119", "ROLE_COMMAND_FIXTURE_TOKEN");
+    let pin = write_role(
+        d.path(),
+        "reviewer",
+        &role_document("reviewer", "Review evidence."),
+    );
+    let base = format!("{peer}\n[commands]\nsandbox = 'landlock'\nallow = [['true']]\nwritable = ['teammates/reviewer']\n");
+    setup.extra_toml = &base;
+    soulsteads_harness::check_command_authority(&setup.loaded(), &setup.home(), None).unwrap();
+
+    let with_role = format!("{base}{}", role_pin("reviewer", &pin));
+    setup.extra_toml = &with_role;
+    let err = soulsteads_harness::check_command_authority(&setup.loaded(), &setup.home(), None)
+        .expect_err("commands must not be granted a writable role root");
+    assert!(err.to_string().contains("A2A role definitions"), "{err}");
+}
+
+async fn start_definition_fixture(
+    s: &Setup<'_>,
+    definition_toml: &str,
+) -> Result<T, soulsteads_harness::HarnessError> {
+    let var = unique_var();
+    let token = format!("tok-{}-secret-value", uuid::Uuid::new_v4());
+    let toml = s.toml().replacen(
+        "\n[provider]",
+        "\ninstructions_files = ['operator.txt']\n[provider]",
+        1,
+    );
+    let path = s.dir.join("worker.toml");
+    std::fs::write(s.dir.join("operator.txt"), DEFINITION_OPERATOR_FILE).unwrap();
+    std::fs::write(
+        &path,
+        format!("{toml}{}{definition_toml}", a2a_toml(&var, "")),
+    )
+    .unwrap();
+    let loaded = soulsteads_harness::config::Config::load(&path)?;
+    std::env::set_var(&var, &token);
+    let srv = a2a::start(loaded, s.home()).await;
+    std::env::remove_var(&var);
+    let srv = srv?;
+    let base = format!("http://{}", srv.local_addr());
+    Ok(T {
+        srv,
+        base,
+        token,
+        http: reqwest::Client::new(),
+    })
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_appends_exact_reviewed_body_on_same_context_resume() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![ok(text_body("first")), ok(text_body("second"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    s.tools = &[];
+    let document = agent_definition("Private metadata, not model instructions");
+    write_agent_definition(&s, &document);
+    let t = start_definition_fixture(&s, &definition_pin(&document))
+        .await
+        .unwrap_or_else(|e| panic!("reviewed definition did not start the worker: {e}"));
+
+    let first = send_text(&t, "first turn", None).await;
+    assert_eq!(first["status"]["state"], "TASK_STATE_COMPLETED", "{first}");
+    let context = first["contextId"].as_str().unwrap();
+    let second = send_text(&t, "second turn", Some(context)).await;
+    assert_eq!(
+        second["status"]["state"], "TASK_STATE_COMPLETED",
+        "{second}"
+    );
+    assert_eq!(second["contextId"], context);
+    let expected = format!(
+        "{}\n\n{}\n\n{DEFINITION_OPERATOR_FILE}\n\n{DEFINITION_BODY}",
+        soulsteads_harness::instructions::BASE_PREAMBLE,
+        s.instructions,
+    );
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for wire in requests {
+        let req: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(req["model"], s.model);
+        assert!(req.get("tools").is_none(), "AGENT.md grants no tools");
+        let system: Vec<_> = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(system, [expected.as_str()]);
+    }
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_refuses_stale_digest_at_startup_and_on_turn() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![ok(text_body("first")), ok(text_body("unexpected"))]).await;
+    let s = Setup::new(d.path(), &fake.url);
+    let original = agent_definition("Reviewed");
+    let pin = definition_pin(&original);
+    write_agent_definition(&s, &original);
+    let t = start_definition_fixture(&s, &pin).await.unwrap();
+    let first = send_text(&t, "first turn", None).await;
+    assert_eq!(first["status"]["state"], "TASK_STATE_COMPLETED", "{first}");
+    let context = first["contextId"].as_str().unwrap();
+    let journal = s.session_path(context);
+    let before = std::fs::read(&journal).unwrap();
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+
+    write_agent_definition(&s, &original.replace("Report evidence.", "Changed body."));
+    let mut followup = user_msg("still a valid request");
+    followup["contextId"] = json!(context);
+    let (_, response) = t.rpc("SendMessage", json!({"message": followup})).await;
+    assert_eq!(reason(&response), "INTERNAL", "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "internal error: config_invalid"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+    t.srv.shutdown().await;
+
+    let err = match start_definition_fixture(&s, &pin).await {
+        Ok(t) => {
+            t.srv.shutdown().await;
+            panic!("worker started with a stale review digest");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("does not match the reviewed sha256"),
+        "{err}"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_rejects_invalid_pin_tables() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![]).await;
+    let s = Setup::new(d.path(), &fake.url);
+    let document = agent_definition("Reviewed");
+    write_agent_definition(&s, &document);
+    for (table, expected) in [
+        ("[agent.definition]\n".into(), "missing field `sha256`"),
+        (
+            format!("{}path = '/elsewhere'\n", definition_pin(&document)),
+            "unknown field `path`",
+        ),
+        (
+            format!("[agent.definition]\nsha256 = '{}'\n", "A".repeat(64)),
+            "64 lowercase ASCII hexadecimal characters",
+        ),
+        (
+            format!("[agent.definition]\nsha256 = '{}'\n", "g".repeat(64)),
+            "64 lowercase ASCII hexadecimal characters",
+        ),
+        (
+            format!("[agent.definition]\nsha256 = '{}'\n", "a".repeat(63)),
+            "64 lowercase ASCII hexadecimal characters",
+        ),
+    ] {
+        let err = match start_definition_fixture(&s, &table).await {
+            Ok(t) => {
+                t.srv.shutdown().await;
+                panic!("worker started with invalid pin table: {table}");
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected), "{table}: {err}");
+    }
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_rejects_non_v1_or_unsafe_sources_at_startup() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![]).await;
+    let s = Setup::new(d.path(), &fake.url);
+    let valid = agent_definition("Reviewed");
+    // Neither an ambient AGENT.md nor a role under the granted workspace is
+    // eligible. Even the correct document and digest cannot select them.
+    std::fs::write(d.path().join("AGENT.md"), &valid).unwrap();
+    let ws = s.workspace().join("teammates/tester");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("AGENT.md"), &valid).unwrap();
+    let role = d.path().join("teammates/tester");
+    let path = role.join("AGENT.md");
+    for (case, document, expected) in [
+        ("missing", valid.clone(), "regular single-link file"),
+        ("role symlink", valid.clone(), "regular single-link file"),
+        (
+            "legacy",
+            "---\nname: tester\ndescription: Legacy\n---\nInspect only.\n".into(),
+            "requires a versioned v1 Agent definition",
+        ),
+        (
+            "duplicate YAML key",
+            agent_definition("Reviewed\r\ndescription: Duplicate"),
+            "unique string keys",
+        ),
+        (
+            "wrong role",
+            valid.replace("name: tester", "name: alternate"),
+            "match its selected role directory",
+        ),
+        (
+            "oversize",
+            format!("{valid}{}", "x".repeat(16 * 1024)),
+            "exceeds 16 KiB",
+        ),
+        ("symlink", valid.clone(), "regular single-link file"),
+        ("hardlink", valid.clone(), "regular single-link file"),
+    ] {
+        match case {
+            "missing" => {}
+            "role symlink" => {
+                std::fs::create_dir_all(role.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&ws, &role).unwrap();
+            }
+            "symlink" => std::os::unix::fs::symlink(ws.join("AGENT.md"), &path).unwrap(),
+            "hardlink" => std::fs::hard_link(ws.join("AGENT.md"), &path).unwrap(),
+            _ => {
+                write_agent_definition(&s, &document);
+            }
+        }
+        let err = match start_definition_fixture(&s, &definition_pin(&document)).await {
+            Ok(t) => {
+                t.srv.shutdown().await;
+                panic!("worker accepted the {case} definition");
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected), "{case}: {err}");
+        match case {
+            "missing" => {}
+            "role symlink" => std::fs::remove_file(&role).unwrap(),
+            _ => std::fs::remove_file(&path).unwrap(),
+        }
+    }
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_metadata_only_reapproval_refuses_old_context() {
+    let d = definition_fixture_dir();
+    let fake = start(vec![ok(text_body("first")), ok(text_body("fresh"))]).await;
+    let s = Setup::new(d.path(), &fake.url);
+    let original = agent_definition("Reviewed metadata");
+    write_agent_definition(&s, &original);
+    let t = start_definition_fixture(&s, &definition_pin(&original))
+        .await
+        .unwrap();
+    let first = send_text(&t, "first turn", None).await;
+    assert_eq!(first["status"]["state"], "TASK_STATE_COMPLETED", "{first}");
+    let context = first["contextId"].as_str().unwrap();
+    let journal = s.session_path(context);
+    let before = std::fs::read(&journal).unwrap();
+    t.srv.shutdown().await;
+
+    let revised = agent_definition("Newly reviewed metadata");
+    write_agent_definition(&s, &revised);
+    let t = start_definition_fixture(&s, &definition_pin(&revised))
+        .await
+        .unwrap();
+    let mut followup = user_msg("try the old context");
+    followup["contextId"] = json!(context);
+    let (_, response) = t.rpc("SendMessage", json!({"message": followup})).await;
+    assert_eq!(reason(&response), "RUN_REFUSED", "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "the run was refused: instructions_changed"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
+
+    let fresh = send_text(&t, "fresh context", None).await;
+    assert_eq!(fresh["status"]["state"], "TASK_STATE_COMPLETED", "{fresh}");
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let first_req: Value = serde_json::from_str(&requests[0]).unwrap();
+    let fresh_req: Value = serde_json::from_str(&requests[1]).unwrap();
+    assert_eq!(first_req["messages"][0]["role"], "system");
+    assert_eq!(first_req["messages"][0], fresh_req["messages"][0]);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2a_agent_definition_unconfigured_keeps_legacy_system_identity() {
+    use soulsteads_harness::instructions::{sha256_hex, BASE_PREAMBLE};
+    let d = definition_fixture_dir();
+    let fake = start(vec![ok(text_body("first"))]).await;
+    let s = Setup::new(d.path(), &fake.url);
+    write_agent_definition(&s, &agent_definition("Must not be discovered"));
+    let t = start_definition_fixture(&s, "").await.unwrap();
+    let task = send_text(&t, "first turn", None).await;
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{task}");
+    let context = task["contextId"].as_str().unwrap();
+    let journal = std::fs::read_to_string(s.session_path(context)).unwrap();
+    let header: Value = serde_json::from_str(journal.lines().next().unwrap()).unwrap();
+    assert_eq!(header["kind"], "session_started");
+    let expected = format!(
+        "{BASE_PREAMBLE}\n\n{}\n\n{DEFINITION_OPERATOR_FILE}",
+        s.instructions
+    );
+    assert_eq!(header["system_sha256"], sha256_hex(expected.as_bytes()));
+    let req: Value = serde_json::from_str(&fake.requests.lock().unwrap()[0]).unwrap();
+    assert_eq!(
+        req["messages"][0],
+        json!({"role": "system", "content": expected})
+    );
+    t.srv.shutdown().await;
+}
+
 #[tokio::test]
 async fn task_requests_reject_duplicate_protojson_spellings() {
     let d = tempfile::tempdir().unwrap();
@@ -2263,7 +3111,7 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
     use std::{net::Ipv4Addr, sync::Arc};
     use tokio_util::sync::CancellationToken;
 
-    let d = tempfile::tempdir().unwrap();
+    let d = definition_fixture_dir();
     let peer = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -2304,11 +3152,41 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
     let server = tokio::spawn(async move { axum::serve(peer, app).await.unwrap() });
     let key = unique_var();
     std::env::set_var(&key, uuid::Uuid::new_v4().simple().to_string());
+    let pin = write_role(
+        d.path(),
+        "reviewer",
+        &role_document("reviewer", "Review evidence."),
+    );
     let peers = format!(
         "[a2a_peers.reviewer]\naddress = '{address}'\ntoken_env = '{key}'\n\
-         [a2a_peers.other]\naddress = '{address}'\ntoken_env = '{key}'\n"
+         [a2a_peers.other]\naddress = '{address}'\ntoken_env = '{key}'\n{}",
+        role_pin("reviewer", &pin)
     );
     let fake = start(vec![
+        ok(calls_body(&[(
+            "unapproved",
+            "a2a_send",
+            r#"{"peer":"reviewer","brief":"Must not be sent."}"#,
+        )])),
+        ok(text_body("Approval withheld.")),
+        ok(calls_body(&[
+            (
+                "alternate-role",
+                "a2a_send",
+                r#"{"peer":"reviewer","brief":"Must not be sent.","role":"other"}"#,
+            ),
+            (
+                "alternate-pin",
+                "a2a_send",
+                r#"{"peer":"reviewer","brief":"Must not be sent.","sha256":"operator pin"}"#,
+            ),
+            (
+                "alternate-transport",
+                "a2a_send",
+                r#"{"peer":"reviewer","brief":"Must not be sent.","address":"127.0.0.1:1"}"#,
+            ),
+        ])),
+        ok(text_body("Closed arguments.")),
         ok(calls_body(&[
             (
                 "send",
@@ -2358,8 +3236,7 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
     let mut setup = Setup::new(d.path(), &fake.url);
     setup.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
     setup.extra_toml = &peers;
-    let (mut engine, _) = setup.engine();
-    engine.approver = Arc::new(ApproveAll);
+    let (mut engine, approval_events) = setup.engine();
     let request = |session| RunRequest {
         task: "Use the configured review peer.".into(),
         session_id: session,
@@ -2367,6 +3244,31 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
         allow_instruction_change: false,
         allow_grants_change: false,
     };
+    assert_eq!(
+        engine
+            .run(request(None), CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no peer requests without approval"
+    );
+    engine.approver = Arc::new(ApproveAll);
+    assert_eq!(
+        engine
+            .run(request(None), CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "forged arguments cannot reach even the configured peer"
+    );
     let first = engine
         .run(request(None), CancellationToken::new())
         .await
@@ -2393,9 +3295,28 @@ async fn agent_task_reads_require_a_send_from_the_same_session_and_peer() {
         ["SendMessage", "GetTask", "GetTask"]
     );
     let provider_log = fake.requests.lock().unwrap();
-    assert_eq!(provider_log.len(), 6);
-    assert!(provider_log[1].contains("Fixture report."));
-    assert!(provider_log[3].contains("Fixture report."));
+    assert_eq!(provider_log.len(), 10);
+    assert!(provider_log[5].contains("Fixture report."));
+    assert!(provider_log[7].contains("Fixture report."));
+    let approval_denied: Vec<_> = approval_events
+        .events()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            soulsteads_harness::events::Event::ToolResult {
+                call_id, status, ..
+            } if status == "denied" => Some(call_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        approval_denied,
+        [
+            "unapproved",
+            "alternate-role",
+            "alternate-pin",
+            "alternate-transport"
+        ]
+    );
     for (sink, expected) in [
         (resume_events, ["other-peer-get", "other-peer-wait"]),
         (separate_events, ["other-session-get", "other-session-wait"]),
@@ -3155,11 +4076,17 @@ async fn native_a2a_send_follows_a_blocking_timeout_without_resending() {
     let provider = tokio::spawn(async move { axum::serve(provider, app).await.unwrap() });
     let key = unique_var();
     std::env::set_var(&key, &reviewer.token);
-    let peers = format!(
-        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{key}'\n",
-        reviewer.srv.local_addr()
+    let coordinator_dir = definition_fixture_dir();
+    let pin = write_role(
+        coordinator_dir.path(),
+        "reviewer",
+        &role_document("reviewer", "Review evidence."),
     );
-    let coordinator_dir = tempfile::tempdir().unwrap();
+    let peers = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{key}'\n{}",
+        reviewer.srv.local_addr(),
+        role_pin("reviewer", &pin)
+    );
     let mut coordinator = Setup::new(coordinator_dir.path(), &provider_url);
     coordinator.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
     coordinator.extra_toml = &peers;

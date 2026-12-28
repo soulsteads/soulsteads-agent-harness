@@ -21,6 +21,7 @@ pub struct OpenAiCompat {
     reasoning: Option<crate::reasoning::ReasoningPolicy>,
     extra: Option<serde_json::Map<String, Value>>,
     stream: bool,
+    workflow: bool,
     /// Declared by the operator (`provider.vision`), never probed.
     vision: bool,
 }
@@ -35,17 +36,46 @@ impl OpenAiCompat {
         cfg: &ProviderConfig,
         memory_enabled: bool,
     ) -> Result<Self, HarnessError> {
-        Self::build(cfg, memory_enabled, false)
+        Self::build(cfg, memory_enabled, false, false)
     }
 
     pub(crate) fn direct(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
-        Self::build(cfg, false, true)
+        Self::build(cfg, false, true, false)
+    }
+
+    pub(super) fn for_workflow(cfg: &ProviderConfig, durable: bool) -> Result<Self, HarnessError> {
+        if cfg.stream == Some(true) {
+            return Err(HarnessError::Unsupported(
+                "workflow steps require non-streaming Chat Completions".into(),
+            ));
+        }
+        if !durable {
+            return Self::build(cfg, false, false, true);
+        }
+        // A durable policy pins the actual request destination. Do not accept
+        // data the endpoint identity drops or a destination chosen by ambient proxies.
+        let url = reqwest::Url::parse(&cfg.resolve_base_url()?)
+            .map_err(|_| HarnessError::Config("invalid durable workflow provider URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(HarnessError::Config("durable workflow provider URL must be HTTP(S) without user info, query, or fragment".into()));
+        }
+        let mut exact = cfg.clone();
+        exact.base_url = Some(url.to_string());
+        exact.base_url_env = None;
+        Self::build(&exact, false, true, true)
     }
 
     fn build(
         cfg: &ProviderConfig,
         memory_enabled: bool,
         direct: bool,
+        workflow: bool,
     ) -> Result<Self, HarnessError> {
         if cfg.kind()? != ProviderKind::ChatCompletions {
             return Err(HarnessError::Unsupported(
@@ -65,10 +95,13 @@ impl OpenAiCompat {
         let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
             .redirect(reqwest::redirect::Policy::none());
-        let builder = if direct {
-            builder.no_proxy().retry(reqwest::retry::never())
-        } else if memory_enabled {
+        let builder = if direct || memory_enabled {
             builder.no_proxy()
+        } else {
+            builder
+        };
+        let builder = if direct || workflow {
+            builder.retry(reqwest::retry::never())
         } else {
             builder
         };
@@ -93,6 +126,7 @@ impl OpenAiCompat {
             reasoning: cfg.reasoning.clone(),
             extra,
             stream: cfg.stream.unwrap_or(false),
+            workflow,
             vision: cfg.vision.unwrap_or(false),
         })
     }
@@ -375,7 +409,7 @@ impl Provider for OpenAiCompat {
             resp,
             req.max_response_bytes,
             self.api_key.as_deref(),
-            parse_response,
+            |buf| parse_response_mode(buf, self.workflow),
         )
         .await
         .map(|r| self.scrub_ok(r))
@@ -1261,6 +1295,10 @@ fn withheld_response(
 }
 
 pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> {
+    parse_response_mode(buf, false)
+}
+
+fn parse_response_mode(buf: &[u8], workflow: bool) -> Result<ModelResponse, HarnessError> {
     let v: Value = serde_json::from_slice(buf).map_err(|e| {
         HarnessError::provider(
             "malformed_response",
@@ -1277,6 +1315,15 @@ pub(crate) fn parse_response(buf: &[u8]) -> Result<ModelResponse, HarnessError> 
         .ok_or_else(|| {
             HarnessError::provider("malformed_response", "missing choices[0].message")
         })?;
+    if workflow
+        && (msg.get("role").and_then(Value::as_str) != Some("assistant")
+            || msg.get("function_call").is_some_and(|call| !call.is_null()))
+    {
+        return Err(HarnessError::provider(
+            "malformed_response",
+            "workflow requires an ordinary assistant text reply",
+        ));
+    }
     let wire_usage = v.get("usage");
     let usage = Usage {
         details: wire_usage.map_or_else(Default::default, |u| {

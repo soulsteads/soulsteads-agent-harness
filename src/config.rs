@@ -71,6 +71,9 @@ pub struct Config {
     /// Hints are not grants or a dispatcher and never select an endpoint.
     #[serde(default)]
     pub a2a_preferences: std::collections::BTreeMap<String, String>,
+    /// Reviewed v1 Agent files used only as a2a_send peer-description hints.
+    #[serde(default)]
+    pub(crate) a2a_role_definitions: std::collections::BTreeMap<String, AgentDefinitionConfig>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
@@ -1217,6 +1220,31 @@ pub struct AgentConfig {
     /// Paths relative to the config file's directory.
     #[serde(default)]
     pub instructions_files: Vec<PathBuf>,
+    /// Opt-in pin for `teammates/<agent.id>/AGENT.md` next to this config.
+    #[serde(default)]
+    pub definition: Option<AgentDefinitionConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDefinitionConfig {
+    pub sha256: String,
+}
+
+impl AgentDefinitionConfig {
+    fn validate(&self, field: &str) -> Result<(), HarnessError> {
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(HarnessError::Config(format!(
+                "{field}.sha256 must be 64 lowercase ASCII hexadecimal characters"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1520,6 +1548,9 @@ impl Config {
                 "agent.id must be 1-64 chars of [a-z0-9_-]".into(),
             ));
         }
+        if let Some(definition) = &self.agent.definition {
+            definition.validate("agent.definition")?;
+        }
         self.provider.kind()?;
         if let Some(goal) = &self.goal {
             goal.validate()?;
@@ -1724,6 +1755,37 @@ impl Config {
         for peer in self.a2a_peers.values() {
             peer.validate()?;
         }
+        self.check_a2a_role_mcp(false)?;
+        if !self.a2a_role_definitions.is_empty() {
+            if !self.grants_a2a_send() {
+                return Err(HarnessError::Config(
+                    "a2a_role_definitions requires a2a_send in grants.tools".into(),
+                ));
+            }
+            if self
+                .goal
+                .as_ref()
+                .and_then(crate::goal::GoalConfig::independent_reviewer)
+                .is_some()
+            {
+                return Err(HarnessError::Config(
+                    "a2a_role_definitions is incompatible with goal.independent_reviewer".into(),
+                ));
+            }
+            if self.a2a_role_definitions.len() > self.a2a_peers.len()
+                || self
+                    .a2a_role_definitions
+                    .keys()
+                    .any(|alias| !self.a2a_peers.contains_key(alias))
+            {
+                return Err(HarnessError::Config(
+                    "a2a_role_definitions accepts only configured peer aliases (up to 8)".into(),
+                ));
+            }
+            for (alias, definition) in &self.a2a_role_definitions {
+                definition.validate(&format!("a2a_role_definitions.{alias}"))?;
+            }
+        }
         if !self.a2a_preferences.is_empty()
             && (!self.grants_a2a_send()
                 || self.a2a_preferences.len() > 8
@@ -1767,6 +1829,19 @@ impl Config {
         if let Some(h) = &self.hooks.before_stop {
             h.validate()?;
             h.validate_against(&self.grants, self.commands.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// The first role-selection profile uses native A2A only. Refuse an
+    /// MCP combination rather than starting a connector before role admission.
+    pub(crate) fn check_a2a_role_mcp(&self, additional_mcp: bool) -> Result<(), HarnessError> {
+        if !self.a2a_role_definitions.is_empty()
+            && (additional_mcp || !self.mcp_servers.is_empty() || !self.plugins.is_empty())
+        {
+            return Err(HarnessError::Config(
+                "A2A role definitions do not support MCP or plugins".into(),
+            ));
         }
         Ok(())
     }

@@ -64,6 +64,7 @@ tempfile = "3"
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 webpki-roots = "1"
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

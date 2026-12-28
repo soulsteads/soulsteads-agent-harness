@@ -24,6 +24,7 @@ pub mod image;
 pub mod instructions;
 pub mod interactive;
 pub mod journal;
+pub mod markdown_definitions;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod plugins;
@@ -169,6 +170,7 @@ pub async fn connect_mcp(
     workspace: Option<&Path>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<mcp::McpHost, HarnessError> {
+    loaded.config.check_a2a_role_mcp(!client.is_empty())?;
     if loaded.config.trusted_launch.is_some() {
         return Err(HarnessError::Config(
             "[trusted_launch] MCP connections are unavailable".into(),
@@ -264,6 +266,21 @@ pub fn build_engine_with(
     build_engine_from(loaded, home, sink, opts, provider)
 }
 
+pub(crate) fn build_workflow_engine(
+    loaded: &config::Loaded,
+    home: &Path,
+    durable: bool,
+) -> Result<Engine, HarnessError> {
+    let provider = provider::workflow_provider(&loaded.config.provider, durable)?;
+    build_engine_from(
+        loaded,
+        home,
+        Arc::new(events::NullSink),
+        EngineOptions::default(),
+        provider,
+    )
+}
+
 /// An engine for OFFLINE inspection (`context preview`): the same instructions,
 /// skills catalog, grants, policy and session store as [`build_engine_with`],
 /// but its provider is only the configured identity (kind, endpoint hash,
@@ -296,6 +313,7 @@ fn build_engine_from(
     provider: Arc<dyn provider::Provider>,
 ) -> Result<Engine, HarnessError> {
     let cfg = &loaded.config;
+    cfg.check_a2a_role_mcp(!opts.client_mcp.is_empty() || opts.mcp.is_some())?;
     if let Some(launch) = cfg.trusted_launch {
         launch.validate(cfg)?;
         if opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some() {
@@ -324,6 +342,29 @@ fn build_engine_from(
                 cfg.limits.max_write_bytes,
             )
             .map_err(|e| HarnessError::Config(format!("workspace: {e}")))?;
+            if let Some(role_root) = definition_root(loaded) {
+                let granted = cfg
+                    .grants
+                    .workspace
+                    .as_deref()
+                    .map(Path::canonicalize)
+                    .transpose()
+                    .map_err(|_| {
+                        HarnessError::Config(
+                            "cannot verify workspace for Markdown role definitions".into(),
+                        )
+                    })?;
+                // Compare the workspace actually bound to the tools, not a
+                // second resolution of the requested workspace path.
+                if std::iter::once(ws.root())
+                    .chain(granted.as_deref())
+                    .any(|workspace| workspace_overlaps_root(workspace, &role_root))
+                {
+                    return Err(HarnessError::Config(
+                        "Markdown role definitions must be disjoint from the granted and effective workspaces".into(),
+                    ));
+                }
+            }
             if cfg.grants_a2a_read() && workspace_overlaps_home(ws.root(), home) {
                 return Err(HarnessError::Config(
                     "A2A task reads require a workspace disjoint from the harness home".into(),
@@ -538,6 +579,20 @@ fn build_engine_from(
     if a2a_enabled {
         tool_names.extend(cfg.a2a_peers.iter().map(|(name, peer)| peer.identity(name)));
     }
+    let mut role_descriptions = std::collections::BTreeMap::new();
+    for (alias, definition) in &cfg.a2a_role_definitions {
+        // Open the original config-relative name, not a canonicalized path.
+        let description = markdown_definitions::load_agent_description(
+            &loaded.config_dir,
+            alias,
+            &definition.sha256,
+        )
+        .map_err(|err| HarnessError::Config(format!("a2a_role_definitions.{alias}: {err}")))?;
+        role_descriptions.insert(alias.clone(), description);
+        // Pin the whole document without touching the peer identity used for
+        // task receipts or giving SendTool anything other than descriptions.
+        tool_names.push(format!("a2a_role_definition:{alias}@{}", definition.sha256));
+    }
     if let Some(launch) = cfg.trusted_launch {
         tool_names.push(launch.identity());
     }
@@ -577,7 +632,7 @@ fn build_engine_from(
             .approval_mode(a2a::SEND_TOOL)
             .max(policy::ApprovalMode::Ask);
         policy.approval.insert(a2a::SEND_TOOL.into(), mode);
-        registry.register(Arc::new(a2a::SendTool::new(cfg)));
+        registry.register(Arc::new(a2a::SendTool::new(cfg, role_descriptions)));
     }
     if cfg.grants_a2a_get() {
         registry.register_a2a_read(a2a::TaskTool::new(cfg, false));
@@ -585,19 +640,28 @@ fn build_engine_from(
     if cfg.grants_a2a_wait() {
         registry.register_a2a_read(a2a::TaskTool::new(cfg, true));
     }
-    let mut system_pin_text = instructions::compose_system_prompt(&sources);
+    let mut system_prompt = instructions::compose_system_prompt(&sources);
     if let Some(goal) = cfg
         .goal
         .as_ref()
         .and_then(goal::GoalConfig::workboard)
         .filter(|goal| goal.delegate_group)
     {
-        system_pin_text.push_str(&format!(
+        system_prompt.push_str(&format!(
             "\n\n[Harness Workboard team] Use delegate_group once for two independent scoped contributions before submitting. Only issue_get and the exact assigned epic's submission and reviewed reopen are available. For issue_submit provide key, expected_revision, summary and evidence: []; Harness attaches both native receipt digests and hashes the configured files {}. After submitting, reply so Harness can wait for the independent Workboard reviewer. Correct the existing report after a verified rejection without another group. Do not review or close your own work.\n",
             serde_json::to_string(&goal.artifact_paths).expect("artifact paths serialize"),
         ));
     }
-    let mut system_prompt = system_pin_text.clone();
+    let system_pin_text = match &cfg.agent.definition {
+        // The verified, fixed-width hex digest precedes the remaining prompt
+        // bytes. The leading domain tag cannot prefix a legacy pin, which
+        // starts with the base preamble. This framing never reaches the model.
+        Some(definition) => format!(
+            "\0soulsteads-agent-definition-system-pin-v1\0{}\0{system_prompt}",
+            definition.sha256
+        ),
+        None => system_prompt.clone(),
+    };
     if let Some(set) = &skill_set {
         if !set.skills.is_empty() {
             system_prompt.push_str(&set.catalog());
@@ -711,8 +775,18 @@ fn protected_forms(p: &Path) -> Vec<PathBuf> {
     v
 }
 
+fn definition_root(loaded: &config::Loaded) -> Option<PathBuf> {
+    let cfg = &loaded.config;
+    (cfg.agent.definition.is_some() || !cfg.a2a_role_definitions.is_empty())
+        .then(|| loaded.config_dir.join(markdown_definitions::TEAMMATES_DIR))
+}
+
 fn workspace_overlaps_home(workspace: &Path, home: &Path) -> bool {
-    protected_forms(home)
+    workspace_overlaps_root(workspace, home)
+}
+
+fn workspace_overlaps_root(workspace: &Path, root: &Path) -> bool {
+    protected_forms(root)
         .iter()
         .any(|path| path.starts_with(workspace) || workspace.starts_with(path))
 }
@@ -761,6 +835,7 @@ fn check_read_batch_authority(
                 .map(|p| loaded.config_dir.join(p)),
         );
     if overlaps
+        || definition_root(loaded).is_some_and(|root| workspace_overlaps_root(workspace, &root))
         || config_files
             .flat_map(|path| protected_forms(&path))
             .any(|path| path.starts_with(workspace))
@@ -776,7 +851,8 @@ fn check_read_batch_authority(
 /// Q1 guard. When `run_command` is granted, nothing a command may write (the
 /// effective workspace, and for `landlock` the `[commands].writable` roots)
 /// may cover the harness's own controlling state:
-/// * directories `--home` (journals, locks) and every `[skills].roots` entry:
+/// * directories `--home` (journals, locks), every `[skills].roots` entry, and
+///   the `teammates` root for pinned worker or peer definitions:
 ///   refused if one contains the other in either direction;
 /// * files: the config file, `[agent].instructions_files` and MCP `ca_file`s:
 ///   refused if inside a writable root.
@@ -824,6 +900,10 @@ pub fn check_command_authority(
         .collect();
     for r in &skill_roots {
         dirs.push((format!("skills root {}", r.display()), r));
+    }
+    let role_root = definition_root(loaded);
+    if let Some(root) = &role_root {
+        dirs.push(("agent and A2A role definitions".into(), root));
     }
     let mut files: Vec<(String, PathBuf)> =
         vec![("the config file".into(), loaded.config_file.clone())];

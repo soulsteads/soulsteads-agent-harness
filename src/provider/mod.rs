@@ -30,6 +30,13 @@ pub(crate) fn from_config(
     }
 }
 
+pub(crate) fn workflow_provider(
+    cfg: &ProviderConfig,
+    durable: bool,
+) -> Result<Arc<dyn Provider>, HarnessError> {
+    Ok(Arc::new(OpenAiCompat::for_workflow(cfg, durable)?))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
     pub id: String,

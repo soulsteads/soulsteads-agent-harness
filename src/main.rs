@@ -250,6 +250,97 @@ enum WorkspaceEditCmd {
 }
 
 #[derive(Subcommand)]
+enum TeammatesCmd {
+    /// Preview metadata for one AGENT.md; never loads or runs the teammate.
+    Inspect {
+        /// Explicit directory containing teammate role directories.
+        #[arg(long)]
+        root: PathBuf,
+        /// Exact role directory name (1–64 ASCII a-z, 0-9, _ or -).
+        #[arg(allow_hyphen_values = true)]
+        role: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkflowsCmd {
+    /// Check one linear v1 route and report its gates and exact file hashes.
+    Inspect {
+        /// Explicit workflow directory containing WORKFLOW.md.
+        #[arg(long)]
+        root: PathBuf,
+        /// Recognize this gate ID for static checks only (repeat as needed).
+        #[arg(long, value_name = "ID", allow_hyphen_values = true, num_args = 1)]
+        known_gate: Vec<String>,
+    },
+    /// Run 1 to 32 pinned, tool-less steps with reply or local artifact checks.
+    Run {
+        #[command(flatten)]
+        inputs: WorkflowInputs,
+        /// Opt into a durable run using a new canonical UUIDv4.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Return after N verified steps; requires a durable run.
+        #[arg(long, requires = "run_id")]
+        stop_after: Option<usize>,
+    },
+    /// Continue an existing durable run, without retrying an unresolved step.
+    Resume {
+        #[command(flatten)]
+        inputs: WorkflowInputs,
+        #[arg(long)]
+        run_id: String,
+        /// Return after N further verified steps.
+        #[arg(long)]
+        stop_after: Option<usize>,
+    },
+    /// Inspect a durable run without loading config or changing state.
+    Status {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        run_id: String,
+    },
+}
+
+#[derive(clap::Args)]
+struct WorkflowInputs {
+    /// Explicit workflow directory containing WORKFLOW.md.
+    #[arg(long)]
+    root: PathBuf,
+    /// Reviewed route_sha256 from workflows inspect.
+    #[arg(long)]
+    route_sha256: String,
+    /// Bind an exact reply to a required gate (repeat for each gate).
+    #[arg(
+        long,
+        value_name = "GATE=LITERAL",
+        num_args = 1,
+        allow_hyphen_values = true
+    )]
+    expect: Vec<String>,
+    /// Bind an exact reply encoded as a JSON string, including escaped newlines.
+    #[arg(
+        long,
+        value_name = "GATE=JSON_STRING",
+        num_args = 1,
+        allow_hyphen_values = true
+    )]
+    expect_json: Vec<String>,
+    /// Explicit directory containing all artifacts used by this run.
+    #[arg(long)]
+    artifact_root: Option<PathBuf>,
+    /// Bind a gate to an artifact's relative path and reviewed SHA-256.
+    #[arg(
+        long,
+        value_name = "GATE=PATH=SHA256",
+        num_args = 1,
+        allow_hyphen_values = true
+    )]
+    expect_artifact: Vec<String>,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Review exact replacements across existing workspace files.
     WorkspaceEdit {
@@ -260,6 +351,16 @@ enum Cmd {
     Settings {
         #[command(subcommand)]
         cmd: settings_storage::Command,
+    },
+    /// Inspect explicitly selected local teammate definitions offline.
+    Teammates {
+        #[command(subcommand)]
+        cmd: TeammatesCmd,
+    },
+    /// Inspect local workflow routes or run a pinned linear workflow.
+    Workflows {
+        #[command(subcommand)]
+        cmd: WorkflowsCmd,
     },
     /// Checkpoint explicitly selected local file contents, or preview a restore.
     WorkspaceCheckpoint {
@@ -903,20 +1004,19 @@ fn print_observation(result: Result<observation::Page, HarnessError>) -> ExitCod
 const INLINE_STDIN_POLL: Duration = Duration::from_millis(100);
 const INLINE_STDIN_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Register both termination sources before accepting bytes or starting a peer.
-/// Construction of the Unix streams performs registration synchronously; an
-/// unavailable handler is a refusal rather than an uninterruptible upload.
-fn inline_upload_cancel_token() -> Result<CancellationToken, HarnessError> {
+/// Register both termination sources before starting work. An unavailable
+/// handler is a refusal rather than an uninterruptible foreground operation.
+fn cli_cancel_token(command: &str) -> Result<CancellationToken, HarnessError> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| {
         HarnessError::Config(format!(
-            "mcp-upload cannot register SIGINT handling: {error}"
+            "{command} cannot register SIGINT handling: {error}"
         ))
     })?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|error| {
         HarnessError::Config(format!(
-            "mcp-upload cannot register SIGTERM handling: {error}"
+            "{command} cannot register SIGTERM handling: {error}"
         ))
     })?;
     let cancel = CancellationToken::new();
@@ -1067,6 +1167,120 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if let Cmd::Teammates {
+        cmd: TeammatesCmd::Inspect { root, role },
+    } = &cli.cmd
+    {
+        return match soulsteads_harness::markdown_definitions::inspect_teammate(root, role) {
+            Ok(inspection) => {
+                println!("{}", json!(inspection));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("teammate inspection refused: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Cmd::Workflows {
+        cmd: WorkflowsCmd::Inspect { root, known_gate },
+    } = &cli.cmd
+    {
+        return match soulsteads_harness::markdown_definitions::inspect_workflow(root, known_gate) {
+            Ok(inspection) => {
+                println!("{}", json!(inspection));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("workflow inspection refused: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Cmd::Workflows { cmd } = &cli.cmd {
+        use soulsteads_harness::markdown_definitions::{
+            run_durable_workflow, run_workflow_with_gates, workflow_status, DurableWorkflow,
+            WorkflowGates,
+        };
+        let (inputs, durable) = match cmd {
+            WorkflowsCmd::Status { agent, run_id } => {
+                return match workflow_status(&home, agent, run_id) {
+                    Ok(report) => {
+                        println!("{}", json!(report));
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => fail(&error, true),
+                }
+            }
+            WorkflowsCmd::Run {
+                inputs,
+                run_id,
+                stop_after,
+            } => (
+                inputs,
+                run_id.as_deref().map(|id| DurableWorkflow {
+                    run_id: id,
+                    resume: false,
+                    stop_after: *stop_after,
+                }),
+            ),
+            WorkflowsCmd::Resume {
+                inputs,
+                run_id,
+                stop_after,
+            } => (
+                inputs,
+                Some(DurableWorkflow {
+                    run_id,
+                    resume: true,
+                    stop_after: *stop_after,
+                }),
+            ),
+            WorkflowsCmd::Inspect { .. } => unreachable!("handled before loading home"),
+        };
+        let cancel = match cli_cancel_token("workflows") {
+            Ok(cancel) => cancel,
+            Err(error) => return fail(&error, true),
+        };
+        let gates = WorkflowGates {
+            replies: &inputs.expect,
+            json_replies: &inputs.expect_json,
+            artifact_root: inputs.artifact_root.as_deref(),
+            artifacts: &inputs.expect_artifact,
+        };
+        let report = match durable {
+            None => {
+                run_workflow_with_gates(
+                    &inputs.root,
+                    &inputs.route_sha256,
+                    gates,
+                    cli.config.as_deref(),
+                    &home,
+                    cancel,
+                )
+                .await
+            }
+            Some(options) => {
+                run_durable_workflow(
+                    &inputs.root,
+                    &inputs.route_sha256,
+                    gates,
+                    cli.config.as_deref(),
+                    &home,
+                    cancel,
+                    options,
+                )
+                .await
+            }
+        };
+        let code = if report.completed() || report.accepted_checkpoint() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+        println!("{}", json!(report));
+        return code;
     }
     if let Cmd::Plugin { cmd } = &cli.cmd {
         use soulsteads_harness::plugins;
@@ -1330,6 +1544,8 @@ async fn main() -> ExitCode {
     match cli.cmd {
         Cmd::WorkspaceEdit { cmd } => execute_workspace_edit(&loaded, &home, cmd).await,
         Cmd::Settings { .. }
+        | Cmd::Teammates { .. }
+        | Cmd::Workflows { .. }
         | Cmd::Plugin { .. }
         | Cmd::WorkspaceCheckpoint { .. }
         | Cmd::McpOauthQualify { .. } => {
@@ -1382,7 +1598,7 @@ async fn main() -> ExitCode {
             // Install both handlers before touching stdin. `read_inline_stdin`
             // owns only fd 0, polls with a finite deadline, and can observe the
             // cancellation token without changing global descriptor flags.
-            let cancel = match inline_upload_cancel_token() {
+            let cancel = match cli_cancel_token("mcp-upload") {
                 Ok(cancel) => cancel,
                 Err(error) => return fail(&error, true),
             };
