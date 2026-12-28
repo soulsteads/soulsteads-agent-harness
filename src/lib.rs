@@ -731,6 +731,7 @@ fn build_engine_from(
         registry,
         policy,
         store: journal::SessionStore::new(home, &cfg.agent.id)
+            .with_local_project(ws_path.as_deref())
             .with_single_link(cfg.grants_commands() || cfg.grants_a2a_read()),
         system_prompt,
         system_pin_text,

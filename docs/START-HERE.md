@@ -164,8 +164,9 @@ Page Down move through it even in a narrow terminal.
 
 ### Find and switch terminal sessions
 
-Press F6 or enter `/sessions` to browse recent journals for the current
-agent. Type a few words from the first prompt, model, or session ID to
+Press F6 or enter `/sessions` to browse recent conversations in this agent’s
+current project. Type a few words from the title, first prompt, model,
+project path or session ID to
 filter the list. Use the arrow keys and Enter to open, or Esc to return
 to your draft. Use `/resume SESSION_ID` to open a journal directly and
 `/new` to start a fresh chat with the current profile.
@@ -175,8 +176,39 @@ saved model or endpoint differs from the active profile, Harness keeps your
 draft in the composer. Press F7 to review a compatible profile for that
 session. The next turn still checks the saved workspace and grants.
 Changing chats clears pending input and acknowledgements from the previous
-conversation. The picker shows up to 64 recent journals. The `sessions` CLI
-command lists IDs outside the picker.
+conversation. The picker shows up to 64 recent journals. Use `/sessions all`
+to include other projects under the same agent and data home. This includes
+older conversations with no project recorded. To continue or change a
+conversation from another project, reopen its original configuration and
+workspace.
+
+Use `/rename New title` to change the current conversation’s title.
+`/parent` opens the original conversation of a fork. `/branches` lists direct
+forks of the open conversation. `/archive` hides the open conversation from
+the default terminal and ACP lists. It stays open and accessible by ID.
+Open it from `/sessions archived` or `/branches archived`, then use
+`/restore` to list it again. Archive preserves the journal and workspace.
+Inspection and management make no model requests.
+
+The CLI offers the same operations. Add `--workspace /absolute/subdirectory`
+when the session used a narrower workspace.
+
+```sh
+soulsteads-harness sessions list
+soulsteads-harness sessions list --all-projects
+soulsteads-harness sessions list --branches-of SESSION_ID
+soulsteads-harness sessions rename SESSION_ID 'New title'
+soulsteads-harness sessions archive SESSION_ID
+soulsteads-harness sessions list --archived
+soulsteads-harness sessions restore SESSION_ID
+```
+
+The original `sessions` command still lists agent-wide IDs, including
+archived sessions. `sessions list` includes titles, using a first-prompt
+excerpt when needed. A `limited` result indicates the recent inventory
+reached a directory, journal, size or result limit. A tool-free chat can
+record its configured project without receiving a file grant. Conversations
+without a configured project stay in the unscoped inventory.
 
 ### Choose a saved model
 

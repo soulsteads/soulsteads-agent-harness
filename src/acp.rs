@@ -1302,7 +1302,10 @@ impl Shared {
                     continue;
                 }
             };
-            if !state.grants_recorded || state.torn_tail.is_some() {
+            if !state.grants_recorded
+                || state.torn_tail.is_some()
+                || !matches!(store.archived(sid), Ok(false))
+            {
                 continue;
             }
             let Some(recorded) = state.acp_workspace() else {

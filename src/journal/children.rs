@@ -212,6 +212,7 @@ pub fn steering_target(
         dir: child_home.join("agents").join(child_agent).join("sessions"),
         agent_id: child_agent.clone(),
         single_link: true,
+        local_project: None,
     };
     let child_path = destination.path(child_session)?;
     let child = snapshot(&root, &child_path, child_agent, child_session)?;

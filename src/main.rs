@@ -1,6 +1,7 @@
 mod goal_follow;
 mod operator_goal;
 mod operator_watch;
+mod session_catalog;
 #[cfg(target_os = "linux")]
 mod supervised_goal;
 mod worker_cli;
@@ -593,8 +594,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: worker_cli::Command,
     },
-    /// List this agent's sessions.
-    Sessions,
+    /// List this agent's session IDs or manage local project conversations.
+    Sessions {
+        /// Narrow the configured project for a management command.
+        #[arg(long, global = true)]
+        workspace: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: Option<session_catalog::Command>,
+    },
     /// Summarise one session journal (stable JSON on stdout). Read-only.
     Show {
         session: String,
@@ -1515,7 +1522,7 @@ async fn main() -> ExitCode {
             &cli.cmd,
             Cmd::Run { .. }
                 | Cmd::Chat { .. }
-                | Cmd::Sessions
+                | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
         )
@@ -1532,7 +1539,7 @@ async fn main() -> ExitCode {
         && !matches!(
             &cli.cmd,
             Cmd::Run { .. }
-                | Cmd::Sessions
+                | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
                 | Cmd::ObserveConsumer { .. }
@@ -2052,14 +2059,10 @@ async fn main() -> ExitCode {
             server.shutdown().await;
             ExitCode::SUCCESS
         }
-        Cmd::Sessions => {
-            let store = SessionStore::new(&home, &loaded.config.agent.id);
-            match store.list() {
-                Ok(ids) => {
-                    println!(
-                        "{}",
-                        json!({"agent_id": loaded.config.agent.id, "sessions": ids})
-                    );
+        Cmd::Sessions { workspace, cmd } => {
+            match session_catalog::cli(&loaded, &home, workspace.as_deref(), cmd) {
+                Ok(value) => {
+                    println!("{value}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
@@ -3266,7 +3269,10 @@ const CHAT_HELP: &str = r"Chat commands
   /storage              Review terminal preferences storage (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
-  /sessions             Browse saved sessions (TUI only)
+  /sessions [all] [archived]   Browse project conversations (TUI only)
+  /rename <title>         Give the current conversation a title (TUI only)
+  /archive · /restore     Hide or return the current conversation (TUI only)
+  /parent · /branches     Navigate conversation forks (TUI only)
   /timeline             Fork from a completed turn (TUI only)
   /resume <session>     Open a saved session (TUI only)
   /new                  Start a fresh chat with the current profile (TUI only)
@@ -3305,7 +3311,17 @@ fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
 fn is_session_navigation(command: &str) -> bool {
     matches!(
         command,
-        "/sessions" | "/resume" | "/new" | "/timeline" | "/fork" | "\0fork"
+        "/sessions"
+            | "/resume"
+            | "/new"
+            | "/timeline"
+            | "/fork"
+            | "\0fork"
+            | "/rename"
+            | "/archive"
+            | "/restore"
+            | "/parent"
+            | "/branches"
     )
 }
 
@@ -3368,20 +3384,61 @@ async fn navigate_chat(
         }
         return false;
     }
-    if command == "/sessions" {
-        if !arguments.is_empty() {
-            ui.notice("usage: /sessions".into());
-            return false;
-        }
+    if matches!(
+        command,
+        "/sessions" | "/rename" | "/archive" | "/restore" | "/branches"
+    ) {
+        let result = session_catalog::chat_command(command, arguments, session.as_deref());
+        let cmd = match result {
+            Ok(cmd) => cmd,
+            Err(usage) => {
+                ui.notice(usage.into());
+                return false;
+            }
+        };
+        let project = match session_catalog::project(loaded, selection.workspace.as_deref()) {
+            Ok(path) => path,
+            Err(error) => {
+                ui.notice(format!("Could not open project: {error}"));
+                return false;
+            }
+        };
         let store = store.clone();
-        match tokio::task::spawn_blocking(move || store.recent_sessions()).await {
-            Ok(Ok(recent)) => ui.show_sessions(recent, session.as_deref()),
-            Ok(Err(error)) => ui.notice(format!("Could not list saved sessions: {error}")),
-            Err(_) => ui.notice("The saved session listing was interrupted.".into()),
+        match tokio::task::spawn_blocking(move || cmd.run(&store, project.as_deref())).await {
+            Ok(Ok(session_catalog::ResultView::Catalog(recent))) => {
+                ui.show_sessions(recent, session.as_deref())
+            }
+            Ok(Ok(session_catalog::ResultView::Changed { id, action })) => {
+                ui.notice(format!("{action} session {id}"))
+            }
+            Ok(Err(error)) => ui.notice(format!("Could not manage session: {error}")),
+            Err(_) => ui.notice("Session operation interrupted.".into()),
         }
         return false;
     }
     let next = match command {
+        "/parent" => {
+            let Some(current) = session.clone().filter(|_| arguments.is_empty()) else {
+                ui.notice("Use /parent in an open fork.".into());
+                return false;
+            };
+            let parent = (|| {
+                let project = session_catalog::project(loaded, selection.workspace.as_deref())?;
+                let child = store.project_session(&current, project.as_deref())?;
+                let origin = child.forked_from.ok_or_else(|| {
+                    HarnessError::SessionInvalid("this session has no parent conversation".into())
+                })?;
+                store.project_session(&origin.parent_session_id, project.as_deref())?;
+                Ok::<_, HarnessError>(origin.parent_session_id)
+            })();
+            match parent {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    ui.notice(format!("Could not open parent: {error}"));
+                    return false;
+                }
+            }
+        }
         "/resume" if soulsteads_harness::journal::valid_session_id(arguments) => {
             if session.as_deref() == Some(arguments) {
                 ui.notice("This session is already open.".into());

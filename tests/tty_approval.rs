@@ -2147,3 +2147,57 @@ async fn tui_timeline_forks_only_the_reviewed_turn_and_never_replays_work() {
         assert!(!request.contains("Opal"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_manages_project_sessions_without_a_provider_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Maple answer"))]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &[];
+    let cfg = setup.config_path();
+    let home = setup.home();
+    let (id, journal) = seed_tui_session(&cfg, &home, b"Maple prompt\n/exit\n");
+    let original = std::fs::read(&journal).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for_rendered("Maple answer", 10));
+    pty.type_bytes(b"/rename Maple parent\r");
+    assert!(pty.wait_for_rendered("Renamed session", 5));
+    pty.type_bytes(b"/timeline\r");
+    assert!(pty.wait_for_rendered("Recent completed turns", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("y forks", 5));
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("Opened fork", 5));
+    pty.type_bytes(b"/rename Maple branch\r");
+    assert!(pty.wait_for_rendered("Renamed session", 5));
+    pty.type_bytes(b"/parent\r");
+    assert!(pty.wait_for_rendered("Maple answer", 5));
+    pty.type_bytes(b"/branches\r");
+    assert!(pty.wait_for_rendered("Maple branch", 5));
+    assert!(!pty.rendered_text().contains("Maple parent"));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Opened saved session", 5));
+    pty.type_bytes(b"/archive\r");
+    assert!(pty.wait_for_rendered("Archived session", 5));
+    pty.type_bytes(b"/sessions\r");
+    assert!(pty.wait_for_rendered("Maple parent", 5));
+    assert!(!pty.rendered_text().contains("Maple branch"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/sessions archived\r");
+    assert!(pty.wait_for_rendered("Archived · Maple branch", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/restore\r");
+    assert!(pty.wait_for_rendered("Restored session", 5));
+    pty.type_bytes(b"/sessions\r");
+    assert!(pty.wait_for_rendered("Maple branch", 5));
+    assert!(pty.rendered_text().contains("Maple parent"));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}

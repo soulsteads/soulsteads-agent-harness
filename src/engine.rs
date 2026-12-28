@@ -1189,6 +1189,7 @@ impl Engine {
         ),
         HarnessError,
     > {
+        self.store.check_local_project(st)?;
         let system_sha = sha256_hex(self.system_pin_text.as_bytes());
         let endpoint = self.provider.endpoint_id();
         let provider_kind = self.provider.capabilities().provider;

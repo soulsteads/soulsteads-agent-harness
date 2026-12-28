@@ -294,7 +294,13 @@ impl SessionStore {
                 .into_iter()
                 .map(|message| Record::ForkContext { message }),
         );
-        self.create_with_records(child, identity, &initial, source.whole.acp_cwd.as_deref())?;
+        self.create_with_records(
+            child,
+            identity,
+            &initial,
+            source.whole.acp_cwd.as_deref(),
+            source.whole.local_project.as_deref(),
+        )?;
         Ok(lineage)
     }
 }

@@ -26,7 +26,7 @@ pub(super) struct Picker {
     selected: usize,
     page_size: usize,
     current: Option<String>,
-    limited: bool,
+    heading: &'static str,
     mode: Mode,
     review: bool,
 }
@@ -60,6 +60,19 @@ impl Picker {
                         false,
                     );
                     let model = safe(&session.model, 120, false);
+                    let project = safe(
+                        session.project.as_deref().unwrap_or("No project"),
+                        240,
+                        false,
+                    );
+                    let lineage = session
+                        .parent
+                        .as_deref()
+                        .map(|parent| format!(" · fork of {}", safe(parent, 64, false)))
+                        .unwrap_or_default();
+                    let archived = if session.archived { "Archived · " } else { "" };
+                    let title = format!("{archived}{title}");
+                    let model = format!("{model} · {project}{lineage}");
                     let searchable = format!("{} {title} {model}", session.id).to_lowercase();
                     Entry {
                         id: session.id,
@@ -76,7 +89,20 @@ impl Picker {
             selected: 0,
             page_size: 0,
             current: current.map(str::to_owned),
-            limited: recent.limited,
+            heading: match (
+                recent.branches,
+                recent.archived,
+                recent.all_projects,
+                recent.limited,
+            ) {
+                (true, true, _, _) => " Archived forks ",
+                (true, false, _, _) => " Conversation forks ",
+                (_, true, true, _) => " Archived sessions · all projects ",
+                (_, true, false, _) => " Archived sessions ",
+                (_, _, true, _) => " Saved sessions · all projects ",
+                (_, _, _, true) => " Recent sessions ",
+                _ => " Saved sessions ",
+            },
             mode: Mode::Sessions,
             review: false,
         }
@@ -105,7 +131,7 @@ impl Picker {
                 .iter()
                 .position(|choice| choice.active)
                 .map(|index| (index + 1).to_string()),
-            limited: false,
+            heading: " Saved model profiles ",
             mode: Mode::Profiles,
             review: false,
         }
@@ -133,7 +159,7 @@ impl Picker {
             selected: 0,
             page_size: 0,
             current: None,
-            limited: false,
+            heading: " Recent completed turns ",
             mode: Mode::Timeline,
             review: false,
         }
@@ -336,16 +362,10 @@ impl Picker {
                 lines.push(styled(detail, MUTED));
             }
         }
-        let title = if self.mode == Mode::Timeline {
-            " Recent completed turns "
-        } else if self.mode == Mode::Profiles {
-            " Saved model profiles "
-        } else if self.limited {
-            " Recent sessions "
-        } else {
-            " Saved sessions "
-        };
-        frame.render_widget(Paragraph::new(lines).block(block(title, EDGE)), items);
+        frame.render_widget(
+            Paragraph::new(lines).block(block(self.heading, EDGE)),
+            items,
+        );
         let shortcuts = if self.mode != Mode::Sessions {
             " ↑↓ · Enter review · Esc back"
         } else if compact {

@@ -1642,6 +1642,20 @@ async fn no_tool_acp_sessions_keep_their_cwd_without_granting_workspace_access()
                     assert_eq!(row.title.as_deref(), Some(title));
                 }
             }
+            use soulsteads_harness::journal::{catalog::Change, SessionStore};
+            let store = SessionStore::new(&setup.home(), setup.agent);
+            store
+                .change_session(&parent, Some(&cwd), Change::Archive)
+                .unwrap();
+            let active = client
+                .send_request(s::ListSessionsRequest::new().cwd(cwd.clone()))
+                .block_task()
+                .await?;
+            assert_eq!(active.sessions.len(), 1);
+            assert_eq!(active.sessions[0].session_id.0.as_ref(), child.as_str());
+            store
+                .change_session(&parent, Some(&cwd), Change::Restore)
+                .unwrap();
             let listing = client
                 .send_request(s::ListSessionsRequest::new().cwd(nested.clone()))
                 .block_task()

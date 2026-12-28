@@ -19,6 +19,7 @@
 //! record is corruption. The journal is left untouched and the session refused.
 
 pub mod cancel_control;
+pub mod catalog;
 pub mod children;
 pub mod compaction;
 pub mod consumer;
@@ -335,6 +336,9 @@ pub enum Record {
         /// ACP project association when there is no workspace grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_cwd: Option<String>,
+        /// Local project for a tool-free CLI chat. Never a workspace grant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_project: Option<String>,
         /// Sorted granted tool names. Absent in journals written before M2.
         #[serde(default)]
         tools: Option<Vec<String>>,
@@ -614,6 +618,7 @@ pub struct SessionState {
     pub grants_tools: Vec<String>,
     /// The ACP cwd is advisory metadata and confers no workspace grant.
     pub(crate) acp_cwd: Option<String>,
+    pub(crate) local_project: Option<String>,
     pub messages: Vec<Message>,
     pub open_run: Option<String>,
     /// Attempts with no recorded result: effect unknown.
@@ -657,6 +662,7 @@ impl SessionState {
         if self
             .acp_cwd
             .as_deref()
+            .or(self.local_project.as_deref())
             .is_some_and(|saved| Path::new(saved) != cwd)
         {
             return Err(HarnessError::SessionInvalid(
@@ -681,6 +687,7 @@ pub struct SessionStore {
     /// QB1: with `run_command` granted, a journal is only read, repaired or
     /// appended to when the descriptor used has exactly one link.
     single_link: bool,
+    local_project: Option<String>,
 }
 
 /// Small read-only preview for the local session picker.
@@ -689,11 +696,17 @@ pub struct RecentSession {
     pub model: String,
     pub title: Option<String>,
     pub modified: std::time::SystemTime,
+    pub project: Option<String>,
+    pub parent: Option<String>,
+    pub archived: bool,
 }
 
 pub struct RecentSessions {
     pub sessions: Vec<RecentSession>,
     pub limited: bool,
+    pub archived: bool,
+    pub branches: bool,
+    pub all_projects: bool,
 }
 
 pub fn valid_session_id(id: &str) -> bool {
@@ -709,6 +722,7 @@ impl SessionStore {
             dir: home.join("agents").join(agent_id).join("sessions"),
             agent_id: agent_id.to_string(),
             single_link: false,
+            local_project: None,
         }
     }
 
@@ -988,14 +1002,18 @@ impl SessionStore {
         if self.title(session_id)?.as_deref() == Some(title) {
             return Ok(());
         }
+        self.write_metadata(&path, title)
+    }
+
+    fn write_metadata(&self, path: &Path, value: &str) -> Result<(), HarnessError> {
         let temporary = self
             .dir
-            .join(format!(".title-{}.tmp", uuid::Uuid::new_v4()));
+            .join(format!(".metadata-{}.tmp", uuid::Uuid::new_v4()));
         let mut file = crate::private::create_new(&self.home, &temporary, false)?;
         let result = (|| {
-            file.write_all(title.as_bytes())?;
+            file.write_all(value.as_bytes())?;
             file.sync_all()?;
-            crate::private::rename_replace(&self.home, &temporary, &path)?;
+            crate::private::rename_replace(&self.home, &temporary, path)?;
             crate::private::sync_dir(&self.home, &self.dir)?;
             Ok(())
         })();
@@ -1003,101 +1021,6 @@ impl SessionStore {
             crate::private::remove_quiet(&self.home, &temporary);
         }
         result
-    }
-
-    /// Read the headers and first saved prompts of up to 64 recent journals.
-    /// Listing is advisory. Opening one still checks its whole snapshot.
-    pub fn recent_sessions(&self) -> Result<RecentSessions, HarnessError> {
-        const MAX_ENTRIES: usize = 4096;
-        const MAX_SESSIONS: usize = 64;
-        const MAX_PREVIEWS: usize = 128;
-        const MAX_PREFIX: u64 = 64 * 1024;
-        let names = match crate::private::list_names_bounded(&self.home, &self.dir, MAX_ENTRIES + 1)
-        {
-            Ok(names) => names,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
-        };
-        let mut candidates = Vec::new();
-        let mut limited = names.len() > MAX_ENTRIES;
-        for name in names.into_iter().take(MAX_ENTRIES) {
-            let Some(id) = name
-                .strip_suffix(".jsonl")
-                .filter(|id| valid_session_id(id))
-            else {
-                continue;
-            };
-            let Ok(file) = crate::private::open_read(&self.home, &self.path(id)?) else {
-                continue;
-            };
-            let Ok(metadata) = file.metadata() else {
-                continue;
-            };
-            if crate::config::require_single_link(&metadata, "session journal").is_err() {
-                continue;
-            }
-            let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-            candidates.push((modified, id.to_owned()));
-        }
-        candidates.sort_unstable_by(|a, b| b.cmp(a));
-        limited |= candidates.len() > MAX_PREVIEWS;
-        let mut sessions = Vec::new();
-        for (modified, id) in candidates.into_iter().take(MAX_PREVIEWS) {
-            if sessions.len() == MAX_SESSIONS {
-                limited = true;
-                break;
-            }
-            let Ok(file) = crate::private::open_read(&self.home, &self.path(&id)?) else {
-                continue;
-            };
-            if crate::config::require_single_link(&file.metadata()?, "session journal").is_err() {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file.take(MAX_PREFIX).read_to_end(&mut bytes).is_err() {
-                continue;
-            }
-            let mut lines = bytes
-                .split_inclusive(|byte| *byte == b'\n')
-                .take_while(|line| line.ends_with(b"\n"));
-            let Some(Ok(Some(Line {
-                record:
-                    Record::SessionStarted {
-                        agent_id,
-                        session_id,
-                        model,
-                        ..
-                    },
-                ..
-            }))) = lines.next().map(|line| decode_line(line, 0))
-            else {
-                continue;
-            };
-            if agent_id != self.agent_id || session_id != id {
-                continue;
-            }
-            let title = self.title(&id).ok().flatten().or_else(|| {
-                lines.find_map(|line| {
-                    if let Ok(Some(Line {
-                        record: Record::UserMessage { content, .. },
-                        ..
-                    })) = decode_line(line, 0)
-                    {
-                        let line = content.lines().find(|line| !line.trim().is_empty())?.trim();
-                        Some(line[..line.floor_char_boundary(line.len().min(240))].to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
-            sessions.push(RecentSession {
-                id,
-                model,
-                title,
-                modified,
-            });
-        }
-        Ok(RecentSessions { sessions, limited })
     }
 
     /// The rename step of `create` (test builds can run a hook just before it).
@@ -1110,7 +1033,12 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
-        self.create_with_records(session_id, id, &[], None)
+        let project = if id.workspace.is_none() {
+            self.local_project.as_deref()
+        } else {
+            None
+        };
+        self.create_with_records(session_id, id, &[], None, project)
     }
 
     pub(crate) fn create_acp(
@@ -1126,7 +1054,7 @@ impl SessionStore {
         } else {
             None
         };
-        self.create_with_records(session_id, id, &[], cwd)
+        self.create_with_records(session_id, id, &[], cwd, None)
     }
 
     fn create_with_records(
@@ -1135,6 +1063,7 @@ impl SessionStore {
         id: &SessionIdentity,
         initial: &[Record],
         acp_cwd: Option<&str>,
+        local_project: Option<&str>,
     ) -> Result<Journal, HarnessError> {
         let header = Record::SessionStarted {
             agent_id: self.agent_id.clone(),
@@ -1146,6 +1075,7 @@ impl SessionStore {
             instructions: id.instructions.clone(),
             workspace: id.workspace.clone(),
             acp_cwd: acp_cwd.map(str::to_owned),
+            local_project: local_project.map(str::to_owned),
             tools: Some(id.tools.clone()),
         };
         self.publish_session_records(session_id, &header, initial)
@@ -2131,6 +2061,7 @@ fn apply(
             system_sha256,
             workspace,
             acp_cwd,
+            local_project,
             tools,
             ..
         } => {
@@ -2142,6 +2073,15 @@ fn apply(
             }) {
                 return Err(corrupt(offset, "invalid ACP cwd metadata"));
             }
+            if local_project.as_deref().is_some_and(|path| {
+                workspace.is_some()
+                    || acp_cwd.is_some()
+                    || tools.is_none()
+                    || !Path::new(path).is_absolute()
+            }) {
+                return Err(corrupt(offset, "invalid local project metadata"));
+            }
+            st.local_project = local_project;
             scan.started = true;
             st.grants_recorded = tools.is_some();
             st.grants_workspace = workspace;
@@ -2193,6 +2133,7 @@ fn apply(
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
             st.acp_cwd = None;
+            st.local_project = None;
         }
         Record::ApprovalRequested {
             run_id,
