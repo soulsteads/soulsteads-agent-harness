@@ -60,7 +60,11 @@ Harness is the agent runtime in [Soulsteads team agent infrastructure](https://g
 
 Install the published v0.3.0 CLI on Linux or macOS. No clone or source build needed:
 
-**Linux compatibility.** The stable v0.3.0 Bash installer was tested on Debian 13 and Arch Linux (x86-64). Native Linux archives require glibc 2.39+ (e.g. Ubuntu 24.04+, Debian 13 or current Arch); older glibc and musl-based Alpine are not covered by these binaries. Use Bash, curl, tar and standard checksum tools as a normal user; no DEB or distro package manager is needed. Omarchy is Arch-based; its full desktop environment has not been separately tested.
+**Linux compatibility**
+
+- **Tested:** Debian 13 and Arch Linux (x86-64), installing stable v0.3.0.
+- **Requirements:** glibc 2.39 or newer, Bash, curl, tar and checksum tools. Ubuntu 24.04+ and Debian 13 meet this glibc requirement; no DEB or package manager needed. The prebuilt archive targets glibc, not Alpine’s musl.
+- **Omarchy:** Its Arch base should work with these requirements; the desktop environment has not been directly tested.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
