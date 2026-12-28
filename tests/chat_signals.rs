@@ -543,11 +543,18 @@ async fn slash_stop_cancels_when_typeahead_is_full() {
         .unwrap();
 
     // The initial provider response stays gated even as the queued turns run.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while srv.requests.lock().unwrap().len() < 9 && Instant::now() < deadline {
+    // Each request shows progress through cancellation and the
+    // eight queued turns. The first request has already reached its gate.
+    let mut observed = 1;
+    let mut last_progress = Instant::now();
+    while observed < 9 && last_progress.elapsed() < Duration::from_secs(8) {
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let count = srv.requests.lock().unwrap().len();
+        if count > observed {
+            observed = count;
+            last_progress = Instant::now();
+        }
     }
-    let observed = srv.requests.lock().unwrap().len();
     if observed != 9 {
         let _ = child.kill();
         let _ = child.wait();
