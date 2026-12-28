@@ -54,11 +54,13 @@ pub enum InspectionError {
     DigestMismatch,
     #[error("description, any title and legacy name must be nonblank single-line strings of at most 256 UTF-8 bytes without control characters")]
     Metadata,
-    #[error("invalid workflow entry: expected a Workflow and an exact version/start block")]
+    #[error("invalid workflow entry: use version 1 and exactly one of start or nonempty steps")]
     WorkflowEntry,
+    #[error("found both WORKFLOW.md and WORKFLOW.yaml. Keep exactly one entry file in the workflow directory")]
+    WorkflowAmbiguous,
     #[error("unsupported workflow version; offline inspection supports only v1")]
     WorkflowVersion,
-    #[error("invalid workflow step: expected a Workflow Step with requires and exactly one of next or end: true")]
+    #[error("invalid workflow step: use id, instructions and requires for an inline step, or requires and exactly one of next or end: true for a linked step")]
     WorkflowStep,
     #[error(
         "invalid step path: use a literal relative path with ID components and a .md basename"
@@ -123,19 +125,33 @@ struct Definition {
 /// present. It must never silently fall through to another parser.
 fn choose(root: &Path, role: &str) -> Result<AgentFormat, InspectionError> {
     use AgentFormat::*;
-    let path = std::path::absolute(root.join(role)).map_err(|_| InspectionError::Unavailable)?;
+    select_file(
+        &root.join(role),
+        [(Yaml, Yaml.filename()), (Markdown, Markdown.filename())],
+        InspectionError::Ambiguous,
+    )
+}
+
+/// Count a linked or unreadable entry as present. Never silently try the
+/// other format when a definition is unusable.
+fn select_file<T>(
+    root: &Path,
+    [(a, first), (b, second)]: [(T, &str); 2],
+    ambiguous: InspectionError,
+) -> Result<T, InspectionError> {
+    let path = std::path::absolute(root).map_err(|_| InspectionError::Unavailable)?;
     let dir = crate::beneath::Dir::open_base(Path::new("/"))
         .and_then(|base| base.walk(path.strip_prefix("/").expect("absolute path"), None))
         .map_err(|_| InspectionError::Unavailable)?;
-    let present = |format: AgentFormat| match dir.stat_nofollow(Path::new(format.filename())) {
+    let present = |name: &str| match dir.stat_nofollow(Path::new(name)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(InspectionError::Unavailable),
     };
-    match (present(Yaml)?, present(Markdown)?) {
-        (true, true) => Err(InspectionError::Ambiguous),
-        (true, false) => Ok(Yaml),
-        (false, true) => Ok(Markdown),
+    match (present(first)?, present(second)?) {
+        (true, true) => Err(ambiguous),
+        (true, false) => Ok(a),
+        (false, true) => Ok(b),
         (false, false) => Err(InspectionError::Unavailable),
     }
 }

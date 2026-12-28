@@ -8,7 +8,16 @@ use crate::instructions::sha256_hex;
 use serde::Serialize;
 use std::{collections::BTreeSet, path::Path};
 
-const ENTRY: &str = "WORKFLOW.md";
+const MARKDOWN: &str = "WORKFLOW.md";
+const YAML: &str = "WORKFLOW.yaml";
+
+fn entry_name(root: &Path) -> Result<&'static str, InspectionError> {
+    super::select_file(
+        root,
+        [(MARKDOWN, MARKDOWN), (YAML, YAML)],
+        InspectionError::WorkflowAmbiguous,
+    )
+}
 pub(super) const MAX_STEPS: usize = 32;
 pub(super) const MAX_STEP_GATES: usize = 8;
 
@@ -47,31 +56,160 @@ pub fn inspect_workflow(
     }
 
     let mut readers = ReadSet::default();
-    let entry = Source::read_with(root, Path::new(ENTRY), &mut readers)?;
-    let (fields, _) = front_matter::parse(entry.bytes())?;
-    let block = block(&fields, "Workflow", "x-soulsteads-workflow")
-        .ok_or(InspectionError::WorkflowEntry)?;
-    if block.len() != 2 {
-        return Err(InspectionError::WorkflowEntry);
-    }
-    match block.get("version").and_then(Node::as_str) {
-        Some("1") => {}
-        Some(_) => return Err(InspectionError::WorkflowVersion),
-        None => return Err(InspectionError::WorkflowEntry),
-    }
+    let name = entry_name(root)?;
+    let entry = Source::read_with(root, Path::new(name), &mut readers)?;
+    let fields = if name == YAML {
+        let text = std::str::from_utf8(entry.bytes()).map_err(|_| InspectionError::Yaml)?;
+        front_matter::parse_yaml(text)?
+    } else {
+        front_matter::parse(entry.bytes())?.0
+    };
     let title = fields
         .get("title")
         .map(|value| metadata(Some(value)).map(str::to_owned))
         .transpose()?;
-    let mut path = link(
-        block
-            .get("start")
-            .and_then(Node::as_str)
-            .ok_or(InspectionError::WorkflowEntry)?,
-    )?
-    .to_owned();
-    let mut visited = BTreeSet::new();
     let mut sources = vec![entry];
+    let steps = match plan(&fields, name)? {
+        Plan::Linked(path) => {
+            linked_steps(root, path.to_owned(), &mut sources, &mut readers, &known)?
+        }
+        Plan::Inline(items) => inline_steps(name, items, &known)?,
+    };
+    let sha256 = sha256_hex(sources[0].bytes());
+    // Recheck every reachable file by identity and bytes after traversing the
+    // full route. This is not a transaction or a future execution grant.
+    for source in &sources {
+        source.recheck()?;
+    }
+    if entry_name(root)? != name {
+        return Err(InspectionError::Changed);
+    }
+    // Validated paths and hex digests cannot contain NUL. Use traversal order
+    // and exclude the absolute root so the same snapshot has the same digest.
+    // Preserve every existing Markdown pin. YAML entries have their own
+    // domain so changing the chosen format requires another review.
+    let mut route = if name == YAML {
+        format!("soulsteads-workflow-yaml-route-v1\0{sha256}\0")
+    } else {
+        format!("soulsteads-workflow-route-v1\0{sha256}\0")
+    };
+    for step in &steps {
+        use std::fmt::Write;
+        write!(route, "{}\0{}\0", step.relative_path, step.sha256).unwrap();
+    }
+    Ok(WorkflowInspection {
+        inspection_only: true,
+        version: "1",
+        relative_path: name,
+        sha256,
+        route_sha256: sha256_hex(route.as_bytes()),
+        title,
+        steps,
+    })
+}
+
+enum Plan<'a> {
+    Linked(&'a str),
+    Inline(&'a [Node]),
+}
+
+/// A portable entry has the same keys in YAML and Markdown front matter.
+/// Retain the original namespaced Markdown extension and its quoted version.
+fn plan<'a>(fields: &'a Mapping, name: &str) -> Result<Plan<'a>, InspectionError> {
+    use InspectionError::{WorkflowEntry, WorkflowVersion};
+    if name == MARKDOWN && fields.contains_key("type") {
+        let entry = block(fields, "Workflow", "x-soulsteads-workflow").ok_or(WorkflowEntry)?;
+        if entry.len() != 2 {
+            return Err(WorkflowEntry);
+        }
+        match entry.get("version").and_then(Node::as_str) {
+            Some("1") => {}
+            Some(_) => return Err(WorkflowVersion),
+            None => return Err(WorkflowEntry),
+        }
+        return link(
+            entry
+                .get("start")
+                .and_then(Node::as_str)
+                .ok_or(WorkflowEntry)?,
+        )
+        .map(Plan::Linked);
+    }
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "version" | "title" | "description" | "steps" | "start"
+        )
+    }) {
+        return Err(WorkflowEntry);
+    }
+    if let Some(description) = fields.get("description") {
+        metadata(Some(description))?;
+    }
+    match fields.get("version") {
+        Some(Node::One) => {}
+        Some(Node::Text(v)) if v == "1" => {}
+        Some(_) => return Err(WorkflowVersion),
+        None => return Err(WorkflowEntry),
+    }
+    match (fields.get("start"), fields.get("steps")) {
+        (Some(Node::Text(path)), None) => link(path).map(Plan::Linked),
+        (None, Some(Node::Sequence(items))) if !items.is_empty() => Ok(Plan::Inline(items)),
+        _ => Err(WorkflowEntry),
+    }
+}
+
+fn inline_steps(
+    name: &str,
+    items: &[Node],
+    known: &BTreeSet<&str>,
+) -> Result<Vec<StepInspection>, InspectionError> {
+    use InspectionError::WorkflowStep;
+    if items.len() > MAX_STEPS {
+        return Err(InspectionError::WorkflowLength);
+    }
+    let mut ids = BTreeSet::new();
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        let Node::Mapping(step) = item else {
+            return Err(WorkflowStep);
+        };
+        if step.len() != 3 {
+            return Err(WorkflowStep);
+        }
+        let id = step
+            .get("id")
+            .and_then(Node::as_str)
+            .filter(|id| valid_id(id) && ids.insert(*id))
+            .ok_or(WorkflowStep)?;
+        let body = step
+            .get("instructions")
+            .and_then(Node::as_str)
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            })
+            .ok_or(WorkflowStep)?;
+        steps.push(StepInspection {
+            relative_path: format!("{name}#{id}"),
+            sha256: sha256_hex(body.as_bytes()),
+            requires: read_gates(step, known)?,
+            body: body.to_owned(),
+        });
+    }
+    Ok(steps)
+}
+
+fn linked_steps(
+    root: &Path,
+    mut path: String,
+    sources: &mut Vec<Source>,
+    readers: &mut ReadSet,
+    known: &BTreeSet<&str>,
+) -> Result<Vec<StepInspection>, InspectionError> {
+    let mut visited = BTreeSet::new();
     let mut steps = Vec::new();
     loop {
         if !visited.insert(path.clone()) {
@@ -80,8 +218,8 @@ pub fn inspect_workflow(
         if steps.len() == MAX_STEPS {
             return Err(InspectionError::WorkflowLength);
         }
-        let source = Source::read_with(root, Path::new(&path), &mut readers)?;
-        let (requires, next, body) = read_step(source.bytes(), &known)?;
+        let source = Source::read_with(root, Path::new(&path), readers)?;
+        let (requires, next, body) = read_step(source.bytes(), known)?;
         let next_path = next.map(|target| match path.rsplit_once('/') {
             Some((parent, _)) => format!("{parent}/{target}"),
             None => target,
@@ -98,28 +236,7 @@ pub fn inspect_workflow(
             None => break,
         }
     }
-    let sha256 = sha256_hex(sources[0].bytes());
-    // Recheck every reachable file by identity and bytes after traversing the
-    // full route. This is not a transaction or a future execution grant.
-    for source in &sources {
-        source.recheck()?;
-    }
-    // Validated paths and hex digests cannot contain NUL. Use traversal order
-    // and exclude the absolute root so the same snapshot has the same digest.
-    let mut route = format!("soulsteads-workflow-route-v1\0{sha256}\0");
-    for step in &steps {
-        use std::fmt::Write;
-        write!(route, "{}\0{}\0", step.relative_path, step.sha256).unwrap();
-    }
-    Ok(WorkflowInspection {
-        inspection_only: true,
-        version: "1",
-        relative_path: ENTRY,
-        sha256,
-        route_sha256: sha256_hex(route.as_bytes()),
-        title,
-        steps,
-    })
+    Ok(steps)
 }
 
 fn block<'a>(fields: &'a Mapping, kind: &str, extension: &str) -> Option<&'a Mapping> {
@@ -164,8 +281,11 @@ fn read_step<'a>(
     known: &BTreeSet<&str>,
 ) -> Result<(Vec<String>, Option<String>, &'a str), InspectionError> {
     let (fields, body) = front_matter::parse(raw)?;
-    let block = block(&fields, "Workflow Step", "x-soulsteads-step")
-        .ok_or(InspectionError::WorkflowStep)?;
+    let block = if fields.contains_key("type") {
+        block(&fields, "Workflow Step", "x-soulsteads-step").ok_or(InspectionError::WorkflowStep)?
+    } else {
+        &fields
+    };
     if block.len() != 2 {
         return Err(InspectionError::WorkflowStep);
     }
@@ -174,6 +294,10 @@ fn read_step<'a>(
         (None, Some(Node::True)) => None,
         _ => return Err(InspectionError::WorkflowStep),
     };
+    Ok((read_gates(block, known)?, next, body))
+}
+
+fn read_gates(block: &Mapping, known: &BTreeSet<&str>) -> Result<Vec<String>, InspectionError> {
     let Some(Node::Sequence(gates)) = block.get("requires") else {
         return Err(InspectionError::StepGates);
     };
@@ -195,5 +319,5 @@ fn read_step<'a>(
         }
         requires.push(gate.to_owned());
     }
-    Ok((requires, next, body))
+    Ok(requires)
 }

@@ -267,9 +267,9 @@ enum TeammatesCmd {
 
 #[derive(Subcommand)]
 enum WorkflowsCmd {
-    /// Check one linear v1 route and report its gates and exact file hashes.
+    /// Check a v1 route and report its steps, gates and reviewed hashes.
     Inspect {
-        /// Explicit workflow directory containing WORKFLOW.md.
+        /// Directory containing exactly one WORKFLOW.md or WORKFLOW.yaml.
         #[arg(long)]
         root: PathBuf,
         /// Recognize this gate ID for static checks only (repeat as needed).
@@ -308,7 +308,7 @@ enum WorkflowsCmd {
 
 #[derive(clap::Args)]
 struct WorkflowInputs {
-    /// Explicit workflow directory containing WORKFLOW.md.
+    /// Directory containing exactly one WORKFLOW.md or WORKFLOW.yaml.
     #[arg(long)]
     root: PathBuf,
     /// Reviewed route_sha256 from workflows inspect.

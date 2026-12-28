@@ -234,6 +234,43 @@ mod durable_workflows {
         assert_eq!(result["steps"].as_array().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn portable_workflow_resumes_after_restart_and_refuses_changed_steps() {
+        use common::{ok, start, text_body};
+        let tmp = inline_fixture();
+        let root = tmp.path();
+        let server = start(vec![
+            ok(text_body(FIRST_LITERAL)),
+            ok(text_body(LAST_LITERAL)),
+        ])
+        .await;
+        config(root, &server.url, "");
+        let hash = route_hash(root).unwrap();
+        stop_at_checkpoint(root, &hash).await;
+        assert_eq!(
+            workflow_status(root).await["steps"][0]["relative_path"],
+            "WORKFLOW.yaml#check"
+        );
+        fs::write(
+            root.join("WORKFLOW.yaml"),
+            INLINE_YAML.replace("Report", "Modify"),
+        )
+        .unwrap();
+        let refused = cli_output(&mut durable_action(root, "resume", &hash, FIRST_LITERAL)).await;
+        assert_eq!(report(&refused)["reason"], "route_sha256_mismatch");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        fs::write(root.join("WORKFLOW.yaml"), INLINE_YAML).unwrap();
+        for _ in 0..2 {
+            let resumed =
+                cli_output(&mut durable_action(root, "resume", &hash, FIRST_LITERAL)).await;
+            assert!(resumed.status.success(), "{resumed:?}");
+            let done = report(&resumed);
+            assert_eq!(done["status"], "completed");
+            assert_eq!(done["steps"][1]["relative_path"], "WORKFLOW.yaml#decide");
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
     async fn wait_for_provider(
         command: &mut tokio::process::Command,
         received: tokio::sync::oneshot::Receiver<()>,
@@ -1892,4 +1929,164 @@ fn a_descending_route_rechecks_under_the_same_descriptor_budget() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["steps"].as_array().unwrap().len(), 32);
+}
+
+const INLINE_YAML: &str = r#"version: 1
+title: Review one change
+steps:
+  - id: check
+    requires: [checks_recorded]
+    instructions: |
+      PRIVATE_STEP_BODY
+  - id: decide
+    requires:
+      - decision_recorded
+    instructions: |
+      Report the result.
+"#;
+
+fn inline_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    fs::write(root.path().join("WORKFLOW.yaml"), INLINE_YAML).unwrap();
+    root
+}
+
+#[test]
+fn portable_workflow_reports_only_public_metadata_and_binds_exact_bytes() {
+    let temp = inline_fixture();
+    let root = temp.path();
+    let original = route_hash(root).unwrap();
+    let out = inspect(root, GATES);
+    let inspection = report(&out);
+    assert_eq!(inspection["title"], "Review one change");
+    assert_eq!(inspection["relative_path"], "WORKFLOW.yaml");
+    assert_eq!(
+        inspection["sha256"],
+        format!("{:x}", Sha256::digest(INLINE_YAML))
+    );
+    assert_eq!(
+        inspection["steps"][0]["relative_path"],
+        "WORKFLOW.yaml#check"
+    );
+    assert_eq!(
+        inspection["steps"][1]["relative_path"],
+        "WORKFLOW.yaml#decide"
+    );
+    assert_eq!(
+        inspection["steps"][1]["requires"],
+        json!(["decision_recorded"])
+    );
+    refused(root, &["checks_recorded"], "decision_recorded");
+    fs::write(root.join("WORKFLOW.yaml"), format!("{INLINE_YAML}\n")).unwrap();
+    assert_ne!(route_hash(root).unwrap(), original);
+    fs::write(root.join("WORKFLOW.md"), ENTRY).unwrap();
+    refused(root, GATES, "both WORKFLOW");
+    fs::remove_file(root.join("WORKFLOW.yaml")).unwrap();
+    std::os::unix::fs::symlink("absent", root.join("WORKFLOW.yaml")).unwrap();
+    refused(root, GATES, "both WORKFLOW");
+    fs::remove_file(root.join("WORKFLOW.md")).unwrap();
+    refused(root, GATES, "cannot open");
+}
+
+#[test]
+fn portable_workflow_validates_the_whole_definition_before_dispatch() {
+    let tmp = inline_fixture();
+    let root = tmp.path();
+    for (doc, reason) in [
+        (INLINE_YAML.replace("version: 1", "version: 2"), "unsupported workflow version"),
+        (INLINE_YAML.replace("steps:", "steps: []\nsteps:"), "one YAML"),
+        (INLINE_YAML.replace("id: decide", "id: check"), "step"),
+        (INLINE_YAML.replace("id: check", "id: ../escape"), "step"),
+        (INLINE_YAML.replace("id: check", "id: 123"), "step"),
+        (INLINE_YAML.replace("PRIVATE_STEP_BODY", " "), "step"),
+        (INLINE_YAML.replace("PRIVATE_STEP_BODY", " |\n    next: ./absent.md"), "step"),
+        (INLINE_YAML.replace("[checks_recorded]", "[]"), "distinct gate"),
+        (INLINE_YAML.replace("[checks_recorded]", "[checks_recorded, checks_recorded]"), "distinct gate"),
+        (format!("{INLINE_YAML}start: ./check.md\n"), "invalid workflow entry"),
+        (format!("{INLINE_YAML}grants: [shell]\n"), "invalid workflow entry"),
+        (format!("{INLINE_YAML}---\nversion: 1\n"), "one YAML"),
+        ("version: 1\nsteps: []\n".into(), "invalid workflow entry"),
+        ("version: 1\nstart: ../check.md\n".into(), "invalid step path"),
+        (format!("version: 1\nsteps:\n{}",(0..33).map(|i|format!("  - id: a{i}\n    requires: [checks_recorded]\n    instructions: Explain\n")).collect::<String>()),"32 steps"),
+    ] {
+        fs::write(root.join("WORKFLOW.yaml"), doc).unwrap();
+        refused(root, GATES, reason);
+    }
+}
+
+#[test]
+fn portable_workflow_links_markdown_from_either_entry_format() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::remove_file(root.join("WORKFLOW.md")).unwrap();
+    let entry = "version: 1\nstart: ./steps/check.md\n";
+    fs::write(root.join("WORKFLOW.yaml"), entry).unwrap();
+    let legacy_steps = route_hash(root).unwrap();
+    fs::write(
+        root.join("steps/check.md"),
+        "---\nrequires: [checks_recorded]\nnext: ./decide.md\n---\nPRIVATE_STEP_BODY\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("steps/decide.md"),
+        "---\nrequires: [decision_recorded]\nend: true\n---\nReport the result.\n",
+    )
+    .unwrap();
+    let portable = route_hash(root).unwrap();
+    assert_ne!(legacy_steps, portable);
+    fs::remove_file(root.join("WORKFLOW.yaml")).unwrap();
+    fs::write(
+        root.join("WORKFLOW.md"),
+        format!("---\n{entry}---\nReview.\n"),
+    )
+    .unwrap();
+    assert_ne!(route_hash(root).unwrap(), portable);
+    let out = inspect(root, GATES);
+    let data = report(&out);
+    assert_eq!(data["steps"][1]["relative_path"], "steps/decide.md");
+    fs::write(
+        root.join("steps/check.md"),
+        "---\nrequires: [checks_recorded]\nnext: ./check.md\n---\nPRIVATE_STEP_BODY\n",
+    )
+    .unwrap();
+    refused(root, GATES, "cycle");
+}
+
+#[tokio::test]
+async fn portable_workflow_dispatches_only_one_steps_instructions_at_a_time() {
+    use common::{ok, start, text_body};
+    for markdown in [false, true] {
+        let tmp = inline_fixture();
+        let root = tmp.path();
+        if markdown {
+            fs::remove_file(root.join("WORKFLOW.yaml")).unwrap();
+            fs::write(
+                root.join("WORKFLOW.md"),
+                format!("---\n{INLINE_YAML}---\nPRIVATE_OVERVIEW\n"),
+            )
+            .unwrap();
+        }
+        let server = start(vec![
+            ok(text_body(FIRST_LITERAL)),
+            ok(text_body(LAST_LITERAL)),
+        ])
+        .await;
+        config(root, &server.url, "");
+        let hash = route_hash(root).unwrap();
+        let output = run_route(root, &hash).await;
+        assert!(output.status.success(), "{output:?}");
+        let result = report(&output);
+        assert_eq!(result["status"], "completed");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, text) in requests
+            .iter()
+            .zip(["PRIVATE_STEP_BODY\n", "Report the result.\n"])
+        {
+            let req: Value = serde_json::from_str(request).unwrap();
+            assert_eq!(req["messages"][1]["content"], text);
+            assert!(!request.contains("PRIVATE_OVERVIEW"));
+            assert!(!request.contains(LAST_LITERAL));
+        }
+    }
 }

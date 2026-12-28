@@ -18,7 +18,7 @@ and developer guides are separate from published-release qualification.
 | Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |
 | Work toward an independently reviewed epic | [Work toward a Workboard epic](WORKBOARD-GOALS.md) |
 | Check one file against an independently approved digest | [Verify one local artifact](LOCAL-GOALS.md) |
-| Define an agent in AGENT.yaml and run a WORKFLOW.md | [Agent identities and workflows](MARKDOWN-DEFINITIONS.md) |
+| Define an agent in AGENT.yaml and run a WORKFLOW.md or WORKFLOW.yaml | [Agent identities and workflows](MARKDOWN-DEFINITIONS.md) |
 
 ## Architecture and verification
 

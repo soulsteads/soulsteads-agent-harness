@@ -145,6 +145,17 @@ fn markdown_id(text: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
+// An inline step is a fragment of one of two fixed entry files. The
+// fragment is an ID, never a path to open. Old journals keep Markdown paths.
+fn valid_step_location(location: &str) -> bool {
+    if let Some((entry, id)) = location.split_once('#') {
+        return matches!(entry, "WORKFLOW.yaml" | "WORKFLOW.md") && markdown_id(id);
+    }
+    location
+        .strip_suffix(".md")
+        .is_some_and(|path| path.split('/').all(markdown_id))
+}
+
 fn validate_binding(binding: &WorkflowBinding) -> Result<(), &'static str> {
     if binding.version != 1 {
         return Err("unsupported workflow binding version");
@@ -171,10 +182,7 @@ fn validate_binding(binding: &WorkflowBinding) -> Result<(), &'static str> {
     let mut paths = BTreeSet::new();
     for step in &binding.steps {
         let mut gates = BTreeSet::new();
-        if !step
-            .relative_path
-            .strip_suffix(".md")
-            .is_some_and(|path| path.split('/').all(markdown_id))
+        if !valid_step_location(&step.relative_path)
             || !paths.insert(&step.relative_path)
             || !is_sha256_hex(&step.sha256)
             || !(1..=MAX_GATES).contains(&step.gates.len())

@@ -25,7 +25,7 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 **Start with a single agent.** There’s no team to set up just to ask where a change belongs. Try one read-only task first, then add a separate worker or reviewer when the work warrants it.
 
-**Define a reusable agent identity.** In a source build, use [`AGENT.yaml`](docs/MARKDOWN-DEFINITIONS.md) for the agent’s role, voice and instructions. Keep project guidance in `AGENTS.md` and put repeatable steps in `WORKFLOW.md`.
+**Define a reusable agent identity.** In a source build, use [`AGENT.yaml`](docs/MARKDOWN-DEFINITIONS.md) for the agent’s role, voice and instructions. Keep project guidance in `AGENTS.md` and put repeatable steps in `WORKFLOW.md` or `WORKFLOW.yaml`.
 
 ## Build a team with A2A
 

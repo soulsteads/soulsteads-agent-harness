@@ -1,8 +1,8 @@
-# Agent identities and Markdown workflows
+# Agent identities and workflows
 
 Use [`AGENT.yaml`](../examples/teammates/reviewer/AGENT.yaml) to define an
 agent you can assign work to, `AGENTS.md` for project guidance, and
-`WORKFLOW.md` for the steps to follow. The Harness can inspect an identity
+`WORKFLOW.md` or `WORKFLOW.yaml` for the steps to follow. The Harness can inspect an identity
 or a complete linear v1 workflow offline. Inspection never contacts a model,
 creates a session, runs a verifier or grants access.
 
@@ -40,6 +40,9 @@ instructions: |
 | `display_name`, `pronouns`, `emoji`, `role` | Optional single-line identity fields. |
 | `purpose`, `personality`, `communication_style` | Optional text, including multiline text. |
 | `values`, `expertise`, `boundaries` | Optional lists of 1–16 single-line strings each. |
+
+Quote IDs and other strings that YAML would read as numbers, booleans or
+null. For a directory named `123`, write `id: "123"`.
 
 The summary, single-line fields and list entries are each limited to 256
 UTF-8 bytes. Files are limited to 16 KiB. Unknown fields are rejected.
@@ -153,6 +156,77 @@ whole file and update the pin after any edit. Start a new session or use the
 existing explicit grant-change acknowledgement where supported; resuming the
 old context never silently adopts the change.
 
+## Define a workflow
+
+Choose **one entry file per directory**. Both formats describe the same
+ordered work. Use [`WORKFLOW.yaml`](../examples/workflows/review-yaml/WORKFLOW.yaml)
+to keep everything in one document, or [`WORKFLOW.md`](../examples/workflows/review-markdown/WORKFLOW.md)
+to introduce a set of linked Markdown steps. The Harness refuses a directory
+that contains both names, even if one is a broken link.
+
+### One YAML file
+
+```yaml
+version: 1
+title: Review a release candidate
+steps:
+  - id: check
+    requires: [checks_recorded]
+    instructions: |
+      The Linux package passed. The macOS job is queued.
+      Which platform still needs a result? Reply with just its name.
+  - id: decide
+    requires: [decision_recorded]
+    instructions: |
+      Both Linux and macOS results are required. Only Linux has passed.
+      Reply HOLD if a result is missing, otherwise reply READY.
+```
+
+The list order sets the execution order. The last item ends the workflow.
+Each item has exactly three fields. Give it a unique `id`, a list of required
+checks in `requires`, and nonblank text in `instructions`. Each step starts
+a fresh session. Include the facts that step needs in its own instructions.
+An earlier reply does not become the next prompt.
+
+### Markdown with linked steps
+
+Save the following as `WORKFLOW.md`. The text below the front matter is
+an overview for readers. A worker receives only the body of its current step.
+
+```markdown
+---
+version: 1
+title: Review a release candidate
+start: ./steps/check.md
+---
+# Release review
+
+Identify missing platform results before making a release decision.
+```
+
+The [first step](../examples/workflows/review-markdown/steps/check.md)
+uses `requires: [checks_recorded]` and `next: ./decide.md` in its front
+matter. The [last step](../examples/workflows/review-markdown/steps/decide.md)
+uses `requires: [decision_recorded]` and `end: true`.
+Follow each link relative to the file that contains it.
+
+### Shared rules
+
+- Both formats accept `version: 1`, optional `title` and `description`,
+  and exactly one of `steps` or `start`. You can also use inline steps in
+  Markdown front matter or point a YAML entry at Markdown steps.
+- A workflow has 1–32 steps. Each step requires 1–8 distinct gate IDs.
+  Use the same ID syntax as for agents. A gate names an operator-supplied
+  check. Keep expected replies, artifact pins, credentials and tool grants
+  outside the workflow.
+- Use UTF-8 files up to 16 KiB each. Use YAML 1.2 with unique string keys.
+  Anchors, aliases, tags and merge keys are rejected. Markdown documents
+  have front matter between two lines containing `---` and a nonblank body.
+- Linked step paths use literal, relative ID components and a `.md` suffix.
+  A step must have exactly one of `next` or `end: true`. Absolute paths,
+  parent traversal, cycles, symbolic links and hardlinked files are rejected.
+  Workflows run sequentially. Branching and parallel steps are unsupported.
+
 ## Inspect a workflow route
 
 ```sh
@@ -160,7 +234,30 @@ soulsteads-harness workflows inspect --root ./workflows/review \
   --known-gate checks_recorded --known-gate decision_recorded
 ```
 
-The command follows `start` in `WORKFLOW.md`, then each step's `next` relative to the file that declares it. The result gives the ordered step paths, required gate names, and the SHA-256 of each document. Every required gate must appear in the supplied list, including gates on the terminal step. `--known-gate` only checks spelling against names you supplied. It does not bind a verifier, check a result, or admit the workflow for execution. Branches, loops, parallel steps and v2 are not supported by this command.
+For the examples in this repository, substitute
+`./examples/workflows/review-yaml` or `./examples/workflows/review-markdown`
+for `./workflows/review`. Supply every required gate, including those on the
+last step. `--known-gate` only checks names. The command prints step
+locations, required gates and digests without disclosing the prompts.
+
+The entry digest covers the exact bytes of the chosen file. A linked
+step digest covers the entire step file. For an inline step, the location
+is a fragment such as `WORKFLOW.yaml#check` and its digest covers the
+UTF-8 instructions decoded from YAML. The entry digest also covers every
+ID, gate list, comment and formatting choice. Review and inspect again
+after editing a file or switching formats.
+
+The route digest uses the NUL-terminated ASCII tag
+`soulsteads-workflow-route-v1` for Markdown or
+`soulsteads-workflow-yaml-route-v1` for YAML. Append the entry digest,
+then each location and step digest in order, with a NUL after each field.
+Use lowercase hexadecimal digests and hash the result with SHA-256.
+Existing Markdown routes retain their original pins.
+
+### Existing namespaced Markdown definitions
+
+Harness still reads the original extension blocks shown below. Keep
+`version` quoted in the `x-soulsteads-workflow` block.
 
 Example `workflows/review/WORKFLOW.md`:
 
@@ -198,10 +295,6 @@ x-soulsteads-step:
 ---
 Explain the disposition and cite the evidence.
 ```
-
-Workflow and step files use UTF-8 Markdown with YAML 1.2 frontmatter and a nonblank body. All definition readers reject documents larger than 16 KiB, duplicate keys, tags, anchors, aliases, and merge keys. A workflow must reach `end: true` within 32 distinct steps. Each step names one to eight distinct gates. Use literal relative paths: no traversal, symlinks, hardlinked documents, or path substitutions. Ordinary links and unrelated metadata do not affect the route. `AGENTS.md` and `SKILL.md` are unchanged.
-
-An `inspection_only: true` result describes the bytes read and rechecked during inspection. `route_sha256` pins the entire ordered route, including metadata-only edits. It is SHA-256 of the NUL-terminated ASCII tag `soulsteads-workflow-route-v1`, then the entry's lowercase hex SHA-256, then each step's relative path and lowercase hex SHA-256 in route order, with a NUL after each field. Review and inspect again after any edit. An inspection report is not proof that a worker is available, a gate passed, or a workflow ran.
 
 ## Run a pinned linear workflow (experimental)
 

@@ -1,0 +1,13 @@
+version: 1
+title: Review a release candidate
+steps:
+  - id: check
+    requires: [checks_recorded]
+    instructions: |
+      The Linux package passed. The macOS job is queued.
+      Which platform still needs a result? Reply with just its name.
+  - id: decide
+    requires: [decision_recorded]
+    instructions: |
+      Both Linux and macOS results are required. Only Linux has passed.
+      Reply HOLD if a result is missing, otherwise reply READY.
