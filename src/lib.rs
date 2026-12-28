@@ -331,14 +331,16 @@ fn build_engine_from(
         ));
     }
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
-    if let Some(context) = &cfg.agent.context {
-        context.check_paths(
-            loaded,
-            ws_path.as_deref(),
-            !opts.client_mcp.is_empty() || opts.mcp.is_some(),
-        )?;
-    }
-    let sources = instructions::load(loaded)?;
+    let check_profile = |workspace| {
+        if let Some(context) = &cfg.agent.context {
+            context.check_paths(
+                loaded,
+                workspace,
+                !opts.client_mcp.is_empty() || opts.mcp.is_some(),
+            )?;
+        }
+        Ok::<(), HarnessError>(())
+    };
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
     let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
@@ -385,6 +387,8 @@ fn build_engine_from(
             {
                 check_read_batch_authority(loaded, home, ws.root(), &opts.client_mcp)?;
             }
+            // Use the directory actually bound to the workspace tools.
+            check_profile(Some(ws.root()))?;
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
             if local_goal {
@@ -436,8 +440,12 @@ fn build_engine_from(
             }
             (reg, Some(root))
         }
-        _ => (tools::ToolRegistry::empty(), None),
+        _ => {
+            check_profile(ws_path.as_deref())?;
+            (tools::ToolRegistry::empty(), None)
+        }
     };
+    let sources = instructions::load(loaded)?;
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         engine::delegation::validate_paths(d, ws_path.as_deref(), home, &loaded.config_file)?;
         let goal_team = cfg
@@ -822,6 +830,10 @@ fn check_read_batch_authority(
     workspace: &Path,
     client_mcp: &[config::McpServerConfig],
 ) -> Result<(), HarnessError> {
+    // Also covers workspace-edit preview and apply, which run without an engine.
+    if let Some(context) = &loaded.config.agent.context {
+        context.check_paths(loaded, Some(workspace), !client_mcp.is_empty())?;
+    }
     let overlaps = workspace_overlaps_home(workspace, home);
     let config_files = std::iter::once(loaded.config_file.clone())
         .chain(
@@ -878,6 +890,9 @@ pub fn check_command_authority(
     cfg.check_a2a_read_command_sandbox()?;
     if !cfg.grants_commands() {
         return Ok(());
+    }
+    if let Some(context) = &cfg.agent.context {
+        context.check_paths(loaded, workspace, false)?;
     }
     let mut roots: Vec<(String, PathBuf)> = vec![];
     if let Some(w) = workspace

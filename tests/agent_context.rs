@@ -299,3 +299,69 @@ async fn profile_change_is_pinned_on_resume_and_source_text_is_absent_from_the_j
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains(source.trim()));
 }
+
+#[test]
+fn direct_workspace_edit_refuses_review_and_apply_with_newly_selected_context() {
+    for (context, path) in [
+        (OPENCLAW.replace("profile", "ws"), "SOUL.md"),
+        (
+            HERMES.replace("project='project'", "project='ws'"),
+            "app/sub/HERMES.md",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut setup = Setup::new(dir, "http://localhost:8000/v1");
+        setup.tools = &["edit_files"];
+        let source = setup.workspace().join(path);
+        write(dir, "profile/SOUL.md", "reviewer");
+        write(&setup.workspace(), path, "Use the checklist.");
+        let request = serde_json::json!({"edits":[{"path":path,"old_string":"checklist","new_string":"plan"}]});
+        write(dir, "request.json", &request.to_string());
+        let edit = |s: &Setup, action: &str, args: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+                .current_dir(dir)
+                .arg("--config")
+                .arg(s.config_path())
+                .arg("--home")
+                .arg(s.home())
+                .args(["workspace-edit", action, "--edits", "request.json"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        // A receipt from before the operator made this a protected source
+        // must never override current workspace authority.
+        let previous = edit(&setup, "preview", &[]);
+        assert!(previous.status.success(), "{previous:?}");
+        let data: serde_json::Value = serde_json::from_slice(&previous.stdout).unwrap();
+        let confirmation = data["confirmation"].as_str().unwrap();
+        setup.extra_toml = &context;
+        for attempt in [
+            edit(&setup, "preview", &[]),
+            edit(&setup, "apply", &["--confirm", confirmation]),
+        ] {
+            assert!(!attempt.status.success(), "{attempt:?}");
+            assert!(
+                String::from_utf8_lossy(&attempt.stderr).contains("control files"),
+                "{attempt:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(source).unwrap(), "Use the checklist.");
+    }
+}
+
+#[test]
+fn direct_command_admission_checks_the_profile_before_starting_a_connector() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(tmp.path(), "http://localhost:8000/v1");
+    setup.tools = &["run_command"];
+    let extra = format!(
+        "{}[commands]\nsandbox='none'\nallow=[['pwd']]\n",
+        OPENCLAW.replace("profile", "ws")
+    );
+    setup.extra_toml = &extra;
+    write(&setup.workspace(), "SOUL.md", "reviewer");
+    let result = soulsteads_harness::check_command_authority(&setup.loaded(), &setup.home(), None);
+    assert!(result.unwrap_err().to_string().contains("[agent.context]"));
+}
