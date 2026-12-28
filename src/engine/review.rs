@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::json;
 
-const MAX_RESULT_BYTES: usize = 32 * 1024;
+use crate::journal::review::MAX_RESULT_BYTES;
 
 fn invalid(reason: &str) -> HarnessError {
     HarnessError::SessionInvalid(reason.to_owned())
@@ -27,6 +27,7 @@ fn binding(
         ));
     }
     Ok(Review {
+        version: 1,
         attempt_id: attempt.into(),
         task_id: original.task_id,
         peer: original.peer,
@@ -83,6 +84,11 @@ impl Engine {
         let lock = store.lock_existing_for_read(parent)?;
         let review = binding(&store, config, parent, attempt)?;
         let mut source = store.fork_source(parent, None, None, &lock)?;
+        if source.whole.received_reviews.contains_key(attempt) {
+            return Err(invalid(
+                "the original session has already received this review",
+            ));
+        }
         self.check_resume(&source.whole, &empty_review_request(parent.into()))?;
         if !source.whole.open_jobs.is_empty() {
             return Err(invalid("finish background jobs before forking a review"));
@@ -176,13 +182,14 @@ impl Engine {
                 "review stopped or parent changed, receive the same review again",
             ));
         }
-        let (mut writer, _) = store.open_for_recovery(parent, &lock, &original)?;
-        writer.append(&Record::ParallelReview {
-            event: ReviewEvent::Received {
+        store.append_review(
+            &now,
+            &lock,
+            ReviewEvent::Received {
                 review: review.clone(),
                 untrusted_peer_text: text.clone(),
             },
-        })?;
+        )?;
         Ok(receipt_json(parent, &review, text.as_deref(), false))
     }
 
@@ -227,23 +234,32 @@ impl Engine {
                 "the original review task is no longer bound to this fork",
             ));
         }
-        if let Some(previous) = main.records.iter().find_map(|r| match r {
+        if let Some((previous, joined_digest)) = main.records.iter().find_map(|r| match r {
             Record::ParallelReview {
                 event:
                     ReviewEvent::Joined {
                         fork_session_id,
+                        fork_sha256,
                         join_sha256,
                         ..
                     },
-            } if fork_session_id == child => Some(join_sha256),
+            } if fork_session_id == child => Some((join_sha256, fork_sha256)),
             _ => None,
         }) {
+            let advanced = joined_digest != &fork.sha256;
+            if advanced && apply.is_some() {
+                return Err(invalid(
+                    "this fork changed after joining. Later work has not been joined",
+                ));
+            }
             if apply.is_some_and(|pin| pin != previous) {
                 return Err(invalid("this fork has already been joined"));
             }
             return Ok(
                 json!({"session_id":parent,"fork_session_id":child,"already_applied":true,
-                "applied":true,"join_sha256":previous,"tools_replayed":false}),
+                "applied":!advanced,"unjoined_work":advanced,"join_sha256":previous,
+                "joined_fork_sha256":joined_digest,"current_fork_sha256":fork.sha256,
+                "workspace_merged":false,"tools_replayed":false}),
             );
         }
         let (review_index, peer_text) = received(&main.records, review).ok_or_else(|| {
@@ -253,7 +269,8 @@ impl Engine {
         let original = &main.records[lineage.parent_record..];
         let parent_result = last_answer(&main.records[review_index + 1..])?;
         let fork_result = last_answer(work)?;
-        let (overlapping_paths, untracked_effects) = overlap(original, work);
+        let (overlapping_paths, untracked_effects) =
+            overlap(original, work, self.grants.workspace.as_deref());
         let needs_ack = !overlapping_paths.is_empty() || untracked_effects;
         let pin = sha256_hex(
             format!(
@@ -277,9 +294,10 @@ impl Engine {
             if needs_ack && !accept_overlap {
                 return Err(invalid("review possible overlapping edits, then use --accept-overlap to attach text only"));
             }
-            let (mut writer, _) = store.open_for_recovery(parent, &lock, &main.sha256)?;
-            writer.append(&Record::ParallelReview {
-                event: ReviewEvent::Joined {
+            store.append_review(
+                &main,
+                &lock,
+                ReviewEvent::Joined {
                     review: review.clone(),
                     fork_session_id: child.to_owned(),
                     fork_sha256: fork.sha256.clone(),
@@ -288,7 +306,7 @@ impl Engine {
                     overlapping_paths,
                     untracked_effects,
                 },
-            })?;
+            )?;
             report["applied"] = Value::Bool(true);
         }
         Ok(report)
@@ -336,10 +354,14 @@ fn last_answer(records: &[Record]) -> Result<&str, HarnessError> {
 
 /// Conservative journal evidence, not a claim about the whole filesystem.
 /// Include attempted writes even if their tools later reported an error.
-fn writes(records: &[Record]) -> (BTreeSet<String>, bool) {
+fn writes(records: &[Record], workspace: Option<&str>) -> (BTreeSet<String>, bool) {
     let mut files = BTreeSet::new();
     let mut opaque = false;
     for r in records {
+        if matches!(r, Record::GrantsChanged { .. }) {
+            // File tools can have operated against a different root.
+            opaque = true;
+        }
         let Record::ToolAttempt {
             effect,
             name,
@@ -367,11 +389,8 @@ fn writes(records: &[Record]) -> (BTreeSet<String>, bool) {
             opaque = true;
         }
         for path in paths {
-            if let Some(p) = path
-                .as_str()
-                .filter(|p| !p.is_empty() && p.len() <= 512 && !p.chars().any(char::is_control))
-            {
-                files.insert(p.to_owned());
+            if let Some(p) = path.as_str().and_then(|p| relative_write(p, workspace)) {
+                files.insert(p);
             } else {
                 opaque = true;
             }
@@ -380,9 +399,32 @@ fn writes(records: &[Record]) -> (BTreeSet<String>, bool) {
     (files, opaque)
 }
 
-fn overlap(left: &[Record], right: &[Record]) -> (Vec<String>, bool) {
-    let (a, x) = writes(left);
-    let (b, y) = writes(right);
+// Match the workspace tools' lexical rules without resolving anything on disk.
+// A file could have been moved or deleted in the meantime.
+fn relative_write(raw: &str, workspace: Option<&str>) -> Option<String> {
+    use std::path::Component;
+    let path = Path::new(raw);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace?).ok()?
+    } else {
+        path
+    };
+    let mut result = PathBuf::new();
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => result.push(name),
+            Component::CurDir => (),
+            _ => return None,
+        }
+    }
+    let name = result.to_str()?;
+    (!name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
+fn overlap(left: &[Record], right: &[Record], workspace: Option<&str>) -> (Vec<String>, bool) {
+    let (a, x) = writes(left, workspace);
+    let (b, y) = writes(right, workspace);
     let mut conflicts = a.intersection(&b);
     let paths = conflicts.by_ref().take(64).cloned().collect();
     (paths, x || y || conflicts.next().is_some())

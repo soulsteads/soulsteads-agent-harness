@@ -1,6 +1,7 @@
 mod goal_follow;
 mod operator_goal;
 mod operator_watch;
+mod parallel_review;
 mod session_catalog;
 #[cfg(target_os = "linux")]
 mod supervised_goal;
@@ -841,6 +842,9 @@ enum A2aCmd {
     /// Start the A2A listener (loopback only) and serve until SIGINT/SIGTERM.
     /// Prints one JSON line `{"type":"a2a_listening",...}` on stdout when ready.
     Serve,
+    /// Work on a fork during an approved A2A review, then continue the original
+    /// session when the report arrives. Print a join preview for confirmation.
+    ParallelReview(parallel_review::Options),
     /// Fork independent work from a completed turn with an approved review receipt.
     ForkReview {
         /// Original coordinator session and local attempt UUID from a2a receipts.
@@ -2030,6 +2034,12 @@ async fn main() -> ExitCode {
         Cmd::Neovim => match launch_neovim(&loaded, &cfg_path, &home) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
+        },
+        Cmd::A2a {
+            cmd: A2aCmd::ParallelReview(options),
+        } => match options.run(loaded, &home).await {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => fail(&error, true),
         },
         Cmd::A2a {
             cmd:

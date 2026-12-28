@@ -25,6 +25,10 @@ pub(crate) use client::{
 };
 pub use receipts::inspect as inspect_send_receipts;
 pub(crate) use receipts::reconciliation as select_reconciliation;
+pub(crate) use receipts::ReceiptTrace;
+pub(crate) fn valid_review_source(peer: &str, task_id: &str) -> bool {
+    crate::config::valid_a2a_alias(peer) && client::valid_task_id(task_id)
+}
 pub(crate) use reconcile::authorize as authorize_reconciliation;
 pub use reconcile::{reconcile_peer_task, ReconciledTask};
 

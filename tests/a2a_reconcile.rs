@@ -1306,3 +1306,284 @@ async fn parallel_review_refuses_unbound_or_changed_peers_before_network() {
     assert_eq!(*peer1.seen.lock().unwrap(), ["SendMessage"]);
     assert!(peer2.seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_normalizes_overlaps_without_replaying_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let peer = peer(false).await;
+    let mut schedule = model_schedule();
+    let path = d.join("ws/docs/plan.txt");
+    let edit = json!({"path":path,"old_string":"draft","new_string":"reviewed"}).to_string();
+    schedule.extend([
+        ok(calls_body(&[(
+            "draft",
+            "write_file",
+            r#"{"path":"./docs//./plan.txt","content":"draft"}"#,
+        )])),
+        ok(text_body("Fork drafted the plan.")),
+        ok(calls_body(&[("change", "edit_file", &edit)])),
+        ok(text_body("Original refined the plan.")),
+        ok(text_body("More work since joining.")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(
+        d,
+        &model,
+        peer.address,
+        &["a2a_send", "a2a_get_task", "write_file", "edit_file"],
+        "",
+    );
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    let (mut process, parent) = coordinator(d, &cfg).await;
+    assert!(process.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let fork = review_cli(d, &cfg, &["fork-review", &parent, attempt], 0).await;
+    let child = fork["session_id"].as_str().unwrap();
+    continue_cli(d, &cfg, child, "Draft the plan").await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    continue_cli(d, &cfg, &parent, "Update the plan after review").await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "reviewed");
+    let view = review_cli(d, &cfg, &["join-review", child], 0).await;
+    assert_eq!(view["overlapping_paths"], json!(["docs/plan.txt"]));
+    assert_eq!(view["untracked_effects"], false);
+    let pin = view["join_sha256"].as_str().unwrap();
+    let journal = d.join(format!("home/agents/tester/sessions/{parent}.jsonl"));
+    let initial = std::fs::read(&journal).unwrap();
+    review_cli(d, &cfg, &["join-review", child, "--apply", pin], 2).await;
+    assert_eq!(std::fs::read(&journal).unwrap(), initial);
+    review_cli(
+        d,
+        &cfg,
+        &["join-review", child, "--apply", pin, "--accept-overlap"],
+        0,
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "reviewed");
+    let joined = std::fs::read(&journal).unwrap();
+    continue_cli(d, &cfg, child, "Continue after the join").await;
+    review_cli(d, &cfg, &["join-review", child, "--apply", pin], 2).await;
+    let advanced = review_cli(d, &cfg, &["join-review", child], 0).await;
+    assert_eq!(advanced["unjoined_work"], true);
+    assert_eq!(advanced["applied"], false);
+    assert_eq!(std::fs::read(&journal).unwrap(), joined);
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_refuses_corrupt_history_or_a_fork_after_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let peer = peer(false).await;
+    let mut schedule = model_schedule();
+    schedule.extend([
+        ok(text_body("Independent work")),
+        ok(text_body("Review processed")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut process, parent) = coordinator(d, &cfg).await;
+    assert!(process.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let fork = review_cli(d, &cfg, &["fork-review", &parent, attempt], 0).await;
+    let child = fork["session_id"].as_str().unwrap();
+    continue_cli(d, &cfg, child, "Work independently").await;
+    let home = d.join("home");
+    let journal = home.join(format!("agents/tester/sessions/{parent}.jsonl"));
+    let before = std::fs::read_to_string(&journal).unwrap();
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    let after = std::fs::read_to_string(&journal).unwrap();
+    let received = after.strip_prefix(&before).unwrap();
+    continue_cli(d, &cfg, &parent, "Evaluate the review").await;
+    let preview = review_cli(d, &cfg, &["join-review", child], 0).await;
+    review_cli(
+        d,
+        &cfg,
+        &[
+            "join-review",
+            child,
+            "--apply",
+            preview["join_sha256"].as_str().unwrap(),
+        ],
+        0,
+    )
+    .await;
+    let joined = std::fs::read_to_string(&journal).unwrap();
+    let joined_event = joined.lines().last().unwrap();
+    let mut wrong: Value = serde_json::from_str(received).unwrap();
+    wrong["event"]["review"]["receipt_sha256"] = json!("0".repeat(64));
+    let invalid = [
+        format!("{received}{before}"),
+        format!("{after}{received}"),
+        format!("{before}{joined_event}\n"),
+        format!("{joined}{joined_event}\n"),
+        format!("{before}{wrong}\n"),
+        after.replace("\"decision\":\"allow\"", "\"decision\":\"deny\""),
+        format!("{}\n{received}", before.lines().next().unwrap()),
+    ];
+    let inspect = || soulsteads_harness::journal::read_state(&home, &journal);
+    assert!(inspect().is_ok());
+    for (i, bytes) in invalid.into_iter().enumerate() {
+        std::fs::write(&journal, bytes).unwrap();
+        assert!(inspect().is_err(), "accepted corrupt review history {i}");
+    }
+    std::fs::write(&journal, after).unwrap();
+    review_cli(d, &cfg, &["fork-review", &parent, attempt], 2).await;
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_runs_fork_while_read_waits_then_continues_original() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer = peer(false).await;
+    peer.pause_get_task.store(true, Relaxed);
+    let mut schedule = model_schedule();
+    schedule.extend([
+        ok(text_body("Parallel response")),
+        ok(text_body("Original response")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut sender, parent) = coordinator(d, &cfg).await;
+    assert!(sender.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let args = [
+        "parallel-review",
+        &parent,
+        attempt,
+        "--work",
+        "Do background work",
+        "--on-review",
+        "Evaluate independently",
+        "--wait",
+        "10",
+    ];
+    let mut cmd = cli(d, &cfg);
+    let mut running = cmd
+        .arg("a2a")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(running.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(ACK_TIMEOUT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let info: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(info["kind"], "parallel_review_fork");
+    let child = info["session_id"].as_str().unwrap();
+    assert_ne!(parent, child);
+    tokio::time::timeout(ACK_TIMEOUT, peer.get_task_entered.notified())
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(ACK_TIMEOUT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let progress: Value = serde_json::from_str(&done).unwrap();
+    assert_eq!(progress["session_id"], child);
+    assert_eq!(progress["status"], "completed");
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    peer.release_get_task.notify_one();
+    let mut reports = Vec::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        assert!(!line.contains(TOKEN) && !line.contains("stable-context"));
+        reports.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    assert!(running.wait().await.unwrap().success(), "{reports:?}");
+    let preview = reports.last().unwrap();
+    assert_eq!(preview["parent_result"], "Original response");
+    assert_eq!(preview["fork_result"], "Parallel response");
+    assert_eq!(preview["applied"], false);
+    assert_eq!(
+        &review_cli(d, &cfg, &["join-review", child], 0).await,
+        preview
+    );
+    // A second invocation cannot repeat either model turn for a delivered review.
+    review_cli(d, &cfg, &args, 2).await;
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].contains("Do background work"));
+    assert!(!requests[2].contains("Independent peer report."));
+    assert!(requests[3].contains("Independent peer report."));
+    assert!(requests[3].contains("Evaluate independently"));
+    assert!(!requests[3].contains("Do background work"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_timeout_keeps_work_and_does_not_consume_review() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer = peer(false).await;
+    peer.keep_working.store(true, Relaxed);
+    let mut schedule = model_schedule();
+    schedule.extend([
+        ok(text_body("Saved result")),
+        ok(text_body("Recovery considered")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let (mut sender, parent) = coordinator(d, &cfg).await;
+    assert!(sender.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let parent_path = d.join(format!("home/agents/tester/sessions/{parent}.jsonl"));
+    let before = std::fs::read(&parent_path).unwrap();
+    let result = cli(d, &cfg)
+        .args([
+            "a2a",
+            "parallel-review",
+            &parent,
+            attempt,
+            "--work",
+            "Work ahead",
+            "--on-review",
+            "Use input",
+            "--wait",
+            "1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(result.status.code(), Some(6), "{result:?}");
+    let events: Vec<Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let child = events[0]["session_id"].as_str().unwrap();
+    assert!(events
+        .iter()
+        .any(|v| v["state"] == "TASK_STATE_WORKING" && v["recorded"] == false));
+    assert_eq!(std::fs::read(&parent_path).unwrap(), before);
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    peer.keep_working.store(false, Relaxed);
+    review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    continue_cli(d, &cfg, &parent, "Act on it").await;
+    assert_eq!(
+        review_cli(d, &cfg, &["join-review", child], 0).await["fork_result"],
+        "Saved result"
+    );
+    assert_eq!(
+        peer.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == "SendMessage")
+            .count(),
+        1
+    );
+}

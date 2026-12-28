@@ -634,6 +634,7 @@ pub struct SessionState {
     /// Assistant tool calls never attempted and never answered (safe to mark not executed).
     pub unattempted: Vec<Pending>,
     pub forked_from: Option<fork::Lineage>,
+    pub(crate) received_reviews: HashMap<String, review::Review>,
     pub records: usize,
     pub torn_tail: Option<TornTail>,
     /// The last record was complete but lacked its newline terminator.
@@ -1832,6 +1833,7 @@ pub fn derive_run(recs: &[(u128, Record)], run_id: &str, active: bool) -> Option
 #[derive(Default)]
 struct Scan {
     started: bool,
+    reviews: review::History,
     known: BTreeSet<String>,
     attempted: BTreeSet<String>,
     resolved: BTreeSet<String>,
@@ -1928,7 +1930,7 @@ fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
             Some(line) => {
                 st.records += 1;
                 st.unterminated_tail = !raw.ends_with(b"\n");
-                apply(&mut st, line.record, &mut scan, offset)?;
+                apply(&mut st, line.record, &mut scan, &bytes[..offset])?;
             }
             None => {
                 st.torn_tail = Some(TornTail {
@@ -1998,8 +2000,9 @@ fn apply(
     st: &mut SessionState,
     r: Record,
     scan: &mut Scan,
-    offset: usize,
+    prefix: &[u8],
 ) -> Result<(), HarnessError> {
+    let offset = prefix.len();
     if st.forked_from.as_ref().is_some_and(|lineage| {
         st.records <= lineage.context_messages.saturating_add(2)
             && !matches!(r, Record::ForkContext { .. })
@@ -2011,17 +2014,6 @@ fn apply(
     }
     match r {
         Record::Workflow { .. } => return Err(workflows::ordinary_refusal()),
-        Record::ParallelReview { event } => {
-            if st.open_run.is_some()
-                || (matches!(event, review::Event::Forked { .. })
-                    && !st.forked_from.as_ref().is_some_and(|lineage| {
-                        st.records == lineage.context_messages.saturating_add(3)
-                    }))
-            {
-                return Err(corrupt(offset, "misplaced parallel review record"));
-            }
-            st.messages.extend(event.message());
-        }
         Record::GoalBound { .. }
         | Record::GoalTeamBound { .. }
         | Record::GoalReviewerDispatchReserved { .. }
@@ -2114,6 +2106,10 @@ fn apply(
             return Err(HarnessError::SessionInvalid(
                 "record before session_started".into(),
             ))
+        }
+        Record::ParallelReview { event } => {
+            scan.reviews.accept(st, &event, prefix)?;
+            st.messages.extend(event.message());
         }
         Record::SessionForked { lineage } => {
             if st.records != 2

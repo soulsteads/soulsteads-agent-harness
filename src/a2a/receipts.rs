@@ -96,6 +96,15 @@ impl Resolution {
 }
 
 impl Send {
+    fn asynchronous(&self, receipt: &PeerReceipt) -> bool {
+        matches!(
+            receipt.state.as_str(),
+            "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING"
+        ) || (receipt.state == "TASK_STATE_COMPLETED"
+            && serde_json::from_str::<SendArguments>(&self.call.arguments)
+                .is_ok_and(|args| args._return_immediately))
+    }
+
     fn new(run_id: &str, call: ToolCall) -> Option<Self> {
         let args: SendArguments = serde_json::from_str(&call.arguments).ok()?;
         if !valid_a2a_alias(&args.peer)
@@ -156,13 +165,31 @@ struct Evidence {
     endings: HashMap<String, String>,
 }
 
-fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, HarnessError> {
-    let mut proposals = HashSet::new();
-    let mut premature = HashSet::new();
-    let mut sends = HashMap::<String, Send>::new();
-    let mut grants = Vec::new();
-    let mut endings = HashMap::new();
-    let coverage = store.visit_evidence_prefix(session_id, |record, _, offset, raw| {
+/// The same send, approval, attempt and result checks apply when reading
+/// a stored review as when authorizing its first network read.
+#[derive(Default)]
+pub(crate) struct ReceiptTrace {
+    proposals: HashSet<String>,
+    premature: HashSet<String>,
+    sends: HashMap<String, Send>,
+    grants: Vec<String>,
+    endings: HashMap<String, String>,
+}
+
+impl ReceiptTrace {
+    pub(crate) fn observe(
+        &mut self,
+        record: Record,
+        offset: usize,
+        raw: &[u8],
+    ) -> Result<bool, HarnessError> {
+        let Self {
+            proposals,
+            premature,
+            sends,
+            grants,
+            endings,
+        } = self;
         let event_id = match &record {
             Record::ApprovalDecision { attempt_id, .. }
             | Record::ToolAttempt { attempt_id, .. }
@@ -175,8 +202,8 @@ fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, Harness
         }
         let source = || RecordRef::new(offset, raw);
         match record {
-            Record::SessionStarted { tools, .. } => grants = tools.unwrap_or_default(),
-            Record::GrantsChanged { new_tools, .. } => grants = new_tools,
+            Record::SessionStarted { tools, .. } => *grants = tools.unwrap_or_default(),
+            Record::GrantsChanged { new_tools, .. } => *grants = new_tools,
             Record::RunFinished { run_id, status, .. } => {
                 endings
                     .entry(run_id)
@@ -288,6 +315,40 @@ fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, Harness
             _ => {}
         }
         Ok(false)
+    }
+
+    pub(crate) fn supports(&self, review: &crate::journal::review::Review) -> bool {
+        let Some(send) = self.sends.get(&review.attempt_id) else {
+            return false;
+        };
+        let Some((source, Resolution::Receipt(receipt))) = &send.result else {
+            return false;
+        };
+        !send.conflicted
+            && send.approval.is_some()
+            && send.attempt.is_some()
+            && send.peer == review.peer
+            && receipt.task_id == review.task_id
+            && receipt.context_binding().is_some()
+            && send.asynchronous(receipt)
+            && source.record_sha256 == review.receipt_sha256
+            && send
+                .peer_pin
+                .as_ref()
+                .is_some_and(|pin| self.grants.contains(pin))
+            && self.grants.iter().any(|grant| grant == SEND_TOOL)
+            && self.grants.iter().any(|grant| grant == super::GET_TOOL)
+            && !matches!(
+                self.endings.get(&send.run_id).map(String::as_str),
+                Some("cancelled" | "ambiguous")
+            )
+    }
+}
+
+fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, HarnessError> {
+    let mut trace = ReceiptTrace::default();
+    let coverage = store.visit_evidence_prefix(session_id, |record, _, offset, raw| {
+        trace.observe(record, offset, raw)
     })?;
     if coverage.oversized_records != 0 {
         return Err(HarnessError::Journal(
@@ -296,9 +357,9 @@ fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, Harness
     }
     Ok(Evidence {
         coverage,
-        sends,
-        grants,
-        endings,
+        sends: trace.sends,
+        grants: trace.grants,
+        endings: trace.endings,
     })
 }
 
@@ -426,12 +487,7 @@ pub(crate) fn reconciliation(
         context_sha256: context_sha256.into(),
         receipt_offset: receipt_ref.record_offset,
         receipt_sha256: receipt_ref.record_sha256.clone(),
-        asynchronous: matches!(
-            receipt.state.as_str(),
-            "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING"
-        ) || (receipt.state == "TASK_STATE_COMPLETED"
-            && serde_json::from_str::<SendArguments>(&send.call.arguments)
-                .is_ok_and(|args| args._return_immediately)),
+        asynchronous: send.asynchronous(receipt),
     })
 }
 

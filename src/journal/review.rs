@@ -4,13 +4,120 @@ use super::*;
 use crate::instructions::sha256_hex;
 use serde_json::json;
 
+pub(crate) const MAX_RESULT_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Review {
+    pub version: u8,
     pub attempt_id: String,
     pub peer: String,
     pub task_id: String,
     pub receipt_sha256: String,
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Ordinary sessions pay no extra parsing cost. For received reviews, advance
+/// through the already-read prefix once, stopping at each review boundary.
+#[derive(Default)]
+pub(super) struct History {
+    through: usize,
+    sends: crate::a2a::ReceiptTrace,
+    joined: BTreeSet<String>,
+}
+
+impl History {
+    pub(super) fn accept(
+        &mut self,
+        st: &mut SessionState,
+        event: &Event,
+        prefix: &[u8],
+    ) -> Result<(), HarnessError> {
+        let invalid = || corrupt(prefix.len(), "invalid or misplaced parallel review record");
+        let review = match event {
+            Event::Forked { review }
+            | Event::Received { review, .. }
+            | Event::Joined { review, .. } => review,
+        };
+        if st.open_run.is_some()
+            || st.pending_check.is_some()
+            || !st.open_jobs.is_empty()
+            || review.version != 1
+            || !is_harness_id(&review.attempt_id)
+            || !digest(&review.receipt_sha256)
+            || !crate::a2a::valid_review_source(&review.peer, &review.task_id)
+        {
+            return Err(invalid());
+        }
+        match event {
+            Event::Forked { .. } => {
+                if !st.forked_from.as_ref().is_some_and(|lineage| {
+                    st.records == lineage.context_messages.saturating_add(3)
+                        && digest(&lineage.parent_prefix_sha256)
+                }) {
+                    return Err(invalid());
+                }
+            }
+            Event::Received {
+                untrusted_peer_text,
+                ..
+            } => {
+                if st.records > evidence::MAX_RECORDS
+                    || prefix.len() >= evidence::MAX_SCAN_BYTES
+                    || untrusted_peer_text.as_ref().is_some_and(|t| t.len() > 4096)
+                {
+                    return Err(invalid());
+                }
+                for row in prefix[self.through..].split_inclusive(|&b| b == b'\n') {
+                    let raw = row.strip_suffix(b"\n").ok_or_else(invalid)?;
+                    if raw.len() > evidence::MAX_RECORD_BYTES {
+                        return Err(invalid());
+                    }
+                    let line = decode_line(row, self.through)?.ok_or_else(invalid)?;
+                    self.sends.observe(line.record, self.through, raw)?;
+                    self.through += row.len();
+                }
+                if !self.sends.supports(review)
+                    || st
+                        .received_reviews
+                        .insert(review.attempt_id.clone(), review.clone())
+                        .is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+            Event::Joined {
+                fork_session_id,
+                fork_sha256,
+                join_sha256,
+                fork_result,
+                overlapping_paths,
+                ..
+            } => {
+                if st.received_reviews.get(&review.attempt_id) != Some(review)
+                    || fork_session_id == &st.session_id
+                    || !is_harness_id(fork_session_id)
+                    || !digest(fork_sha256)
+                    || !digest(join_sha256)
+                    || fork_result.trim().is_empty()
+                    || fork_result.len() > MAX_RESULT_BYTES
+                    || overlapping_paths.len() > 64
+                    || overlapping_paths
+                        .iter()
+                        .any(|p| p.is_empty() || p.len() > 512 || p.chars().any(char::is_control))
+                    || !self.joined.insert(fork_session_id.clone())
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +177,7 @@ impl Event {
 pub(crate) struct Snapshot {
     pub state: SessionState,
     pub records: Vec<Record>,
+    bytes: usize,
     pub sha256: String,
 }
 
@@ -78,6 +186,27 @@ fn invalid(reason: &str) -> HarnessError {
 }
 
 impl SessionStore {
+    /// Never write a receipt that the next reconciliation cannot see.
+    pub(crate) fn append_review(
+        &self,
+        snapshot: &Snapshot,
+        lock: &SessionLock,
+        event: Event,
+    ) -> Result<(), HarnessError> {
+        let bytes = encode_line(&Record::ParallelReview { event }, now_ms())?;
+        if snapshot.records.len() >= evidence::MAX_RECORDS
+            || snapshot.bytes.saturating_add(bytes.len()) > evidence::MAX_SCAN_BYTES
+            || bytes.len() > evidence::MAX_RECORD_BYTES + 1
+        {
+            return Err(invalid(
+                "review would exceed the A2A journal inspection limits",
+            ));
+        }
+        let (mut writer, _) =
+            self.open_for_recovery(&snapshot.state.session_id, lock, &snapshot.sha256)?;
+        writer.append_encoded(&bytes)
+    }
+
     /// Inspect the exact bytes under the caller's lock. Never repair or
     /// compact either session while comparing them.
     pub(crate) fn review_snapshot(
@@ -131,6 +260,7 @@ impl SessionStore {
         Ok(Snapshot {
             state,
             records,
+            bytes: bytes.len(),
             sha256: sha256_hex(&bytes),
         })
     }
