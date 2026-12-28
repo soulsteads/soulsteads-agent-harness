@@ -229,6 +229,16 @@ Use Linux or macOS, a current stable Rust toolchain, and a C compiler and linker
 for the TLS dependency. The preparation build used Rust and Cargo 1.100.0.
 From the extracted source directory:
 
+```bash
+./build.sh
+# Optional: copy the built CLI to an explicit directory
+./build.sh --install-dir "$HOME/.soulsteads/bin"
+```
+
+The first command reuses Cargo's build cache and does not install or start
+anything. The optional install requires Python 3 and refuses to replace a
+different existing binary. For manual offline preparation and installation:
+
 ```sh
 cargo fetch --locked
 cargo build --release --locked --offline --target-dir ../harness-target

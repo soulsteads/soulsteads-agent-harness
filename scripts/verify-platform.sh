@@ -40,3 +40,7 @@ if not notice or Path("NOTICE").read_bytes().count(notice) != 1:
     raise SystemExit("Expected one exact original Platform notice")
 PYLEGAL
 (cd vendor && shasum -a 256 -c soulsteads-platform.sha256)
+
+# The source-build helper is an independently pinned, offline component bundle.
+printf '%s  %s\n' '63f909549c59d375affb37ab40a3cf3dc72198af565256afda91589af4079866' 'vendor/soulsteads-build.sha256' | shasum -a 256 -c -
+(cd vendor && shasum -a 256 -c soulsteads-build.sha256)

@@ -46,3 +46,13 @@ and retain the canonical Apache terms and Platform attribution once at the root.
 hand. Product-specific native builds, release/provenance, runtime and
 integration checks remain mandatory. No dependency or registry release
 is added and no product runtime downloads Platform.
+
+## Developer build helper
+
+The `soulsteads-build/` snapshot uses a separate reviewed Platform component
+pin, `cc6410ff3541553e01b439a13b464e6fe24d865a`. It contains only the shared
+Bash build contract, Python artifact installer and component manifest. The
+existing runtime Platform Gitlink and bundle remain unchanged. The source
+verifier checks the fixed companion checksum and all three snapshot files.
+The root `build.sh` works from the tracked source archive without fetching
+Platform or initializing a submodule; Cargo may fetch its locked dependencies.
