@@ -69,7 +69,8 @@ impl History {
             } => {
                 if st.records > evidence::MAX_RECORDS
                     || prefix.len() >= evidence::MAX_SCAN_BYTES
-                    || untrusted_peer_text.as_ref().is_some_and(|t| t.len() > 4096)
+                    || untrusted_peer_text.trim().is_empty()
+                    || untrusted_peer_text.len() > 4096
                 {
                     return Err(invalid());
                 }
@@ -128,7 +129,7 @@ pub enum Event {
     },
     Received {
         review: Review,
-        untrusted_peer_text: Option<String>,
+        untrusted_peer_text: String,
     },
     Joined {
         review: Review,

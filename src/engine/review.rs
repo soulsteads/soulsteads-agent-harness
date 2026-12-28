@@ -35,7 +35,7 @@ fn binding(
     })
 }
 
-fn received<'a>(records: &'a [Record], selected: &Review) -> Option<(usize, Option<&'a str>)> {
+fn received<'a>(records: &'a [Record], selected: &Review) -> Option<(usize, &'a str)> {
     records.iter().enumerate().find_map(|(i, r)| match r {
         Record::ParallelReview {
             event:
@@ -43,12 +43,12 @@ fn received<'a>(records: &'a [Record], selected: &Review) -> Option<(usize, Opti
                     review,
                     untrusted_peer_text,
                 },
-        } if review == selected => Some((i, untrusted_peer_text.as_deref())),
+        } if review == selected => Some((i, untrusted_peer_text.as_str())),
         _ => None,
     })
 }
 
-fn receipt_json(parent: &str, review: &Review, text: Option<&str>, already: bool) -> Value {
+fn receipt_json(parent: &str, review: &Review, text: &str, already: bool) -> Value {
     json!({"session_id":parent,"attempt_id":review.attempt_id,"peer":review.peer,"task_id":review.task_id,
         "state":"TASK_STATE_COMPLETED","recorded":true,"already_recorded":already,"untrusted_peer_text":text})
 }
@@ -149,7 +149,11 @@ impl Engine {
             if result.peer_reported_completed() {
                 break result.observation["untrusted_peer_text"]
                     .as_str()
-                    .map(str::to_owned);
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or(HarnessError::A2aReadback(
+                        "review_report_missing: completed task has no usable report within limits.tool_output_max_bytes (maximum 4096 bytes including framing). Check the peer or increase the limit and retry receive-review on this attempt. No report recorded"
+                    ))?
+                    .to_owned();
             }
             let state = &result.observation["state"];
             let report = json!({"session_id":parent,"attempt_id":attempt,"peer":review.peer,
@@ -190,7 +194,7 @@ impl Engine {
                 untrusted_peer_text: text.clone(),
             },
         )?;
-        Ok(receipt_json(parent, &review, text.as_deref(), false))
+        Ok(receipt_json(parent, &review, &text, false))
     }
 
     /// Preview two exact journals, then optionally record the reviewed fork

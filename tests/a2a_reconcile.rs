@@ -20,6 +20,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_TEXT: &str = "Synthetic acknowledgement marker.";
 
 struct Peer {
+    report: Arc<Mutex<Option<String>>>,
     address: std::net::SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
     notify_on_send: Arc<Notify>,
@@ -36,6 +37,8 @@ async fn peer(hold_ack: bool) -> Peer {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let wait = Arc::new(Notify::new());
     let change_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let report = Arc::new(Mutex::new(Some(String::from("Independent peer report."))));
+    let current = report.clone();
     let get_task_entered = Arc::new(Notify::new());
     let release_get_task = Arc::new(Notify::new());
     let pause_get_task = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -52,6 +55,7 @@ async fn peer(hold_ack: bool) -> Peer {
         pause_get_task.clone(),
     );
     let app = Router::new().route("/a2a", post(move |headers: HeaderMap, body: Bytes| {
+        let current = current.clone();
         let (requests, notify, context, working) = (requests.clone(), notify.clone(), context.clone(), working.clone());
         let (entered, release, pause) = (entered.clone(), release.clone(), pause.clone());
         async move {
@@ -85,7 +89,9 @@ async fn peer(hold_ack: bool) -> Peer {
                     if !working.load(std::sync::atomic::Ordering::Relaxed) {
                         task["status"]["state"] = "TASK_STATE_COMPLETED".into();
                     }
-                    task["artifacts"] = json!([{"artifactId":"report", "parts":[{"text":"Independent peer report."}]}]);
+                    if let Some(text)=current.lock().unwrap().as_ref() {
+                        task["artifacts"] = json!([{"artifactId":"report", "parts":[{"text":text}]}]);
+                    }
                     task
                 }
                 _ => panic!("unexpected method {method}"),
@@ -95,6 +101,7 @@ async fn peer(hold_ack: bool) -> Peer {
     }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Peer {
+        report,
         address,
         seen,
         notify_on_send: wait,
@@ -1416,6 +1423,8 @@ async fn parallel_review_refuses_corrupt_history_or_a_fork_after_receipt() {
     let mut wrong: Value = serde_json::from_str(received).unwrap();
     wrong["event"]["review"]["receipt_sha256"] = json!("0".repeat(64));
     let invalid = [
+        after.replace("\"Independent peer report.\"", "null"),
+        after.replace("\"Independent peer report.\"", "\"  \""),
         format!("{received}{before}"),
         format!("{after}{received}"),
         format!("{before}{joined_event}\n"),
@@ -1585,5 +1594,68 @@ async fn parallel_review_timeout_keeps_work_and_does_not_consume_review() {
             .filter(|m| m.as_str() == "SendMessage")
             .count(),
         1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_review_requires_a_report_before_recording_or_continuing() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let peer = peer(false).await;
+    let mut schedule = model_schedule();
+    schedule.extend([
+        ok(text_body("Saved work")),
+        ok(text_body("Unexpected continuation")),
+    ]);
+    let model = start(schedule).await;
+    let cfg = config(d, &model, peer.address, &["a2a_send", "a2a_get_task"], "");
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    let set_budget = |n| {
+        std::fs::write(
+            &cfg,
+            original.replace("[limits]", &format!("[limits]\ntool_output_max_bytes={n}")),
+        )
+        .unwrap()
+    };
+    set_budget(256);
+    let (mut sender, parent) = coordinator(d, &cfg).await;
+    assert!(sender.wait().await.unwrap().success());
+    let sent = receipt(d, &cfg, &parent).await;
+    let attempt = sent["attempt_id"].as_str().unwrap();
+    let journal = d.join(format!("home/agents/tester/sessions/{parent}.jsonl"));
+    let original = std::fs::read(&journal).unwrap();
+    let review = "Release on hold. ".repeat(48);
+    *peer.report.lock().unwrap() = Some(review.clone());
+    let result = cli(d, &cfg)
+        .args([
+            "a2a",
+            "parallel-review",
+            &parent,
+            attempt,
+            "--work",
+            "Keep working",
+            "--on-review",
+            "Assess the report",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("tool_output_max_bytes"));
+    assert_eq!(std::fs::read(&journal).unwrap(), original);
+    set_budget(4096);
+    for text in [None, Some("   \n ".into())] {
+        *peer.report.lock().unwrap() = text;
+        review_cli(d, &cfg, &["receive-review", &parent, attempt], 2).await;
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+    }
+    *peer.report.lock().unwrap() = Some(review.clone());
+    let recovered = review_cli(d, &cfg, &["receive-review", &parent, attempt], 0).await;
+    assert_eq!(recovered["untrusted_peer_text"], review);
+    assert_eq!(recovered["already_recorded"], false);
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    assert_eq!(
+        *peer.seen.lock().unwrap(),
+        ["SendMessage", "GetTask", "GetTask", "GetTask", "GetTask"]
     );
 }
