@@ -31,6 +31,7 @@ In a second terminal, start the coordinator and inspect its proposed brief
 before approving it. The reviewer has read access to a sample diff.
 
 ```sh
+mkdir -p coordinator-work
 lead() { soulsteads-harness --config parallel.toml --home ./coordinator-state "$@"; }
 lead run --ask-tty 'Dispatch a review of PR #22. Return as soon as the peer accepts it.'
 ```

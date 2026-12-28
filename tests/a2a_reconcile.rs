@@ -1728,3 +1728,27 @@ async fn parallel_review_declines_an_explicitly_clipped_peer_report() {
     assert_eq!(std::fs::read(&journal).unwrap(), original);
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
 }
+
+#[tokio::test]
+async fn parallel_review_example_loads_with_the_documented_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("coordinator-work");
+    std::fs::create_dir(&work).unwrap();
+    let config = root.path().join("parallel.toml");
+    std::fs::write(
+        &config,
+        include_str!("../examples/a2a-review/parallel.toml"),
+    )
+    .unwrap();
+    let model = start(vec![ok(text_body("Ready."))]).await;
+    let result = cli(root.path(), &config)
+        .current_dir(root.path())
+        .env("COORDINATOR_MODEL_URL", &model.url)
+        .env("REVIEWER_A2A_TOKEN", TOKEN)
+        .args(["run", "Prepare for an independent review."])
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+}

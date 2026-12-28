@@ -13,6 +13,7 @@ base_url_env = "COORDINATOR_MODEL_URL"
 model = "coordinator-scripted"
 
 [grants]
+workspace = "coordinator-work"
 tools = ["a2a_send", "a2a_get_task"]
 approval = { a2a_send = "ask" }
 
