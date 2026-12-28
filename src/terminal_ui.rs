@@ -1079,9 +1079,7 @@ impl State {
                     p.scroll((a.scroll, 0)).block(block(a.title, AMBER)),
                     details,
                 );
-                let prompt = if !a.ready {
-                    String::new()
-                } else if a.at_end {
+                let prompt = if a.at_end {
                     let instructions = if compact {
                         "Type yes, then Enter."
                     } else {
@@ -1281,12 +1279,9 @@ impl State {
                         }
                     }
                 }
-                if a.ready {
-                    // Show the question only after draining type-ahead. Draw
-                    // immediately, before reading a fresh answer in tick().
-                    return self.draw();
+                if !a.ready {
+                    self.dirty = true;
                 }
-                self.dirty = true;
             }
         }
         Ok(())
