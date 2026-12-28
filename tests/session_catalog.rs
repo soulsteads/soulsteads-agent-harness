@@ -178,3 +178,75 @@ fn locked_foreign_and_malformed_metadata_are_refused_without_replacing_files() {
     assert_eq!(fs::read_to_string(&outside).unwrap(), "active");
     assert_eq!(fs::read(&journal).unwrap(), original);
 }
+
+#[tokio::test]
+async fn dropping_file_grants_keeps_the_project_on_resume_and_fork() {
+    let root = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("first")), ok(text_body("second"))]).await;
+    let mut s = Setup::new(root.path(), &server.url);
+    s.tools = &["read_file"];
+    let alpha = s.workspace().canonicalize().unwrap();
+    let beta = alpha.join("beta");
+    fs::create_dir(&beta).unwrap();
+    let b = beta.to_str().unwrap();
+    let parent = start_session(&s, &alpha, "alpha private").await;
+    s.tools = &[];
+    let before = fs::read(s.session_path(&parent)).unwrap();
+    let refused = cli(
+        &s,
+        &[
+            "run",
+            "--workspace",
+            b,
+            "--session",
+            &parent,
+            "--allow-grants-change",
+            "wrong project",
+        ],
+    )
+    .await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(fs::read(s.session_path(&parent)).unwrap(), before);
+    let accepted = cli(
+        &s,
+        &[
+            "run",
+            "--session",
+            &parent,
+            "--allow-grants-change",
+            "drop tools",
+        ],
+    )
+    .await;
+    assert!(accepted.status.success(), "{accepted:?}");
+    let original = fs::read(s.session_path(&parent)).unwrap();
+    let listed = value(cli(&s, &["sessions", "list"]).await);
+    assert_eq!(listed["sessions"][0]["session_id"], parent);
+    assert_eq!(listed["sessions"][0]["project"], alpha.to_str().unwrap());
+    let fork = value(cli(&s, &["fork", &parent]).await);
+    let child = fork["session_id"].as_str().unwrap();
+    let forked = fs::read(s.session_path(child)).unwrap();
+    let header: Value =
+        serde_json::from_slice(forked.split(|x| *x == b'\n').next().unwrap()).unwrap();
+    assert!(header["workspace"].is_null());
+    assert_eq!(header["tools"], serde_json::json!([]));
+    assert_eq!(header["local_project"], alpha.to_str().unwrap());
+    for id in [&*parent, child] {
+        for args in [
+            vec!["run", "--workspace", b, "--session", id, "wrong project"],
+            vec!["fork", id, "--workspace", b],
+            vec!["sessions", "archive", id, "--workspace", b],
+        ] {
+            let out = cli(&s, &args).await;
+            assert!(!out.status.success(), "{args:?} {out:?}");
+        }
+    }
+    assert_eq!(fs::read(s.session_path(&parent)).unwrap(), original);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        serde_json::from_str::<Value>(&requests[1]).unwrap()["tools"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}

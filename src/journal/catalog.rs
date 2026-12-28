@@ -23,12 +23,19 @@ impl SessionStore {
         self
     }
 
-    pub(crate) fn check_local_project(&self, state: &SessionState) -> Result<(), HarnessError> {
+    pub(crate) fn check_local_project(
+        &self,
+        state: &SessionState,
+        next_workspace: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        // An explicit workspace-to-workspace grant change can move a
+        // session. Dropping file authority cannot move it to another project.
+        if state.grants_workspace.is_some() && next_workspace.is_some() {
+            return Ok(());
+        }
         if state
-            .local_project
-            .as_ref()
-            .or(state.acp_cwd.as_ref())
-            .is_some_and(|source| Some(source) != self.local_project.as_ref())
+            .project()
+            .is_some_and(|source| Some(source) != self.local_project.as_deref().map(Path::new))
         {
             return Err(HarnessError::SessionInvalid(
                 "local session belongs to another project".into(),

@@ -1581,6 +1581,20 @@ async fn no_tool_acp_sessions_keep_their_cwd_without_granting_workspace_access()
     client!(recorder)
         .connect_with(transport(&setup), async |client| {
             init(&client).await;
+            // The latest granted directory remains a project binding, even
+            // after all tools were removed. The original cwd cannot load it.
+            let refused = client
+                .send_request(s::LoadSessionRequest::new("changed-grants", cwd.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), -32002, "{refused:?}");
+            let refused = client
+                .send_request(s::ForkSessionRequest::new("changed-grants", cwd.clone()))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), -32002, "{refused:?}");
             let parent = new_session(&client, &alias).await?;
             assert_eq!(
                 prompt(&client, &parent, text("Retain this conversation"))

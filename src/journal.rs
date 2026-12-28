@@ -2130,10 +2130,17 @@ fn apply(
             ..
         } => {
             st.grants_recorded = true;
+            // The latest granted workspace supersedes older advisory labels.
+            // When losing the last file grant, keep that workspace only as
+            // a local project. Replay also repairs existing journals.
+            if new_workspace.is_some() {
+                st.acp_cwd = None;
+                st.local_project = None;
+            } else if st.grants_workspace.is_some() {
+                st.local_project = st.grants_workspace.take();
+            }
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
-            st.acp_cwd = None;
-            st.local_project = None;
         }
         Record::ApprovalRequested {
             run_id,
