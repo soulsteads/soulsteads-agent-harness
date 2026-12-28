@@ -88,17 +88,16 @@ stdio MCP server and `writer_origin` to the exact Workboard origin explicitly
 authorized to receive its existing `WORKBOARD_API_KEY`. Configure that MCP
 server with `env_pass = ["WORKBOARD_API_KEY"]` and
 `tools = {workboard_execute = "allow"}`. Keep the viewer key separate.
-With default on-demand MCP loading, the agent uses the MCP selector to load
-`mcp__SERVER__workboard_execute` before making its first model-driven Workboard
-call in a run. A resumed run loads it again. Harness's bound readbacks use
-the configured connection directly. When an authorized correction resumes,
-Harness gives guidance for loading the bound tool again under the current
-approval policy. It identifies a required approval or a denied selector
-when applicable. Selection and approval still use the normal tool path.
-If the terminal reports a Workboard schema over budget, check the received
-and configured byte counts in the message. For example, Workboard v0.5.0
-advertises a 35,930-byte schema. Set `mcp_max_schema_bytes = 65536` in
-`[limits]` for that catalog and restart Harness with the reviewed profile.
+
+The current 35,930-byte Workboard schema requires two settings. Set
+`mcp_max_schema_bytes = 65536` under `[limits]` for schema admission.
+Set `defer_tools = false` on this `[[mcp_servers]]` entry because the
+schema also exceeds the separate 32 KiB on-demand budget. Leave
+`default_approval = "deny"` for other tools. Restart Harness with the
+reviewed profile. Each new or resumed run then offers the approved
+Workboard tool from the first model request. See the
+[server settings](PROTOCOLS.md#workboard-backed-delivery).
+
 Before correction inference, the Harness asks the bound origin for the
 writer's active identity using the existing session endpoint. It also reads
 the same current issue and review from the bound MCP server before allowing

@@ -30,6 +30,7 @@ def check(harness: Path, workboard: Path, root: Path) -> None:
 
     for actor in ("worker", "reviewer"):
         board(actor, "agent_register", id=actor, name=actor.capitalize())
+    worker_key = board("worker", "api_key_create", agent="worker", label="A2A fixture")["api_key"]
     board("worker", "project_create", key="DEMO", name="Smoke test")
     for number in (1, 2):
         issue = board("worker", "issue_create", project="DEMO", kind="task",
@@ -45,6 +46,7 @@ def check(harness: Path, workboard: Path, root: Path) -> None:
     failures = []
 
     def model(request):
+        assert worker_key not in json.dumps(request), "worker credential in model request"
         msgs = request["messages"]
         last = msgs[-1]
         if last["role"] == "user" and last["content"] == done:
@@ -52,15 +54,9 @@ def check(harness: Path, workboard: Path, root: Path) -> None:
             return {"role": "assistant", "content": "Completed."}
         offered = {entry["function"]["name"] for entry in request.get("tools", [])}
         if last["role"] == "user" and last["content"] == submit:
-            selector = next(name for name in offered if name.startswith("mcp_discover"))
-            steps.append("discover")
-            return {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "discover", "type": "function", "function": {
-                    "name": selector, "arguments": json.dumps({"tool": "mcp__board__workboard_execute"}),
-                },
-            }]}
-        if last["role"] == "tool" and last["tool_call_id"] == "discover":
-            assert "mcp__board__workboard_execute" in offered
+            # The combined schema exceeds the 32 KiB deferred selection budget.
+            # Verify that only the granted command is offered from the first turn.
+            assert offered == {"mcp__board__workboard_execute"}, offered
             steps.append("claim")
             op, fields = "issue_claim", {"project": "DEMO", "key": "DEMO-2"}
         elif last["role"] == "tool" and last["tool_call_id"] == "issue_claim":
@@ -138,12 +134,16 @@ require_approval = true
 name = "board"
 transport = "stdio"
 command = {q(str(workboard))}
-args = {q(["mcp", "--db", str(db), "--actor", "worker"])}
+args = {q(["--db", str(db), "mcp"])}
+env_pass = ["WORKBOARD_API_KEY"]
+defer_tools = false
+default_approval = "deny"
 [mcp_servers.tools]
 workboard_execute = "allow"
 """)
         proc = subprocess.Popen([str(harness), "a2a", "serve", "--config", str(config),
-                                 "--home", str(root / "harness")], env={**env, "FIXTURE_A2A": token},
+                                 "--home", str(root / "harness")],
+                                env={**env, "FIXTURE_A2A": token, "WORKBOARD_API_KEY": worker_key},
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
             if not select.select([proc.stdout], [], [], 10)[0]:
@@ -197,7 +197,7 @@ workboard_execute = "allow"
                     assert current["review"]["submission_id"] == current["submission"]["id"]
                     assert current["review"]["approved"] is True
                     assert current["review"]["actor"] != current["submission"]["actor"]
-            assert not failures and steps == ["no submission", "discover", "claim", "submit", "review"]
+            assert not failures and steps == ["no submission", "claim", "submit", "review"]
         finally:
             proc.terminate()
             try:

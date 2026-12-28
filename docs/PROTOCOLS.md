@@ -663,12 +663,32 @@ project = "DEMO"
 require_approval = false
 ```
 
-The named server must already allow `workboard_execute` without approval.
-If the Harness rejects the Workboard command schema at discovery, set
-`mcp_max_schema_bytes = 65536` in the listener's `[limits]`. Workboard
-publishes all commands in one schema, which can exceed the default limit.
-The verifier issues only `issue_get`; it cannot claim, submit, approve, or
-transition an issue. This setting does not grant the agent any new tools.
+Use a dedicated, trusted Workboard connection. The current combined command
+schema is 35,930 bytes. It exceeds both the default 16 KiB schema limit and
+the separate 32 KiB budget for on-demand tools. Set the schema limit in the
+existing `[limits]` table and opt only the Workboard server into eager loading.
+For a local stdio server, use absolute paths and supply the worker's key
+through the environment.
+
+```toml
+[limits]
+mcp_max_schema_bytes = 65536
+
+[[mcp_servers]]
+name = "board"
+transport = "stdio"
+command = "/absolute/path/to/soulsteads-workboard"
+args = ["--db", "/absolute/path/to/board.sqlite3", "mcp"]
+env_pass = ["WORKBOARD_API_KEY"]
+defer_tools = false
+default_approval = "deny"
+tools = { workboard_execute = "allow" }
+```
+
+This sends the full command schema on the first model request. Review the
+worker's Workboard permissions before allowing calls without approval.
+The verifier issues only `issue_get`. It cannot claim, submit, approve, or
+transition an issue. The delivery check itself grants no tools.
 
 For `a2a_send`, pass `workboard: {"issueKey":"DEMO-1","afterRevision":4}`
 separately from the brief. Direct A2A callers put the object in
