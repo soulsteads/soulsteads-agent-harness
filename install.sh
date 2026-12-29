@@ -15,7 +15,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h)
       [[ $# -eq 1 && -z $version && $source == 0 && $dry_run == 0 ]] || die 'Use --help by itself.'
-      printf 'Usage: install.sh [--version vX.Y.Z | --source] [--dry-run]\nDefault: install the latest stable GitHub release. --source builds official main locally.\nThis adapter accepts numeric vX.Y.Z tags, including explicitly selected published numeric-tag prereleases.\nNo services are started.\n'
+      printf 'Usage: install.sh [--version vX.Y.Z | --source] [--dry-run]\nDefault: install the latest stable GitHub release. --source builds official main locally.\nThis adapter accepts numeric vX.Y.Z tags, including explicitly selected published numeric-tag prereleases.\nAn incomplete prerelease requires jq; only its verified available platform archive can be installed.\nVerified releases upgrade a different safe executable only in the default user product location; source/custom locations are no-clobber.\nNo services are started.\n'
       exit 0;;
     --version)
       [[ $# -ge 2 && -z $version && $source == 0 ]] || die 'Use one --version vX.Y.Z or --source.'
@@ -112,6 +112,156 @@ publish_file() (
   fi
   die "Could not publish $destination. Check the destination permissions and filesystem."
 )
+# SPDX-License-Identifier: Apache-2.0
+# Requires installer-common.sh's install_directory and caller's die/stat_args.
+# Call ONLY after the selected official release, manifest, archive, platform
+# and exact staged executable version have been verified. Never run the
+# incumbent. Distinct-byte replacement is restricted to the canonical
+# user-owned product pathname, not arbitrary custom installation directories.
+# This validates the reserved location/metadata, not historic provenance.
+verified_release_identity() {
+  local file=$1 metadata owner bits links identity
+  [[ -f $file && ! -L $file && -O $file && -x $file ]] || return 1
+  metadata=$(stat -c '%u %a %h %d:%i' -- "$file" 2>/dev/null ||
+             stat -f '%u %Lp %l %d:%i' "$file") || return 1
+  read -r owner bits links identity <<< "$metadata"
+  [[ $owner == "$EUID" && $bits =~ ^[0-7]{1,4}$ && $links == 1 &&
+     $identity =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  (( (8#$bits & 07022) == 0 && (8#$bits & 0100) != 0 )) || return 1
+  [[ -f $file && ! -L $file && -O $file ]] || return 1
+  printf '%s\n' "$identity"
+}
+
+# stdout: exactly installed, unchanged, or replaced. An optional explicitly
+# supplied before function runs only before distinct canonical replacement
+# (destination, old identity, private source directory), stdout to stderr.
+# An optional after function runs under the same lock for all successful
+# publication outcomes (destination, status, private source directory).
+# Its stdout becomes private .platform-release-guidance for the caller to
+# print after success. Hooks may save private state in the source directory.
+# No service is managed by default; adapters explicitly supply reviewed hooks.
+publish_verified_release() (
+  set -euo pipefail
+  umask 077
+  local source=$1 directory=$2 mode=$3 expected=$4 hook=${5:-} after=${6:-}
+  local name=${source##*/} destination="$directory/$expected" source_dir="${source%/*}"
+  local identity former current staged_identity result lock stage= source_mode
+  local publication_attempted=0 published=0 callback code guidance
+  [[ ( $expected =~ ^soulsteads-[a-z0-9][a-z0-9-]*$ || $expected == agent-computer ) && $name == "$expected" &&
+     ( $mode == 0700 || $mode == 0755 ) && $source == /* &&
+     -f $source && ! -L $source && -O $source && -s $source ]] ||
+    die 'Expected the exact verified staged product executable.'
+  [[ -d $source_dir && ! -L $source_dir && -O $source_dir &&
+     $(cd -P -- "$source_dir" && pwd -P) == "$source_dir" ]] ||
+    die 'The verified release staging directory must be private.'
+  source_mode=$(stat -c '%a' -- "$source_dir" 2>/dev/null || stat -f '%Lp' "$source_dir") ||
+    die 'Could not inspect the verified release staging directory.'
+  [[ $source_mode =~ ^[0-7]{1,4}$ ]] && (( (8#$source_mode & 0077) == 0 )) ||
+    die 'The verified release staging directory must be private.'
+  for callback in "$hook" "$after"; do
+    if [[ -n $callback ]]; then
+      [[ $callback =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] && declare -F "$callback" >/dev/null ||
+        die 'Configured verified release hook is unavailable.'
+    fi
+  done
+  identity=$(install_directory "$directory" create)
+  cd -P -- "$directory"
+  [[ $(stat "${stat_args[@]}" .) == *" $identity" ]] ||
+    die "Install directory changed: $directory"
+  lock="./.${expected}.upgrade.lock"
+  mkdir -m 700 -- "$lock" 2>/dev/null ||
+    die "Another install may be in progress: $directory/${lock#./}"
+  cleanup_verified_publication() {
+    local exit_code=$?
+    if [[ $exit_code != 0 && $published == 1 ]]; then
+      printf 'Publication completed at %s before later checks failed; no rollback was attempted.\n' "$destination" >&2
+    elif [[ $exit_code != 0 && $publication_attempted == 1 ]]; then
+      printf 'Publication was attempted at %s; verify the installed CLI before continuing. No rollback was attempted.\n' "$destination" >&2
+    fi
+    [[ -z $stage ]] || rm -rf -- "$stage"
+    rmdir -- "$lock"
+  }
+  trap cleanup_verified_publication EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ $(install_directory "$directory" existing) == "$identity" ]] ||
+    die "Install directory changed: $directory"
+
+  finish_publication() {
+    local state=$1 expected_identity=$2
+    if [[ -n $after ]]; then
+      guidance="$source_dir/.platform-release-guidance"
+      [[ ! -e $guidance && ! -L $guidance ]] || die 'Private release guidance already exists.'
+      (set -o noclobber; "$after" "$destination" "$state" "$source_dir" > "$guidance")
+      code=$?
+      [[ $code == 0 ]] || die 'Product completion failed.'
+      [[ -f $guidance && ! -L $guidance && -O $guidance ]] || die 'Invalid release guidance file.'
+    fi
+    current=$(verified_release_identity "./$expected") || die "Could not verify installed executable: $destination"
+    [[ $current == "$expected_identity" && $(install_directory "$directory" existing) == "$identity" ]] &&
+      cmp -s -- "$source" "./$expected" || die "Selected executable changed before completion: $destination"
+    printf '%s\n' "$state"
+  }
+  if [[ -e $expected || -L $expected ]]; then
+    former=$(verified_release_identity "./$expected") ||
+      die "Refusing unsafe existing executable: $destination"
+    if cmp -s -- "$source" "./$expected"; then
+      current=$(verified_release_identity "./$expected") ||
+        die "Existing executable changed: $destination"
+      [[ $former == "$current" && $(install_directory "$directory" existing) == "$identity" ]] ||
+        die "Install location changed: $destination"
+      finish_publication unchanged "$former"
+      return
+    fi
+    [[ $directory == "$HOME/.soulsteads/bin" ]] ||
+      die "Refusing to overwrite $destination outside the default product location."
+    result=replaced
+  else
+    result=installed
+  fi
+
+  stage=$(mktemp -d ./.soulsteads-install.XXXXXXXX)
+  install -m "$mode" -- "$source" "$stage/$expected"
+  staged_identity=$(verified_release_identity "$stage/$expected") ||
+    die "Could not verify staged executable: $destination"
+  [[ $(install_directory "$directory" existing) == "$identity" ]] ||
+    die "Install directory changed: $directory"
+  if [[ $result == replaced ]]; then
+    if [[ -n $hook ]]; then
+      "$hook" "$destination" "$former" "$source_dir" >&2
+      code=$?
+      [[ $code == 0 ]] || die "Could not prepare verified replacement: $destination"
+    fi
+    current=$(verified_release_identity "./$expected") ||
+      die "Existing executable changed: $destination"
+    [[ $current == "$former" && "$directory" -ef . &&
+       $(install_directory "$directory" existing) == "$identity" ]] ||
+      die "Install location or executable changed: $destination"
+    [[ $(verified_release_identity "$stage/$expected") == "$staged_identity" ]] &&
+      cmp -s -- "$source" "$stage/$expected" || die "Verified release staging changed before replacement: $destination"
+    # Same-directory rename: no unlink gap, no extra backup or old link.
+    publication_attempted=1
+    mv -f -- "$stage/$expected" "./$expected" ||
+      die "Could not replace $destination"
+    published=1
+  else
+    # No-clobber even if another actor creates the destination after the check.
+    [[ $(verified_release_identity "$stage/$expected") == "$staged_identity" ]] &&
+      cmp -s -- "$source" "$stage/$expected" || die "Verified release staging changed before installation: $destination"
+    publication_attempted=1
+    mv -n -- "$stage/$expected" "./$expected" && [[ ! -e $stage/$expected ]] ||
+      die "Could not install $destination without overwriting an existing file."
+    published=1
+  fi
+  current=$(verified_release_identity "./$expected") ||
+    die "Could not verify published executable: $destination"
+  [[ $current == "$staged_identity" &&
+     $(install_directory "$directory" existing) == "$identity" ]] &&
+     cmp -s -- "$source" "./$expected" ||
+    die "Could not verify selected executable at $destination"
+  finish_publication "$result" "$staged_identity"
+)
 install_directory "$bin_dir"
 umask 077
 temp_dir=${TMPDIR:-/tmp}
@@ -128,6 +278,7 @@ trap 'exit 143' TERM
 # host, metadata endpoint, shell interpolation, arbitrary asset, or fallback.
 resolve_tag() {
   local endpoint response effective code
+  explicit_release_tag=${version:-}
   if [[ -n $version ]]; then
     endpoint="$base/releases/tag/$version"
   else
@@ -162,13 +313,40 @@ fetch() {
   [[ $(wc -c < "$output" | tr -d ' ') -le $limit ]] || die 'Release download exceeds the approved size.'
 }
 
+# Only an explicitly selected, officially published prerelease can have an
+# incomplete matrix. The public API is authoritative for channel and the
+# selected asset's uploaded digest; an older stable tag is not a prerelease.
+verify_partial_prerelease() {
+  local metadata="$1.release.json" endpoint response
+  [[ -n ${explicit_release_tag:-} && $explicit_release_tag == "$tag" ]] || die 'SHA256SUMS is missing the required release payloads.'
+  command -v jq >/dev/null || die 'An incomplete prerelease requires jq to verify official GitHub metadata. Install jq or wait for the complete release.'
+  [[ $base =~ ^https://github\.com/soulsteads/[a-z0-9-]+$ ]] || die 'Unexpected official release repository.'
+  endpoint="https://api.github.com/repos/${base#https://github.com/}/releases/tags/$tag"
+  # Do not redirect, authenticate, or parse metadata using text patterns.
+  response=$(curl -q --fail --silent --show-error --proto '=https' \
+    --connect-timeout 15 --max-time 30 --max-filesize 1048576 \
+    --header 'Accept: application/vnd.github+json' --output "$metadata" \
+    --write-out '%{http_code}\t%{url_effective}' "$endpoint") \
+    || die 'Could not verify official prerelease metadata.'
+  [[ $response == 200$'\t'"$endpoint" && $(wc -c < "$metadata" | tr -d ' ') -le 1048576 ]] \
+    || die 'Unexpected official prerelease metadata response.'
+  jq -e -s --arg tag "$tag" --arg asset "$asset" --arg digest "sha256:$digest" '
+    length == 1 and (.[0] |
+      type == "object" and .tag_name == $tag and .draft == false and .prerelease == true
+      and (.assets | type == "array" and
+        ([.[] | select(.name == $asset)] | length == 1 and
+          .[0].state == "uploaded" and .[0].digest == $digest)))
+  ' "$metadata" >/dev/null 2>&1 || die 'Incomplete release is not a verified published prerelease with the selected asset.'
+}
+
 verify_checksum_manifest() {
   local manifest=$1 row name sum count=0 seen=$'\n'
   local pattern='^([a-f0-9]{64})  ([A-Za-z0-9_+.-]+)$'
   digest=
   # Product adapter supplies exact full payload names (never globs or guesses).
-  # Reject malformed lines, duplicates, unknown names, omitted payloads,
-  # incomplete final lines and a missing selected digest.
+  # Reject malformed lines, duplicates, unknown names, incomplete final
+  # lines and a missing selected digest. Only verified explicit prereleases
+  # may omit other payloads.
   while true; do
     row=
     if ! IFS= read -r row; then
@@ -183,7 +361,13 @@ verify_checksum_manifest() {
     count=$((count+1))
     if [[ $name == "$asset" ]]; then digest=$sum; fi
   done < "$manifest"
-  [[ $count == "$expected_count" && -n $digest ]] || die 'SHA256SUMS is missing the required release payloads.'
+  [[ -n $digest && $count -le $expected_count ]] || die 'SHA256SUMS is missing the required release payloads.'
+  if [[ -n ${required_manifest_name:-} ]]; then
+    [[ $seen == *$'\n'"$required_manifest_name"$'\n'* ]] || die 'SHA256SUMS is missing a required product metadata payload.'
+  fi
+  if [[ $count != "$expected_count" ]]; then
+    verify_partial_prerelease "$manifest"
+  fi
 }
 
 # SPDX-License-Identifier: Apache-2.0
@@ -337,6 +521,7 @@ else
     "soulsteads-harness_${tag#v}_arm64.deb")
   expected_names="$expected_names"$'\n'
   expected_count=7
+  required_manifest_name=GLIBC-MINIMUM
   fetch "$work/SHA256SUMS" 65536 30 "$base/releases/download/$tag/SHA256SUMS"
   verify_checksum_manifest "$work/SHA256SUMS"
   url="$base/releases/download/$tag/$asset"
@@ -351,12 +536,23 @@ else
   (unset TAR_OPTIONS; tar -xOzf "$work/$asset" -- "$member") > "$work/$executables" || die 'Could not extract the expected executable.'
   [[ -s $work/$executables ]] || die 'Expected executable is missing or empty.'
   probe_version "$work/$executables" "${tag#v}" || die "$version_probe_error"
-  publish_file "$work/$executables" "$bin_dir" 0755
-  printf 'Installed %s %s: %s/%s\n' "$product" "$tag" "$bin_dir" "$executables"
+  publication=$(publish_verified_release "$work/$executables" "$bin_dir" 0755 "$executables")
+  case "$publication" in
+    installed) printf 'Installed %s %s: %s/%s\n' "$product" "$tag" "$bin_dir" "$executables";;
+    replaced) printf 'Updated %s %s: %s/%s\n' "$product" "$tag" "$bin_dir" "$executables";;
+    unchanged) printf 'Already installed %s %s: %s/%s\n' "$product" "$tag" "$bin_dir" "$executables";;
+    *) die 'Unexpected verified release publication result.';;
+  esac
 fi
 case ":$PATH:" in
   *":$bin_dir:"*) ;;
   *) printf 'For this terminal: export PATH=%q:"$PATH"\n' "$bin_dir";;
 esac
-printf 'No service was started. Next: %s\n' "$setup"
+if [[ $source == 1 ]]; then
+  printf 'No service was started. Setup guide: %s\n' "$setup"
+  printf 'Next command: %q --help\n' "$bin_dir/$executables"
+else
+  printf 'No service was started. Setup guide: %s\n' "$setup"
+  printf 'Next command: %q --help\n' "$bin_dir/$executables"
+fi
 }
