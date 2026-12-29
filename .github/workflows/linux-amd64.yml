@@ -1,10 +1,6 @@
 name: Linux amd64 packages
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -30,7 +26,7 @@ jobs:
           cache-bin: 'false'
           # Keep target/ fresh: Cargo failed to link or copy an rlib after a restore.
           cache-targets: 'false'
-          save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked
       - name: Qualify commands and unavailable Landlock on macOS
         run: python3 -B tests/fixtures/command_isolation.py target/debug/soulsteads-harness
@@ -63,7 +59,7 @@ jobs:
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST ImageOS
           cache-bin: 'false'
           key: x86_64-unknown-linux-gnu
-          save-if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check format and run locked tests
         env:
           # Keep the many integration-test link outputs within runner limits.

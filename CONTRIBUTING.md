@@ -29,6 +29,10 @@ Don’t post access tokens, private logs, or security-sensitive reproductions in
 
 ## Check your change locally
 
+Run `./validate.sh` before requesting review. Include the results and any
+skipped checks in your PR. GitHub runs a short Linux check on pull requests.
+Dispatch full platform and packaging workflows for release candidates.
+
 From the repository root, run:
 
 ```sh

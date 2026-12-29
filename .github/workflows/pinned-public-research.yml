@@ -2,11 +2,6 @@ name: Qualify pinned public research
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/pinned-public-research.yml
-      - tests/fixtures/verify_public_search_evidence.py
-      - tests/pinned_web_fixture.py
 
 permissions:
   contents: read

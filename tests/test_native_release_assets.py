@@ -140,10 +140,9 @@ class NativeReleaseTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/native-release.yml").read_text()
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertNotIn("contents: write", workflow)
-        self.assertIn("pull_request:", workflow)
-        for source_input in (".gitmodules", "platform", "vendor/**"):
-            self.assertIn(f"      - {source_input}\n", workflow)
-        self.assertIn('fromJSON(github.event_name == ', workflow)
+        self.assertNotIn("pull_request:", workflow)
+        for runner in ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15"):
+            self.assertIn(f"runner: {runner},", workflow)
         self.assertNotIn("vars.HARNESS", workflow)
         self.assertNotIn("push:", workflow)
         self.assertIn("if: github.event_name == 'workflow_dispatch'", workflow)
