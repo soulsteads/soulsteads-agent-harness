@@ -1,8 +1,8 @@
 //! Read a bounded Responses SSE body with one validated terminal snapshot.
 
 use super::{
-    decode_with_replay, json_error_position, replay, require_ordinary_function, transport_detail,
-    HarnessError, ModelResponse, Value,
+    decode_output_limit, decode_with_replay, json_error_position, replay,
+    require_ordinary_function, transport_failure, HarnessError, ModelResponse, Value,
 };
 
 pub(super) async fn read(
@@ -32,11 +32,7 @@ pub(super) async fn read(
         };
         let mut remaining = max_bytes;
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            HarnessError::provider_at(
-                "stream_read",
-                "transport",
-                transport_detail("reading the Responses stream failed", &error),
-            )
+            transport_failure("stream_read", "reading the Responses stream failed", &error)
         })? {
             stream.push(&chunk, &mut remaining, key)?;
         }
@@ -120,12 +116,14 @@ impl Stream<'_> {
             // Each data field contributes one LF, removed before dispatch.
             if let Some(data) = self.data.strip_suffix('\n') {
                 if self.completed.is_some() {
-                    // An optional end marker can follow a completed snapshot.
+                    // An optional end marker can follow a validated terminal snapshot.
                     // It never substitutes for one or excuses a conflicting event.
                     if !self.done && event.is_none() && data == "[DONE]" {
                         self.done = true;
                     } else {
-                        return Err(malformed("unexpected event after response.completed"));
+                        return Err(malformed(
+                            "unexpected event after a terminal Responses snapshot",
+                        ));
                     }
                 } else {
                     self.completed = handle_event(
@@ -193,7 +191,11 @@ fn handle_event(
     }
     let encrypted = expected_model.is_some();
     match kind {
-        "response.completed" | "response.created" | "response.in_progress" | "response.queued" => {
+        "response.completed"
+        | "response.incomplete"
+        | "response.created"
+        | "response.in_progress"
+        | "response.queued" => {
             let response = &event["response"];
             let id = response["id"]
                 .as_str()
@@ -201,6 +203,17 @@ fn handle_event(
                 .ok_or_else(|| malformed("Responses event lacks a response ID"))?;
             if response_id.as_deref().is_some_and(|seen| seen != id) {
                 return Err(malformed("Responses event changed response ID"));
+            }
+            if kind == "response.incomplete" {
+                return decode_output_limit(response, key, expected_model)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        HarnessError::provider_at(
+                            "stream_terminal",
+                            "response_not_completed",
+                            "Responses stream returned a non-completed terminal",
+                        )
+                    });
             }
             if kind == "response.completed" {
                 let result = decode_with_replay(response, key, true, expected_model, reasoning)
@@ -240,7 +253,7 @@ fn handle_event(
             }
             response_id.get_or_insert_with(|| id.to_owned());
         }
-        "response.failed" | "response.incomplete" | "response.cancelled" => {
+        "response.failed" | "response.cancelled" => {
             return Err(HarnessError::provider_at(
                 "stream_terminal",
                 "response_not_completed",

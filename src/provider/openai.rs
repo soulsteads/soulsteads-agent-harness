@@ -10,6 +10,72 @@ use std::time::Duration;
 #[path = "../../vendor/soulsteads-platform/sse_framing.rs"]
 mod platform_sse_framing;
 
+// Validate before constructing a request or resolving an API key. Userinfo
+// would be an implicit second source of credentials, and appending the route
+// after a query or fragment does not select the intended API path.
+fn parse_chat_base_url(base: &str) -> Result<reqwest::Url, HarnessError> {
+    let bad_base = || {
+        HarnessError::Config(
+            concat!(
+                "Chat Completions requires an HTTP(S) base URL without user info, query or ",
+                "fragment. Set api_key_env for credentials."
+            )
+            .into(),
+        )
+    };
+    let url = reqwest::Url::parse(base).map_err(|_| bad_base())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || base.contains(['\\', '\r', '\n', '\t'])
+        || !base.split_once("://").is_some_and(|(scheme, rest)| {
+            let authority = rest.split('/').next().unwrap_or_default();
+            scheme.eq_ignore_ascii_case(url.scheme())
+                && !authority.is_empty()
+                && !authority.contains('@')
+        })
+    {
+        return Err(bad_base());
+    }
+    Ok(url)
+}
+
+fn chat_base_url(cfg: &ProviderConfig) -> Result<(String, bool), HarnessError> {
+    let base = cfg.resolve_base_url()?;
+    let url = parse_chat_base_url(&base)?;
+    if cfg.api_key_env.is_none() {
+        // Preserve existing unauthenticated local and private-network servers.
+        return Ok((base, false));
+    }
+    let invalid = || {
+        HarnessError::Config(
+            concat!(
+                "credentialed Chat Completions requires HTTPS or HTTP on ",
+                "localhost or a literal loopback address"
+            )
+            .into(),
+        )
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_loopback(),
+                std::net::IpAddr::V6(ip) => {
+                    ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            })
+    });
+    match url.scheme() {
+        "https" => Ok((base, false)),
+        "http" if loopback => Ok((base, true)),
+        _ => Err(invalid()),
+    }
+}
+
 pub struct OpenAiCompat {
     client: reqwest::Client,
     url: String,
@@ -54,17 +120,7 @@ impl OpenAiCompat {
         }
         // A durable policy pins the actual request destination. Do not accept
         // data the endpoint identity drops or a destination chosen by ambient proxies.
-        let url = reqwest::Url::parse(&cfg.resolve_base_url()?)
-            .map_err(|_| HarnessError::Config("invalid durable workflow provider URL".into()))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.has_host()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(HarnessError::Config("durable workflow provider URL must be HTTP(S) without user info, query, or fragment".into()));
-        }
+        let url = parse_chat_base_url(&cfg.resolve_base_url()?)?;
         let mut exact = cfg.clone();
         exact.base_url = Some(url.to_string());
         exact.base_url_env = None;
@@ -86,7 +142,7 @@ impl OpenAiCompat {
             reasoning.validate(cfg)?;
         }
         let model = cfg.resolve_model()?;
-        let base = cfg.resolve_base_url()?;
+        let (base, private_loopback) = chat_base_url(cfg)?;
         if memory_enabled {
             crate::tools::local_memory::validate_recipient(&base)?;
         }
@@ -94,18 +150,16 @@ impl OpenAiCompat {
         crate::tls::ensure_provider();
         let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
-            .redirect(reqwest::redirect::Policy::none());
-        let builder = if direct || memory_enabled {
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        let builder = if direct || memory_enabled || private_loopback {
             builder.no_proxy()
         } else {
             builder
         };
-        let builder = if direct || workflow {
-            builder.retry(reqwest::retry::never())
-        } else {
-            builder
-        };
-        let client = builder.build().map_err(client_build_error)?;
+        let client = super::with_read_timeout(builder, cfg.read_timeout_secs)?
+            .build()
+            .map_err(client_build_error)?;
         let extra = match &cfg.extra_body {
             Some(t) => {
                 match serde_json::to_value(t).map_err(|e| HarnessError::Config(e.to_string()))? {
@@ -292,8 +346,21 @@ impl OfflineIdentity {
         let kind = cfg.kind()?;
         let model = cfg.resolve_model()?;
         let endpoint = match kind {
-            ProviderKind::ChatCompletions => cfg.resolve_base_url()?,
+            // Offline byte previews historically support an opaque destination
+            // with no configured credential, hiding unsafe labels. They build
+            // no client. A live run always validates the complete URL above.
+            ProviderKind::ChatCompletions if cfg.api_key_env.is_none() => cfg.resolve_base_url()?,
+            ProviderKind::ChatCompletions => chat_base_url(cfg)?.0,
             ProviderKind::Responses => super::responses::base_url(cfg)?.to_string(),
+            ProviderKind::Anthropic => super::anthropic::base_url(cfg)?.to_string(),
+            ProviderKind::Gemini => {
+                if !super::gemini::model_id(&model) {
+                    return Err(HarnessError::Config(
+                        "gemini-generate-content requires a simple model ID".into(),
+                    ));
+                }
+                super::gemini::base_url(cfg)?.to_string()
+            }
         };
         Ok(Self {
             kind,
@@ -469,13 +536,9 @@ impl OpenAiCompat {
         if let Some(k) = &self.api_key {
             rb = rb.bearer_auth(k);
         }
-        rb.send().await.map_err(|e| {
-            self.scrub(HarnessError::provider_at(
-                "send",
-                "transport",
-                transport_detail("sending the request failed", &e),
-            ))
-        })
+        rb.send()
+            .await
+            .map_err(|e| self.scrub(transport_failure("send", "sending the request failed", &e)))
     }
 
     /// The configured credential never appears in error text or in a
@@ -598,11 +661,11 @@ pub(super) async fn read_json_response<T>(
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    return Err(HarnessError::provider_at(
+                    return Err(transport_failure(
                         "read_body",
-                        "transport",
-                        transport_detail("reading the response body failed", &e),
-                    ))
+                        "reading the response body failed",
+                        &e,
+                    ));
                 }
             }
         }
@@ -853,7 +916,7 @@ async fn read_sse_inner(
                     "stream_parse",
                     "malformed_response",
                     "delta.content is not a string",
-                ))
+                ));
             }
         }
         if let Some(tcs) = delta.get("tool_calls").filter(|t| !t.is_null()) {
@@ -921,10 +984,10 @@ async fn read_sse_inner(
         return Err(error);
     }
     if let Some(e) = read_error {
-        return Err(HarnessError::provider_at(
+        return Err(transport_failure(
             "stream_read",
-            "transport",
-            transport_detail("reading the response stream failed", &e),
+            "reading the response stream failed",
+            &e,
         ));
     }
     if finish.is_none() {
@@ -933,6 +996,11 @@ async fn read_sse_inner(
             "transport",
             "the response stream ended before the selected choice reported a finish_reason; nothing from it was executed",
         ));
+    }
+    // A token ceiling can leave tool arguments looking valid but incomplete.
+    // No part of a tool-bearing truncated choice is safe to publish or execute.
+    if finish.as_deref() == Some("length") && !calls.is_empty() {
+        return Ok(ModelResponse::output_limit(usage, served));
     }
     let mut tool_calls = vec![];
     for (i, pc) in calls.into_values().enumerate() {
@@ -1035,6 +1103,91 @@ fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentialed_chat_transport_matches_offline_identity() {
+        fn config(url: &str, key: bool) -> ProviderConfig {
+            let mut cfg: ProviderConfig = toml::from_str("model = 'test'").unwrap();
+            cfg.base_url = Some(url.into());
+            cfg.api_key_env = key.then(|| "NO_SUCH_FIXTURE_KEY".into());
+            cfg
+        }
+        for url in [
+            "http://127.0.0.1:4011/v1",
+            "http://127.1.2.3/v1",
+            "http://[::1]:8000/v1",
+            "http://[::ffff:127.0.0.1]:8000/v1",
+            "http://localhost:8000/v1",
+        ] {
+            let cfg = config(url, true);
+            assert_eq!(chat_base_url(&cfg).unwrap(), (url.into(), true));
+            assert!(OfflineIdentity::from_config(&cfg).is_ok());
+        }
+        let cloud = config("https://model.example.test/v1", true);
+        assert_eq!(chat_base_url(&cloud).unwrap().1, false);
+        assert!(OfflineIdentity::from_config(&cloud).is_ok());
+        for url in [
+            "http://100.64.0.2:8000/v1",
+            "http://100.64.0.4:8000/v1",
+            "http://100.64.0.6:8000/v1",
+            "http://local.example.test/v1",
+        ] {
+            assert!(chat_base_url(&config(url, false)).is_ok());
+            assert!(OfflineIdentity::from_config(&config(url, false)).is_ok());
+            let cfg = config(url, true);
+            let message = chat_base_url(&cfg).unwrap_err().to_string();
+            assert!(message.contains("requires HTTPS"));
+            assert!(!message.contains(url));
+            assert!(OfflineIdentity::from_config(&cfg).is_err());
+            assert!(OpenAiCompat::from_config(&cfg).is_err());
+        }
+        for url in [
+            "http://localhost.example.test/v1",
+            "ftp://127.0.0.1/v1",
+            "not a URL PRIVATE",
+        ] {
+            let cfg = config(url, true);
+            let message = chat_base_url(&cfg).unwrap_err().to_string();
+            assert!(!message.contains("PRIVATE"));
+            assert!(OfflineIdentity::from_config(&cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn live_chat_refuses_inline_credentials_and_malformed_bases_before_key_lookup() {
+        for url in [
+            "https://user:PRIVATE@model.example.test/v1",
+            "http://PRIVATE@127.0.0.1/v1",
+            "http://:PRIVATE@localhost/v1",
+            "http://@localhost/v1",
+            "https://example.test/v1?key=PRIVATE",
+            "http://127.0.0.1/v1#PRIVATE",
+            "https:///PRIVATE",
+            "https:PRIVATE",
+            "file:///PRIVATE",
+            "https://example.test/\\PRIVATE",
+            "https://example.test/\nPRIVATE",
+        ] {
+            for key in [false, true] {
+                let mut cfg: ProviderConfig = toml::from_str("model='test'").unwrap();
+                cfg.base_url = Some(url.into());
+                cfg.api_key_env = key.then(|| "MISSING_FIXTURE_TOKEN".into());
+                let Some(HarnessError::Config(message)) = OpenAiCompat::from_config(&cfg).err()
+                else {
+                    panic!("live provider must reject the URL without looking up the key")
+                };
+                assert!(!message.contains("PRIVATE"));
+                assert!(message.contains("base URL"));
+                assert!(matches!(
+                    OpenAiCompat::for_workflow(&cfg, true),
+                    Err(HarnessError::Config(_))
+                ));
+                if key {
+                    assert!(OfflineIdentity::from_config(&cfg).is_err());
+                }
+            }
+        }
+    }
 
     #[test]
     fn sse_framing_consumes_split_crlf_without_counting_an_extra_line() {
@@ -1231,6 +1384,21 @@ mod tests {
 /// Adapter-authored transport detail: what failed, reqwest's error class and
 /// the underlying I/O error kind. reqwest's display text (which embeds the
 /// request URL) is never used.
+pub(super) fn transport_failure(
+    stage: &'static str,
+    activity: &str,
+    error: &reqwest::Error,
+) -> HarnessError {
+    // A provider may have received the request despite an idle timeout. Keep
+    // it separate from transport errors eligible for an opt-in stream retry.
+    let kind = if error.is_timeout() && !error.is_connect() {
+        "provider_idle_timeout"
+    } else {
+        "transport"
+    };
+    HarnessError::provider_at(stage, kind, transport_detail(activity, error))
+}
+
 pub(super) fn transport_detail(what: &str, e: &reqwest::Error) -> String {
     let class = if e.is_timeout() {
         "timeout"
@@ -1353,6 +1521,13 @@ fn parse_response_mode(buf: &[u8], workflow: bool) -> Result<ModelResponse, Harn
     ) {
         return Err(error);
     }
+    if finish_reason.as_deref() == Some("length")
+        && msg
+            .get("tool_calls")
+            .is_some_and(|calls| !(calls.is_null() || calls.as_array().is_some_and(Vec::is_empty)))
+    {
+        return Ok(ModelResponse::output_limit(usage, served_model));
+    }
     let content = match msg.get("content") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1360,7 +1535,7 @@ fn parse_response_mode(buf: &[u8], workflow: bool) -> Result<ModelResponse, Harn
             return Err(HarnessError::provider(
                 "malformed_response",
                 "message.content is not a string",
-            ))
+            ));
         }
     };
     let mut calls = vec![];
@@ -1407,7 +1582,7 @@ fn parse_response_mode(buf: &[u8], workflow: bool) -> Result<ModelResponse, Harn
             return Err(HarnessError::provider(
                 "malformed_response",
                 "tool_calls is not an array",
-            ))
+            ));
         }
     }
     Ok(ModelResponse {

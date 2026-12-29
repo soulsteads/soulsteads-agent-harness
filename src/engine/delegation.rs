@@ -6,7 +6,9 @@ use crate::tools::{Tool, ToolOutput, Workspace};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -20,6 +22,9 @@ pub struct DelegationConfig {
     pub children_root: PathBuf,
     pub instructions: String,
     pub tools: Vec<String>,
+    /// Named operator profiles. Each can only narrow the default child tools.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, RoleProfile>,
     pub max_requests: u32,
     pub max_tool_calls: u32,
     pub deadline_secs: u64,
@@ -34,6 +39,14 @@ pub struct DelegationConfig {
     /// Unsupported ceilings are explicitly refused, not silently ignored.
     pub token_budget: Option<u64>,
     pub currency_budget: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleProfile {
+    pub instructions: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 /// Fixed fanout and inference limits: no model-selected profiles or grants.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -79,6 +92,9 @@ pub fn validate_config(c: &Config) -> Result<(), HarnessError> {
         return Err(bad("only max_children=1 and max_nesting=0 are supported"));
     }
     if !d.enabled {
+        if !d.roles.is_empty() {
+            return Err(bad("named roles require enabled delegation"));
+        }
         return if granted {
             Err(bad("delegate is granted but disabled"))
         } else {
@@ -120,6 +136,40 @@ pub fn validate_config(c: &Config) -> Result<(), HarnessError> {
     }
     if d.instructions.trim().is_empty() || d.instructions.len() > 16384 {
         return Err(bad("child instructions must contain 1..16384 bytes"));
+    }
+    if d.roles.len() > 8
+        || (!d.roles.is_empty()
+            && !c
+                .grants
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.as_str(), "delegate" | "child_start")))
+    {
+        return Err(bad(
+            "up to eight named roles require the delegate or child_start grant",
+        ));
+    }
+    for (name, role) in &d.roles {
+        if !role_name(name)
+            || role.instructions.trim().is_empty()
+            || role.instructions.len() > 16384
+        {
+            return Err(bad(
+                "named roles need a distinct lowercase name and 1..16384 bytes of instructions",
+            ));
+        }
+        if role.tools.iter().any(|tool| !d.tools.contains(tool))
+            || role
+                .tools
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != role.tools.len()
+        {
+            return Err(bad(
+                "named role tools must be a distinct subset of delegation.tools",
+            ));
+        }
     }
     if d.max_requests == 0
         || (c.limits.max_turns != 0 && d.max_requests > c.limits.max_turns)
@@ -180,6 +230,15 @@ pub fn validate_config(c: &Config) -> Result<(), HarnessError> {
         ));
     }
     Ok(())
+}
+
+fn role_name(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && !matches!(name, "child" | "reviewer")
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 pub fn validate_paths(
@@ -443,31 +502,56 @@ impl Budget {
 #[serde(deny_unknown_fields)]
 struct Args {
     task: String,
+    role: Option<String>,
 }
 fn args(v: &Value) -> Result<Args, ToolError> {
-    let a: Args = serde_json::from_value(v.clone()).map_err(|_| ToolError::Denied("delegate accepts only task; profile, grants, route, paths, auth and nesting are operator policy".into()))?;
+    let a: Args = serde_json::from_value(v.clone()).map_err(|_| ToolError::Denied("delegate accepts task and an optional configured role; grants, route, paths, auth and nesting are operator policy".into()))?;
     if a.task.trim().is_empty() || a.task.len() > 8192 {
         return Err(ToolError::Denied("task must contain 1..8192 bytes".into()));
     }
     Ok(a)
 }
-pub struct DelegateTool;
+
+pub struct DelegateTool {
+    roles: Vec<String>,
+}
+
+impl DelegateTool {
+    pub fn new(policy: &DelegationConfig) -> Self {
+        Self {
+            roles: policy.roles.keys().cloned().collect(),
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for DelegateTool {
     fn name(&self) -> &str {
         "delegate"
     }
     fn description(&self) -> &str {
-        "Execute and join ONE native child under the operator-approved child profile, in its own workspace. Input is task text only. Result identifies child outcome and artifact refs; it is not proof of parent task completion. No nesting or second child in this session."
+        "Execute and join ONE native child under operator policy in its own workspace. Supply a task and optionally one advertised role. Result identifies the child outcome and artifact refs. No nesting or second child in this session."
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"task":{"type":"string","maxLength":8192}},"required":["task"],"additionalProperties":false})
+        let mut schema = json!({"type":"object","properties":{"task":{"type":"string","maxLength":8192}},"required":["task"],"additionalProperties":false});
+        if !self.roles.is_empty() {
+            schema["properties"]["role"] = json!({"type":"string","enum":self.roles});
+        }
+        schema
     }
     fn effect(&self) -> Effect {
         Effect::Mutating
     }
     fn precheck(&self, v: &Value) -> Result<(), ToolError> {
-        args(v).map(|_| ())
+        let args = args(v)?;
+        if args
+            .role
+            .as_ref()
+            .is_some_and(|name| !self.roles.contains(name))
+        {
+            return Err(ToolError::Denied("child role is not configured".into()));
+        }
+        Ok(())
     }
     async fn call(&self, _: &Value, _: &CancellationToken) -> Result<ToolOutput, ToolError> {
         Err(ToolError::Denied(
@@ -491,7 +575,7 @@ impl Engine {
             attempt,
             a.task,
             None,
-            "child",
+            a.role.as_deref().unwrap_or("child"),
             cancel,
             deadline,
             None,
@@ -508,7 +592,7 @@ impl Engine {
         role: &str,
         cancel: &CancellationToken,
         deadline: Instant,
-        lifecycle: Option<(String, tokio::sync::oneshot::Sender<()>)>,
+        lifecycle: Option<ChildLaunch>,
     ) -> Result<ToolOutput, ToolError> {
         let d = self
             .delegation
@@ -522,17 +606,28 @@ impl Engine {
             .await
             .map_err(|_| ToolError::Denied("cancelled/deadline before role admission".into()))?
             .map_err(|_| ToolError::Uncertain("child admission closed".into()))?;
-        let reviewer = role == "reviewer";
-        let role_tools = if reviewer { vec![] } else { d.tools.clone() };
-        let instructions = if reviewer {
-            d.group.as_ref().unwrap().reviewer_instructions.clone()
-        } else {
-            d.instructions.clone()
+        let reviewer = group_id.is_some() && role == "reviewer";
+        let named = group_id.is_none() && role != "child";
+        let (role_tools, instructions) = match (reviewer, named) {
+            (true, _) => (
+                Vec::new(),
+                d.group.as_ref().unwrap().reviewer_instructions.clone(),
+            ),
+            (_, true) => {
+                let profile = d
+                    .roles
+                    .get(role)
+                    .ok_or_else(|| ToolError::Denied("child role is not configured".into()))?;
+                (profile.tools.clone(), profile.instructions.clone())
+            }
+            _ => (d.tools.clone(), d.instructions.clone()),
         };
+        let recorded_role = (group_id.is_some() || named).then(|| role.to_owned());
         let is_lifecycle = lifecycle.is_some();
-        let task_id = lifecycle
-            .as_ref()
-            .map_or_else(|| uuid::Uuid::new_v4().to_string(), |(id, _)| id.clone());
+        let task_id = lifecycle.as_ref().map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |launch| launch.id.clone(),
+        );
         let child_session = uuid::Uuid::new_v4().to_string();
         let child_agent = format!("{role}-{task_id}");
         let root = d
@@ -572,7 +667,7 @@ impl Engine {
             let tools_remaining = budget.max_tools - c.tools;
             let reserved = c.journal.append(&Record::ChildStarted {
                 group_id: group_id.map(str::to_owned),
-                role: group_id.map(|_| role.into()),
+                role: recorded_role.clone(),
                 parent_session: ctx.session_id.clone(),
                 parent_attempt: attempt.into(),
                 task_id: task_id.clone(),
@@ -589,7 +684,7 @@ impl Engine {
                 return Err(ToolError::Uncertain(e.to_string()));
             }
         }
-        if let Some((_, ready)) = lifecycle {
+        let sink: Arc<dyn EventSink> = if let Some(launch) = lifecycle {
             budget
                 .append(&Record::ChildLifecycle {
                     parent_attempt: attempt.into(),
@@ -599,11 +694,14 @@ impl Engine {
                     details: json!({"handle":task_id}),
                 })
                 .map_err(|e| ToolError::Uncertain(e.to_string()))?;
-            let _ = ready.send(());
-        }
+            let _ = launch.ready.send(());
+            launch.activity
+        } else {
+            Arc::new(crate::events::NullSink)
+        };
         ctx.emit_shared(Event::ChildProgress {
             group_id: group_id.map(str::to_owned),
-            role: group_id.map(|_| role.to_owned()),
+            role: recorded_role.clone(),
             parent_attempt: attempt.into(),
             task_id: task_id.clone(),
             child_session: child_session.clone(),
@@ -653,8 +751,8 @@ impl Engine {
                 system_prompt: instructions.clone(),
                 system_pin_text: instructions.clone(),
                 instruction_provenance: vec![("operator_child_policy".into(), d.identity())],
-                // Child conversation must never be projected as parent ACP text.
-                sink: Arc::new(crate::events::NullSink),
+                // The owned handle's sink accepts fixed event counts only.
+                sink,
                 approver: self.approver.clone(),
                 record_approval_waits: self.record_approval_waits,
                 grants: GrantsIdentity {
@@ -755,6 +853,8 @@ impl Engine {
         let mut result = json!({"group_id":group_id,"role":role,"parent_session":ctx.session_id,"parent_attempt":attempt,"task_id":task_id,"child_session":child_session,"child_agent":child_agent,"child_status":status,"effects_unknown":effects_unknown,"summary":summary,"reason":error,"journal":journal,"workspace":workspace,"artifacts":artifacts,"parent_completion_proven":false});
         if group_id.is_none() {
             result.as_object_mut().unwrap().remove("group_id");
+        }
+        if recorded_role.is_none() {
             result.as_object_mut().unwrap().remove("role");
         }
         budget
@@ -766,7 +866,7 @@ impl Engine {
             .map_err(|e| ToolError::Uncertain(e.to_string()))?;
         ctx.emit_shared(Event::ChildProgress {
             group_id: group_id.map(str::to_owned),
-            role: group_id.map(|_| role.to_owned()),
+            role: recorded_role,
             parent_attempt: attempt.into(),
             task_id,
             child_session,
@@ -1031,7 +1131,19 @@ pub const LIFECYCLE_TOOLS: [&str; 4] =
 
 /// Ordinary tools still pass the parent's grants, approvals, charge and attempt
 /// path. Only Engine supplies lifecycle authority, never Tool::call directly.
-pub struct LifecycleTool(pub &'static str);
+pub struct LifecycleTool {
+    name: &'static str,
+    start: DelegateTool,
+}
+
+impl LifecycleTool {
+    pub fn new(name: &'static str, policy: &DelegationConfig) -> Self {
+        Self {
+            name,
+            start: DelegateTool::new(policy),
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HandleArgs {
@@ -1056,22 +1168,22 @@ fn handle_args(name: &str, input: &Value) -> Result<HandleArgs, ToolError> {
 #[async_trait]
 impl Tool for LifecycleTool {
     fn name(&self) -> &str {
-        self.0
+        self.name
     }
     fn description(&self) -> &str {
-        match self.0 {
-            "child_start" => "Start ONE native child with raw task text under operator policy. Returns a handle; continue independent work, then child_status/child_wait. Same lifetime allowance as delegate/group; no nesting or relaunch.",
+        match self.name {
+            "child_start" => "Start ONE native child with a task and optional advertised role. Returns a handle; continue independent work, then child_status/child_wait. Same lifetime allowance as delegate/group; no nesting or relaunch.",
             "child_status" => "Inspect this run's owned child handle without waiting. Returns actual terminal result when available; otherwise running. Polls consume the shared tool allowance.",
             "child_wait" => "Wait/join this run's owned child handle, at most wait_ms (default 30000, maximum 30000) and remaining parent deadline. Returns bounded actual result/artifact snapshots when terminal, otherwise running. No relaunch.",
             _ => "Request cancellation of this run's owned child. A request is not terminal or proof remote computation/external effects stopped. Use child_wait to join the actual result. No refund.",
         }
     }
     fn parameters(&self) -> Value {
-        if self.0 == "child_start" {
-            return DelegateTool.parameters();
+        if self.name == "child_start" {
+            return self.start.parameters();
         }
         let mut v = json!({"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"],"additionalProperties":false});
-        if self.0 == "child_wait" {
+        if self.name == "child_wait" {
             v["properties"]["wait_ms"] = json!({"type":"integer","minimum":1,"maximum":30000});
         }
         v
@@ -1080,10 +1192,10 @@ impl Tool for LifecycleTool {
         Effect::Mutating
     }
     fn precheck(&self, v: &Value) -> Result<(), ToolError> {
-        if self.0 == "child_start" {
-            args(v).map(|_| ())
+        if self.name == "child_start" {
+            self.start.precheck(v)
         } else {
-            handle_args(self.0, v).map(|_| ())
+            handle_args(self.name, v).map(|_| ())
         }
     }
     async fn call(&self, _: &Value, _: &CancellationToken) -> Result<ToolOutput, ToolError> {
@@ -1124,12 +1236,39 @@ impl RoleContext {
     }
 }
 
+struct ChildLaunch {
+    id: String,
+    ready: tokio::sync::oneshot::Sender<()>,
+    activity: Arc<ChildActivity>,
+}
+
+#[derive(Default)]
+struct ChildActivity {
+    model_replies: AtomicU32,
+    tool_attempts: AtomicU32,
+    tool_results: AtomicU32,
+}
+
+impl EventSink for ChildActivity {
+    fn emit(&self, env: &Envelope) {
+        let count = match &env.event {
+            Event::ModelResponse { .. } => &self.model_replies,
+            Event::ToolAttempt { .. } => &self.tool_attempts,
+            Event::ToolResult { .. } => &self.tool_results,
+            _ => return,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct ChildHandle {
     id: String,
     start_attempt: String,
     cancel: CancellationToken,
     parent_store: SessionStore,
     parent_session: String,
+    role: Option<String>,
+    activity: Arc<ChildActivity>,
     task: Option<tokio::task::JoinHandle<Result<ToolOutput, ToolError>>>,
     result: Option<Value>,
     cancel_requested: bool,
@@ -1191,9 +1330,21 @@ impl ChildHandle {
         }
     }
     fn output(&self) -> ToolOutput {
-        ToolOutput { text: json!({"handle":self.id,"status":self.result.as_ref().map_or("running", |r| r["child_status"].as_str().unwrap_or("unknown")),
+        let mut output = json!({"handle":self.id,"status":self.result.as_ref().map_or("running", |r| r["child_status"].as_str().unwrap_or("unknown")),
             "terminal":self.result.is_some(),"joined":self.joined,"cancel_requested":self.cancel_requested,
-            "remote_cancellation_confirmed":false,"result":self.result,"parent_completion_proven":false}).to_string() }
+            "remote_cancellation_confirmed":false,"result":self.result,"parent_completion_proven":false,
+            "activity":{
+                "model_replies": self.activity.model_replies.load(Ordering::Relaxed),
+                "tool_attempts": self.activity.tool_attempts.load(Ordering::Relaxed),
+                "tool_results": self.activity.tool_results.load(Ordering::Relaxed),
+            },
+        });
+        if let Some(role) = &self.role {
+            output["role"] = json!(role);
+        }
+        ToolOutput {
+            text: output.to_string(),
+        }
     }
 }
 impl Drop for ChildHandle {
@@ -1234,7 +1385,7 @@ impl Engine {
         deadline: Instant,
     ) -> Result<ToolOutput, ToolError> {
         if name == "child_start" {
-            let task = args(input)?.task;
+            let Args { task, role } = args(input)?;
             if ctx.child.is_some() {
                 return Err(ToolError::Denied(
                     "one child handle per parent run/session; never relaunched".into(),
@@ -1261,8 +1412,14 @@ impl Engine {
             let engine = self.clone();
             let role_ctx = RoleContext::new(self, ctx);
             let (ready, admitted) = tokio::sync::oneshot::channel();
-            let (child_id, child_cancel, start_attempt) =
-                (id.clone(), token.clone(), attempt.to_owned());
+            let (child_cancel, start_attempt, child_role) =
+                (token.clone(), attempt.to_owned(), role.clone());
+            let activity = Arc::new(ChildActivity::default());
+            let launch = ChildLaunch {
+                id: id.clone(),
+                ready,
+                activity: activity.clone(),
+            };
             let task = tokio::spawn(async move {
                 engine
                     .execute_role(
@@ -1270,10 +1427,10 @@ impl Engine {
                         &start_attempt,
                         task,
                         None,
-                        "child",
+                        child_role.as_deref().unwrap_or("child"),
                         &child_cancel,
                         deadline,
-                        Some((child_id, ready)),
+                        Some(launch),
                     )
                     .await
             });
@@ -1283,6 +1440,8 @@ impl Engine {
                 cancel: token,
                 parent_store: self.store.clone(),
                 parent_session: ctx.session_id.clone(),
+                role,
+                activity,
                 task: Some(task),
                 result: None,
                 cancel_requested: false,

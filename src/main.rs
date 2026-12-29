@@ -1,5 +1,7 @@
+mod background_cli;
 mod goal_follow;
 mod operator_goal;
+mod operator_stats;
 mod operator_watch;
 mod parallel_review;
 mod session_catalog;
@@ -242,6 +244,39 @@ enum WorkspaceEditCmd {
         #[arg(long)]
         confirm: String,
     },
+    /// Review the inverse of a completed edit. Pass its confirmation to apply.
+    Revert {
+        /// Recovery ID from the edit result.
+        id: String,
+        /// The same effective workspace used for the edit.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Confirmation code from the revert preview.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// List reviewed edit batches by recorded user turn.
+    History {
+        /// Session ID from chat, run or sessions.
+        session: String,
+        /// Select one exact run instead of the recent history.
+        #[arg(long)]
+        run: Option<String>,
+        /// The effective workspace used for the selected turns.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Review an inverse from one turn. Pass its confirmation to apply.
+    Turn {
+        session: String,
+        run: String,
+        /// Original or revision recovery ID shown by workspace-edit history.
+        edit: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// List recovery records or compare one against the workspace.
     Recover {
         id: Option<String>,
@@ -441,6 +476,11 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
+    /// Run an agent in the background and return later to review or cancel.
+    Background {
+        #[command(subcommand)]
+        cmd: background_cli::Command,
+    },
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
@@ -627,6 +667,20 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<session_catalog::Command>,
     },
+    /// Summarize recorded model usage and tool outcomes across local sessions.
+    Stats(operator_stats::Args),
+    /// Inspect current work in one local project.
+    Work {
+        /// Select an exact project within the configured workspace.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Maximum number of work items.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// Print one versioned JSON report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Summarise one session journal (stable JSON on stdout). Read-only.
     Show {
         session: String,
@@ -775,6 +829,8 @@ enum Cmd {
         #[arg(long)]
         allow_grants_change: bool,
     },
+    /// Check profile readiness locally, with optional synthetic provider probes.
+    Doctor(soulsteads_harness::operator_doctor::Args),
     /// Print declared provider capabilities and effective policy.
     Capabilities,
     /// Queue an operator follow-up for a RUNNING session (durable inbox,
@@ -1233,6 +1289,11 @@ async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), Harnes
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = cli.home.clone().unwrap_or_else(|| default_home(cli.system));
+    if let Cmd::Doctor(args) = &cli.cmd {
+        return ExitCode::from(
+            soulsteads_harness::operator_doctor::run(cli.config.as_deref(), &home, args).await,
+        );
+    }
     if let Cmd::WorkspaceEdit {
         cmd: WorkspaceEditCmd::Recover { id, original },
     } = &cli.cmd
@@ -1513,6 +1574,8 @@ async fn main() -> ExitCode {
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
+            | Cmd::Stats(operator_stats::Args { json: false, .. })
+            | Cmd::Work { json: false, .. }
             | Cmd::Watch { .. }
             | Cmd::GoalStatus { human: true, .. }
             | Cmd::GoalStatus {
@@ -1599,6 +1662,8 @@ async fn main() -> ExitCode {
             Cmd::Run { .. }
                 | Cmd::Chat { .. }
                 | Cmd::Sessions { cmd: None, .. }
+                | Cmd::Stats(_)
+                | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
         )
@@ -1616,6 +1681,8 @@ async fn main() -> ExitCode {
             &cli.cmd,
             Cmd::Run { .. }
                 | Cmd::Sessions { cmd: None, .. }
+                | Cmd::Stats(_)
+                | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
                 | Cmd::ObserveConsumer { .. }
@@ -1630,6 +1697,10 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
+        Cmd::Background { cmd } => match background_cli::exec(&mut loaded, &home, cmd).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error, true),
+        },
         Cmd::Excerpt { range, sel } => match reviewed_excerpt(&loaded, &home, &sel, &range) {
             Ok(review) => {
                 println!("{}", json!(review));
@@ -2245,6 +2316,33 @@ async fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e, true),
+            }
+        }
+        Cmd::Stats(args) => match operator_stats::run(&loaded, &home, &args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error, jsonl),
+        },
+        Cmd::Work {
+            workspace,
+            limit,
+            json,
+        } => {
+            let result = session_catalog::project(&loaded, workspace.as_deref())
+                .and_then(|project| {
+                    let project = project.ok_or_else(|| {
+                        HarnessError::Config("work requires an exact recorded project".into())
+                    })?;
+                    soulsteads_harness::operator_work::inspect(
+                        &loaded,
+                        &home,
+                        &project,
+                        limit as usize,
+                    )
+                })
+                .and_then(|report| report.print(json));
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(&error, jsonl),
             }
         }
         Cmd::Watch {
@@ -3153,6 +3251,7 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::Doctor(_) => unreachable!("handled before regular profile loading"),
         Cmd::Capabilities => match build_engine(&loaded, &home, Arc::new(JsonlSink)) {
             Ok(e) => {
                 let provider = e.provider.capabilities();
@@ -3258,9 +3357,18 @@ async fn execute_workspace_edit(
 ) -> ExitCode {
     use soulsteads_harness::workspace_edit;
     let result = async {
-        let (edits, workspace, confirm) = match command {
-            WorkspaceEditCmd::Preview { edits, workspace } => (edits, workspace, None),
-            WorkspaceEditCmd::Apply { edits, workspace, confirm } => (edits, workspace, Some(confirm)),
+        enum Source {
+            Edits(PathBuf),
+            Revert(String),
+            History { session: String, run: Option<String> },
+            Turn { session: String, run: String, edit: String },
+        }
+        let (source, workspace, confirm) = match command {
+            WorkspaceEditCmd::Preview { edits, workspace } => (Source::Edits(edits), workspace, None),
+            WorkspaceEditCmd::Apply { edits, workspace, confirm } => (Source::Edits(edits), workspace, Some(confirm)),
+            WorkspaceEditCmd::Revert { id, workspace, confirm } => (Source::Revert(id), workspace, confirm),
+            WorkspaceEditCmd::History { session, run, workspace } => (Source::History { session, run }, workspace, None),
+            WorkspaceEditCmd::Turn { session, run, edit, workspace, confirm } => (Source::Turn { session, run, edit }, workspace, confirm),
             WorkspaceEditCmd::Recover { .. } => unreachable!("handled without the agent config"),
         };
         let policy = soulsteads_harness::policy::Policy::new(&loaded.config.grants, &loaded.config.limits);
@@ -3275,13 +3383,36 @@ async fn execute_workspace_edit(
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         soulsteads_harness::check_workspace_edit_authority(loaded, home, &workspace)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let request = if edits == std::path::Path::new("-") {
-            workspace_edit::read_edits(std::io::stdin().lock())?
-        } else {
-            workspace_edit::read_edits(std::fs::File::open(edits)?)?
+        let store = SessionStore::new(home, &loaded.config.agent.id).with_single_link(true);
+        if let Source::History { session, run } = &source {
+            return workspace_edit::history::list(&store, session, &workspace, run.as_deref());
+        }
+        let _turn_lock = match (&source, &confirm) {
+            (Source::Turn { session, .. }, Some(_)) => {
+                Some(store.lock_existing_for_read(session).map_err(std::io::Error::other)?)
+            }
+            _ => None,
         };
         let cancel = CancellationToken::new();
-        let review = workspace_edit::preview(&workspace, request, loaded.config.limits.max_write_bytes, &cancel)?;
+        let cap = loaded.config.limits.max_write_bytes;
+        let (review, next) = match &source {
+            Source::Edits(edits) => {
+                let request = if edits == std::path::Path::new("-") {
+                    workspace_edit::read_edits(std::io::stdin().lock())?
+                } else {
+                    workspace_edit::read_edits(std::fs::File::open(edits)?)?
+                };
+                (workspace_edit::preview(&workspace, request, cap, &cancel)?,
+                    "Use workspace-edit apply with the same profile, home, request and --confirm.")
+            }
+            Source::Revert(id) => (workspace_edit::preview_revert(home, &workspace, id, cap, &cancel)?,
+                "Repeat workspace-edit revert with the same profile, home, workspace and --confirm."),
+            Source::Turn { session, run, edit } => (
+                workspace_edit::history::preview(&store, session, run, edit, &workspace, cap, &cancel)?,
+                "Repeat workspace-edit turn with the same session, run, edit ID, profile, home, workspace and --confirm.",
+            ),
+            Source::History { .. } => unreachable!("handled as an offline listing"),
+        };
         let selection = review.cli_confirmation(loaded, home)?;
         if let Some(expected) = confirm {
             if expected != selection.code { return Err(std::io::Error::other("The files, edit request, profile or recovery home changed. Preview again.")); }
@@ -3297,9 +3428,13 @@ async fn execute_workspace_edit(
             }.map_err(std::io::Error::other)??;
             Ok(serde_json::to_value(report)?)
         } else {
-            Ok(serde_json::json!({"status": "review", "workspace": workspace, "confirmation": selection.code,
+            let mut output = serde_json::json!({"status": "review", "workspace": workspace, "confirmation": selection.code,
                 "agent": loaded.config.agent.id, "profile": selection.profile, "home": selection.home,
-                "files": review.changes(), "next": "Use workspace-edit apply with the same profile, home, request and --confirm."}))
+                "files": review.changes(), "next": next});
+            if let Source::Turn { session, run, edit } = source {
+                output["turn"] = serde_json::json!({"session": session, "run": run, "reverts": edit});
+            }
+            Ok(output)
         }
     }.await;
     edit_output(result)
@@ -3563,6 +3698,7 @@ const CHAT_HELP: &str = r"Chat commands
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
   /sessions [all] [archived]   Browse project conversations (TUI only)
+  /history <text>        Find saved project conversations (TUI only)
   /rename <title>         Give the current conversation a title (TUI only)
   /archive · /restore     Hide or return the current conversation (TUI only)
   /parent · /branches     Navigate conversation forks (TUI only)
@@ -3616,6 +3752,7 @@ fn is_session_navigation(command: &str) -> bool {
     matches!(
         command,
         "/sessions"
+            | "/history"
             | "/resume"
             | "/new"
             | "/timeline"
@@ -3639,6 +3776,25 @@ async fn navigate_chat(
     selection: &Selection,
 ) -> bool {
     let arguments = arguments.trim();
+    if command == "/history" {
+        if arguments.is_empty() {
+            ui.notice("Use /history <text> to find saved project conversations.".into());
+            return false;
+        }
+        let store = store.clone();
+        let query = arguments.to_owned();
+        let project = session_catalog::project(loaded, selection.workspace.as_deref());
+        match tokio::task::spawn_blocking(move || {
+            store.search_conversations(project?.as_deref(), &query, false, false, 32, true)
+        })
+        .await
+        {
+            Ok(Ok(found)) => ui.show_search(found, session.as_deref()),
+            Ok(Err(error)) => ui.notice(format!("Could not search conversations: {error}")),
+            Err(_) => ui.notice("Conversation search interrupted.".into()),
+        }
+        return false;
+    }
     if command == "/attach" {
         let (config, selection, home, spec) = (
             loaded.clone(),
@@ -3975,10 +4131,10 @@ async fn review_chat_storage(
         ui.notice("Use /storage, /storage sqlite, /storage postgres, /storage sync, /storage pull or /storage publish.".into());
         return;
     }
-    ctl.lock().unwrap().storage_review = true;
+    ctl.lock().unwrap().external_terminal = true;
     ui.close();
     let result = settings_storage::terminal_review(home, operation, wake).await;
-    ctl.lock().unwrap().storage_review = false;
+    ctl.lock().unwrap().external_terminal = false;
     if wake.is_cancelled() {
         return;
     }
@@ -3999,6 +4155,20 @@ async fn review_chat_storage(
             .await
             .unwrap_or_else(|error| error.to_string()),
     );
+}
+
+async fn edit_chat_draft(
+    ui: &terminal_ui::View,
+    ctl: &std::sync::Mutex<ChatCtl>,
+    wake: &CancellationToken,
+) {
+    ctl.lock().unwrap().external_terminal = true;
+    let outcome = ui.edit_draft(wake).await;
+    ctl.lock().unwrap().external_terminal = false;
+    if let Err(error) = outcome {
+        eprintln!("Could not reopen the terminal: {error}");
+        wake.cancel();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4085,8 +4255,8 @@ async fn chat(
             if c.terminating.is_some() {
                 continue;
             }
-            if c.storage_review && !is_term {
-                // The review child receives the terminal interrupt directly.
+            if c.external_terminal && !is_term {
+                // The foreground child receives the terminal interrupt directly.
                 continue;
             }
             match (&c.current, is_term) {
@@ -4147,6 +4317,11 @@ async fn chat(
         // Opening a TUI, including configuration, is an inspect-only action.
         // Don't initialize the engine or start MCP until the operator submits work.
         if let Some(ui) = view.as_ref() {
+            ui.set_draft_scope(
+                &home,
+                &loaded.config.agent.id,
+                session_catalog::project(&loaded, sel.workspace.as_deref()),
+            );
             let mut configured = loaded.config.provider.clone();
             if let Some(model) = &sel.model {
                 configured.model = Some(model.clone());
@@ -4227,8 +4402,12 @@ async fn chat(
                         );
                     }
                 };
-                let t = line.trim();
-                let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+                let t = line.text.trim();
+                let (command, arguments) = line.command();
+                if command == terminal_ui::EDIT_DRAFT {
+                    edit_chat_draft(ui, &ctl, &wake).await;
+                    continue;
+                }
                 if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                     ui.notice("Finish with /config save or /config cancel first.".into());
                     continue;
@@ -4350,7 +4529,7 @@ async fn chat(
                     continue;
                 }
                 match command {
-                    "" => {}
+                    _ if t.is_empty() => {}
                     "/config" => {
                         ui.notice(config_wizard.command(arguments, &loaded, &home, sel.model.as_deref()));
                         if let Some((path, digest)) = config_wizard.take_first_saved() {
@@ -4447,7 +4626,7 @@ async fn chat(
                 .is_cancelled()
                 .then_some(i32::from(exit_code(RunStatus::Cancelled)))
         });
-        let (engine, host) = match (prepared, stop_code) {
+        let (mut engine, host) = match (prepared, stop_code) {
             (Ok(x), None) if input_error.is_none() => x,
             (Ok((engine, host)), code) => {
                 // Drop the owners after bounded shutdown so any remaining process
@@ -4547,11 +4726,17 @@ async fn chat(
                 },
                 _ = wake.cancelled() => break,
             };
-            let t = line.trim();
+            let t = line.text.trim();
             if t.is_empty() {
                 continue;
             }
-            let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+            let (command, arguments) = line.command();
+            if command == terminal_ui::EDIT_DRAFT {
+                if let Some(ui) = &view {
+                    edit_chat_draft(ui, &ctl, &wake).await;
+                }
+                continue;
+            }
             if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                 notice!("Finish with /config save or /config cancel first.");
                 continue;
@@ -4625,7 +4810,7 @@ async fn chat(
             }
             let mut skill = None;
             let mut retry = None;
-            let mut task = line.as_str();
+            let mut task = line.text.as_str();
             let compact = match command {
                 "/exit" | "/quit" => break,
                 "/help" => {
@@ -4824,6 +5009,12 @@ async fn chat(
                 allow_grants_change,
             };
             if let Some(ui) = &view {
+                soulsteads_harness::interactive::install_terminal_questions(
+                    &mut engine,
+                    &loaded,
+                    &home,
+                    ui.clone(),
+                );
                 ui.begin_turn(task);
             }
             let turn = async {
@@ -4917,5 +5108,5 @@ async fn shutdown_bounded(h: &soulsteads_harness::mcp::McpHost) {
 struct ChatCtl {
     current: Option<CancellationToken>,
     terminating: Option<i32>,
-    storage_review: bool,
+    external_terminal: bool,
 }

@@ -3,12 +3,13 @@
 mod json_refusal;
 pub(super) mod replay;
 mod sse;
-mod wire_json;
+pub(super) mod wire_json;
 
 use super::{
-    openai::{declared, endpoint_hash, json_error_position, read_json_response, transport_detail},
+    openai::{declared, endpoint_hash, json_error_position, read_json_response, transport_failure},
     *,
 };
+use crate::reasoning::ReasoningPolicy;
 use serde_json::json;
 use std::{net::IpAddr, time::Duration};
 
@@ -22,6 +23,7 @@ pub(super) struct Responses {
     vision: bool,
     stream: bool,
     encrypted_replay: bool,
+    reasoning: Option<ReasoningPolicy>,
     identity: uuid::Uuid,
 }
 
@@ -51,10 +53,8 @@ pub(super) fn base_url(cfg: &ProviderConfig) -> Result<reqwest::Url, HarnessErro
 
 impl Responses {
     pub(super) fn from_config(cfg: &ProviderConfig) -> Result<Self, HarnessError> {
-        if cfg.reasoning.is_some() {
-            return Err(HarnessError::Unsupported(
-                "Responses reasoning-item replay is not implemented".into(),
-            ));
+        if let Some(reasoning) = &cfg.reasoning {
+            reasoning.validate(cfg)?;
         }
         let model = cfg.resolve_model()?;
         let mut url = base_url(cfg)?;
@@ -65,11 +65,12 @@ impl Responses {
         let path = format!("{}/responses", url.path().trim_end_matches('/'));
         url.set_path(&path);
         crate::tls::ensure_provider();
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .no_proxy()
+            .no_proxy();
+        let client = with_read_timeout(builder, cfg.read_timeout_secs)?
             .build()
             .map_err(|_| {
                 HarnessError::provider("client_build", "could not build Responses client")
@@ -84,6 +85,7 @@ impl Responses {
             vision: cfg.vision.unwrap_or(false),
             stream: cfg.stream.unwrap_or(false),
             encrypted_replay: cfg.responses_encrypted_replay.unwrap_or(false),
+            reasoning: cfg.reasoning.clone(),
             identity: uuid::Uuid::new_v4(),
         })
     }
@@ -95,7 +97,7 @@ fn request_body(
     vision: bool,
     req: &ModelRequest,
 ) -> Result<Value, HarnessError> {
-    request_body_inner(model, configured_cap, vision, req, None)
+    request_body_inner(model, configured_cap, vision, req, None, None)
 }
 
 fn request_body_inner(
@@ -104,12 +106,8 @@ fn request_body_inner(
     vision: bool,
     req: &ModelRequest,
     replay: Option<&replay::State>,
+    reasoning: Option<&ReasoningPolicy>,
 ) -> Result<Value, HarnessError> {
-    if req.reasoning_effort.is_some() {
-        return Err(HarnessError::Unsupported(
-            "Responses reasoning-item replay is not implemented".into(),
-        ));
-    }
     check_images(vision, req)?;
     if let Some(state) = replay {
         state.validate_length(req.messages.len())?;
@@ -170,6 +168,18 @@ fn request_body_inner(
     if replay.is_some() {
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
+    if let Some(effort) = req.reasoning_effort {
+        if replay.is_none()
+            || !reasoning.is_some_and(|policy| {
+                policy.model == model && policy.supported_levels.contains(&effort)
+            })
+        {
+            return Err(HarnessError::Unsupported(
+                "reasoning effort is not declared for the configured Responses model".into(),
+            ));
+        }
+        body["reasoning"] = json!({"effort": effort});
+    }
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(
             req.tools
@@ -207,7 +217,14 @@ impl Responses {
         mut replay_state: Option<&mut replay::State>,
     ) -> Result<ModelResponse, HarnessError> {
         let mut body = if let Some(state) = replay_state.as_deref() {
-            request_body_inner(&self.model, self.max_tokens, self.vision, req, Some(state))?
+            request_body_inner(
+                &self.model,
+                self.max_tokens,
+                self.vision,
+                req,
+                Some(state),
+                self.reasoning.as_ref(),
+            )?
         } else {
             request_body(&self.model, self.max_tokens, self.vision, req)?
         };
@@ -219,13 +236,7 @@ impl Responses {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                HarnessError::provider_at(
-                    "send",
-                    "transport",
-                    transport_detail("sending the Responses request failed", &e),
-                )
-            })?;
+            .map_err(|e| transport_failure("send", "sending the Responses request failed", &e))?;
         let expected = replay_state.as_ref().map(|_| self.model.as_str());
         let mut item = None;
         let parsed = if stream && response.status().is_success() {
@@ -239,7 +250,13 @@ impl Responses {
             .await
         } else {
             read_json_response(response, req.max_response_bytes, Some(&self.key), |bytes| {
-                parse_response_with_replay(bytes, &self.key, expected, &mut item)
+                parse_response_with_replay(
+                    bytes,
+                    &self.key,
+                    expected,
+                    body["reasoning"]["effort"].as_str(),
+                    &mut item,
+                )
             })
             .await
         };
@@ -274,6 +291,10 @@ impl Provider for Responses {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn reasoning_policy(&self) -> Option<&ReasoningPolicy> {
+        self.reasoning.as_ref()
     }
 
     fn endpoint_id(&self) -> String {
@@ -325,18 +346,19 @@ fn unsupported(detail: &'static str) -> HarnessError {
 
 #[cfg(test)]
 fn parse_response(buf: &[u8], key: &str) -> Result<ModelResponse, HarnessError> {
-    parse_response_with_replay(buf, key, None, &mut None)
+    parse_response_with_replay(buf, key, None, None, &mut None)
 }
 
 fn parse_response_with_replay(
     buf: &[u8],
     key: &str,
     expected_model: Option<&str>,
+    expected_effort: Option<&str>,
     item: &mut Option<replay::Item>,
 ) -> Result<ModelResponse, HarnessError> {
     let response = wire_json::parse(buf)
         .map_err(|e| invalid(format!("not JSON: {}", json_error_position(&e))))?;
-    json_refusal::check(&response, key)?;
+    json_refusal::check(&response, key, expected_model, expected_effort)?;
     decode_with_replay(&response, key, false, expected_model, item)
 }
 
@@ -349,6 +371,31 @@ fn decode_response(
     decode_with_replay(response, key, streamed, None, &mut None)
 }
 
+// A documented generation ceiling is a terminal limit, but none of its
+// unfinished output items are usable. Preserve only bounded typed metadata.
+fn decode_output_limit(
+    response: &Value,
+    key: &str,
+    expected_model: Option<&str>,
+) -> Option<ModelResponse> {
+    if response["object"] != "response"
+        || response["status"] != "incomplete"
+        || !response["error"].is_null()
+        || response["incomplete_details"]["reason"] != "max_output_tokens"
+        || !response["output"].is_array()
+        || expected_model.is_some_and(|model| response["model"].as_str() != Some(model))
+    {
+        return None;
+    }
+    let served_model = response["model"]
+        .as_str()
+        .and_then(|model| safe_served_model(model, Some(key)));
+    Some(ModelResponse::output_limit(
+        response_usage(response),
+        served_model,
+    ))
+}
+
 fn decode_with_replay(
     response: &Value,
     key: &str,
@@ -358,6 +405,11 @@ fn decode_with_replay(
 ) -> Result<ModelResponse, HarnessError> {
     if response["object"] != "response" || !response["status"].is_string() {
         return Err(invalid("expected a Responses object with status"));
+    }
+    if !streamed {
+        if let Some(limited) = decode_output_limit(response, key, expected_model) {
+            return Ok(limited);
+        }
     }
     if response["status"] != "completed"
         || !response["error"].is_null()
@@ -643,6 +695,35 @@ mod tests {
             assert_eq!(facts.stage, "response_validation");
             assert_eq!(facts.usage, Some(expected));
             assert_eq!(facts.served_model.as_deref(), Some("reported-model"));
+        }
+    }
+
+    #[test]
+    fn json_refusal_accepts_only_a_declared_effort_echo() {
+        let response = json!({"object":"response","id":"resp_test","status":"completed",
+            "model":"pinned-model", "reasoning":{"effort":"low","summary":null},
+            "usage":{"output_tokens":11,"output_tokens_details":{"reasoning_tokens":7}},
+            "output":[{"type":"message","id":"msg_test","role":"assistant","status":"completed",
+                "content":[{"type":"refusal","refusal":"private refusal bytes"}]}]});
+        let body = serde_json::to_vec(&response).unwrap();
+        for (model, effort, expected) in [
+            (Some("pinned-model"), Some("low"), "response_refusal"),
+            (Some("pinned-model"), Some("high"), "malformed_response"),
+            (Some("different-model"), Some("low"), "malformed_response"),
+            (None, None, "malformed_response"),
+        ] {
+            let error = parse_response_with_replay(&body, "fixture-key", model, effort, &mut None)
+                .expect_err("a refusal must not produce an engine response");
+            assert!(!error.to_string().contains("private refusal bytes"));
+            let HarnessError::Provider { kind, facts, .. } = error else {
+                panic!("expected a provider error");
+            };
+            assert_eq!(kind, expected);
+            if kind == "response_refusal" {
+                let usage = facts.and_then(|facts| facts.usage).unwrap();
+                assert_eq!(usage.completion_tokens, Some(11));
+                assert_eq!(usage.details.reasoning_output_tokens, Some(7));
+            }
         }
     }
 

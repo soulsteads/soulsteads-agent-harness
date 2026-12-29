@@ -35,6 +35,7 @@ pub(super) struct Picker {
 #[derive(PartialEq, Eq)]
 enum Mode {
     Sessions,
+    Search,
     Profiles,
     Continuation,
     Timeline,
@@ -107,6 +108,49 @@ impl Picker {
                 _ => " Saved sessions ",
             },
             mode: Mode::Sessions,
+            review: false,
+        }
+    }
+
+    pub(super) fn search(
+        found: soulsteads_harness::journal::catalog::ConversationMatches,
+        current: Option<&str>,
+    ) -> Self {
+        let heading = match (found.matches.is_empty(), found.limited) {
+            (true, true) => " No matches · limited ",
+            (true, false) => " No project matches ",
+            (false, true) => " Matches · limited ",
+            (false, false) => " Project matches ",
+        };
+        let entries = found
+            .matches
+            .into_iter()
+            .map(|hit| {
+                let title = safe(hit.snippet.as_deref().unwrap_or_default(), 440, false);
+                let model = hit.record.map_or_else(
+                    || "Title".to_string(),
+                    |n| format!("{} · record {n}", hit.source),
+                );
+                Entry {
+                    searchable: format!("{} {title} {model}", hit.session_id).to_lowercase(),
+                    title,
+                    model,
+                    age: "Match".into(),
+                    id: hit.session_id,
+                    comparison: Vec::new(),
+                    resume: false,
+                    turn: None,
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            query: String::new(),
+            selected: 0,
+            page_size: 0,
+            current: current.map(str::to_owned),
+            heading,
+            mode: Mode::Search,
             review: false,
         }
     }
@@ -213,7 +257,9 @@ impl Picker {
                     });
             }
             KeyCode::Enter if !self.review && self.page_size != 0 => {
-                if self.mode != Mode::Sessions && self.matching().nth(self.selected).is_some() {
+                if !matches!(self.mode, Mode::Sessions | Mode::Search)
+                    && self.matching().nth(self.selected).is_some()
+                {
                     self.review = true;
                     self.page_size = 0;
                     return KeyAction::Keep;
@@ -345,6 +391,8 @@ impl Picker {
                     } else {
                         "  No matching turns"
                     }
+                } else if self.mode == Mode::Search {
+                    "  No matching conversations"
                 } else if self.query.is_empty() && self.mode == Mode::Profiles {
                     "  No compatible profiles"
                 } else if self.mode == Mode::Profiles {
@@ -397,10 +445,12 @@ impl Picker {
             Paragraph::new(lines).block(block(self.heading, EDGE)),
             items,
         );
-        let shortcuts = if self.mode != Mode::Sessions {
+        let shortcuts = if !matches!(self.mode, Mode::Sessions | Mode::Search) {
             " ↑↓ · Enter review · Esc back"
         } else if compact {
             " ↑↓ · Enter open · Esc back"
+        } else if self.mode == Mode::Search {
+            "  ↑/↓ select · Enter open · Esc back · Type to filter these results"
         } else {
             "  ↑/↓ select · Enter open · Esc back · /resume ID for older sessions"
         };

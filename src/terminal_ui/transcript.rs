@@ -155,6 +155,10 @@ impl Panel {
                 .chain([
                     styled("Alt+Enter  New line", MUTED),
                     styled("Ctrl-P/Ctrl-N  Recall prompts", MUTED),
+                    styled(
+                        "F9  Stash, restore, delete or externally edit drafts",
+                        MUTED,
+                    ),
                     styled("F2 activity · F3/F4 choose turn", MUTED),
                     styled("F6 sessions · F7 models · F8 storage", MUTED),
                     styled("Esc  Cancel active work", MUTED),

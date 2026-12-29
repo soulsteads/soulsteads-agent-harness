@@ -1356,7 +1356,10 @@ async fn parallel_review_refuses_unbound_or_changed_peers_before_network() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_review_normalizes_overlaps_without_replaying_writes() {
     let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
+    // Absolute tool paths must use the granted root, including on macOS
+    // where the temporary directory may start with the /var alias.
+    let root = tmp.path().canonicalize().unwrap();
+    let d = root.as_path();
     let peer = peer(false).await;
     let mut schedule = model_schedule();
     let path = d.join("ws/docs/plan.txt");

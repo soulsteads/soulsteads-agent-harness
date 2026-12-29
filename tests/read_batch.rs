@@ -440,6 +440,19 @@ async fn fresh_engine_reopens_batch_as_one_ordinary_result_without_rereading() {
 
 #[tokio::test]
 async fn cancellation_after_durable_attempt_stops_before_any_constituent_charge() {
+    assert_batch_cancels(batch_args()).await;
+}
+
+#[tokio::test]
+async fn cancellation_after_parallel_attempt_returns_no_source_windows() {
+    assert_batch_cancels(json!({"windows":[
+        {"path":"source","start_line":1,"end_line":1},
+        {"path":"other","start_line":1,"end_line":1}
+    ],"parallel":true}))
+    .await;
+}
+
+async fn assert_batch_cancels(batch: Value) {
     use soulsteads_harness::events::{Envelope, EventSink};
     use std::sync::Arc;
     struct CancelOnAttempt(CancellationToken);
@@ -451,7 +464,7 @@ async fn cancellation_after_durable_attempt_stops_before_any_constituent_charge(
         }
     }
     let d = tempfile::tempdir().unwrap();
-    let srv = start(vec![batch_calls(&[batch_args()])]).await;
+    let srv = start(vec![batch_calls(&[batch])]).await;
     let mut s = Setup::new(d.path(), &srv.url);
     s.tools = TOOLS;
     std::fs::write(s.workspace().join("source"), "needle").unwrap();
@@ -469,10 +482,9 @@ async fn cancellation_after_durable_attempt_stops_before_any_constituent_charge(
             .count(),
         1
     );
-    assert_eq!(
-        journal.iter().find(|r| r["kind"] == "tool_result").unwrap()["status"],
-        "cancelled"
-    );
+    let tool_result = journal.iter().find(|r| r["kind"] == "tool_result").unwrap();
+    assert_eq!(tool_result["status"], "cancelled");
+    assert!(!tool_result["content"].as_str().unwrap().contains("needle"));
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
 
@@ -825,4 +837,130 @@ async fn rust_macro_finds_exact_declarative_headers_without_invocations() {
     );
     assert!(rows.iter().all(|row| row["path"] == "src/a.rs"));
     assert_eq!(result["incomplete"], false);
+}
+
+#[tokio::test]
+async fn explicit_windows_match_serial_output_and_preserve_outer_call_order() {
+    let d = tempfile::tempdir().unwrap();
+    let windows = json!({"windows":[
+        {"path":"z.txt","start_line":2,"end_line":3},
+        {"path":"a.txt","start_line":1,"end_line":2}
+    ]});
+    let mut parallel = windows.clone();
+    parallel["parallel"] = json!(true);
+    let server = start(vec![
+        batch_calls(&[windows, parallel]),
+        ok(text_body("done")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &server.url);
+    s.tools = &["read_file", "read_batch"];
+    std::fs::write(s.workspace().join("z.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+    std::fs::write(s.workspace().join("a.txt"), "alpha\nbeta\ncharlie\n").unwrap();
+    let (engine, _) = s.engine();
+    let result = run(&engine).await;
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(result.tool_calls, 6);
+    let wire = server.requests.lock().unwrap();
+    let followup: Value = serde_json::from_str(&wire[1]).unwrap();
+    let msgs: Vec<_> = followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|msg| msg["role"] == "tool")
+        .collect();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["tool_call_id"], "b0");
+    assert_eq!(msgs[1]["tool_call_id"], "b1");
+    assert_eq!(msgs[0]["content"], msgs[1]["content"]);
+    let body: Value = serde_json::from_str(msgs[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(body["incomplete"], false);
+    assert_eq!(body["rows"][0]["path"], "z.txt");
+    assert_eq!(
+        body["rows"][0]["text"],
+        "[range complete]\n2: two\n3: three"
+    );
+    assert_eq!(body["rows"][1]["path"], "a.txt");
+    assert_eq!(
+        body["rows"][1]["text"],
+        "[range complete]\n1: alpha\n2: beta"
+    );
+}
+
+#[tokio::test]
+async fn explicit_windows_refuse_expanded_grants_aliases_and_invalid_shapes() {
+    let temp = tempfile::tempdir().unwrap();
+    for (tools, approval, denial) in [
+        (&["read_batch"][..], "", "not granted"),
+        (
+            &["read_batch", "read_file"][..],
+            r#"approval = { read_file = "ask" }"#,
+            "approval mode allow",
+        ),
+    ] {
+        let root = tempfile::tempdir_in(temp.path()).unwrap();
+        let server = start(vec![
+            batch_calls(&[
+                json!({"windows":[{"path":"a.txt","start_line":1,"end_line":1}],"parallel":true}),
+            ]),
+            ok(text_body("done")),
+        ])
+        .await;
+        let mut setup = Setup::new(root.path(), &server.url);
+        setup.tools = tools;
+        setup.grants_extra = approval;
+        std::fs::write(setup.workspace().join("a.txt"), "private-marker\n").unwrap();
+        let (engine, sink) = setup.engine();
+        run(&engine).await;
+        let output = tool_outputs(&sink);
+        assert_eq!(output.len(), 1);
+        assert!(output[0].contains(denial), "{output:?}");
+        assert!(!output[0].contains("private-marker"));
+    }
+    let root = tempfile::tempdir_in(temp.path()).unwrap();
+    let valid = json!({"path":"a.txt","start_line":1,"end_line":1});
+    let server = start(vec![
+        batch_calls(&[
+            json!({"windows":[valid,{"path":"./a.txt","start_line":2,"end_line":2}],"parallel":true}),
+            json!({"windows":[{"path":"a.txt","start_line":1,"end_line":41}],"parallel":true}),
+            json!({"windows":[valid],"pattern":"x","path":"."}),
+            json!({"windows":[{"path":"../outside","start_line":1,"end_line":1}],"parallel":true}),
+            json!({"windows":[{"path":"link.txt","start_line":1,"end_line":1},{"path":"hard.txt","start_line":1,"end_line":1}],"parallel":true}),
+        ]),
+        ok(text_body("done")),
+    ]).await;
+    let mut setup = Setup::new(root.path(), &server.url);
+    setup.tools = TOOLS;
+    let outside = root.path().join("outside");
+    std::fs::write(&outside, "private-marker\n").unwrap();
+    std::os::unix::fs::symlink(&outside, setup.workspace().join("link.txt")).unwrap();
+    std::fs::hard_link(&outside, setup.workspace().join("hard.txt")).unwrap();
+    let (engine, sink) = setup.engine();
+    run(&engine).await;
+    let outputs = tool_outputs(&sink);
+    assert_eq!(outputs.len(), 5, "{outputs:?}");
+    for (output, marker) in outputs.iter().zip([
+        "distinct file path",
+        "at most 40 lines",
+        "cannot be combined",
+        "path traversal",
+        "hard-linked batch file refused",
+    ]) {
+        assert!(output.contains(marker), "{output}");
+        assert!(!output.contains("private-marker"));
+    }
+    let result: Value = serde_json::from_str(&outputs[4]).unwrap();
+    assert_eq!(result["rows"][0]["status"], "denied");
+    assert_eq!(result["rows"][1]["status"], "denied");
+    assert_eq!(result["incomplete"], true);
+}
+
+fn tool_outputs(sink: &soulsteads_harness::events::VecSink) -> Vec<String> {
+    sink.events()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            Event::ToolResult { name, output, .. } if name == "read_batch" => Some(output),
+            _ => None,
+        })
+        .collect()
 }

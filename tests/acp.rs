@@ -163,6 +163,27 @@ async fn new_session(
     Ok(r.session_id.0.to_string())
 }
 
+// Session discovery can follow the attachment response. Finish with a close
+// request so the SDK keeps reading until the agent flushes that notification.
+async fn close_after_commands(
+    cx: &ConnectionTo<Agent>,
+    rec: &Rec,
+    sid: &str,
+    announcements: usize,
+) -> Result<(), acp::Error> {
+    cx.send_request(s::CloseSessionRequest::new(sid.to_owned()))
+        .block_task()
+        .await?;
+    assert_eq!(
+        rec.for_session(sid)
+            .iter()
+            .filter(|u| matches!(u, s::SessionUpdate::AvailableCommandsUpdate(_)))
+            .count(),
+        announcements
+    );
+    Ok(())
+}
+
 async fn prompt(
     cx: &ConnectionTo<Agent>,
     sid: &str,
@@ -892,7 +913,7 @@ async fn session_cancel_while_a_permission_request_is_pending_does_not_wait_for_
 }
 
 #[tokio::test]
-async fn unsupported_methods_and_content_are_refused_with_protocol_errors() {
+async fn unknown_mode_and_unsupported_content_are_refused_with_protocol_errors() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![ok(text_body("link ok"))]).await;
     let s = Setup::new(d.path(), &srv.url);
@@ -904,13 +925,13 @@ async fn unsupported_methods_and_content_are_refused_with_protocol_errors() {
             assert_eq!(code(&e), -32600);
             init(&cx).await;
             let sid = new_session(&cx, &s.workspace()).await?;
-            // unsupported methods -> method not found
+            // Unknown mode IDs are invalid parameters for the supported method.
             let e = cx
                 .send_request(s::SetSessionModeRequest::new(sid.clone(), "x"))
                 .block_task()
                 .await
                 .unwrap_err();
-            assert_eq!(code(&e), -32601);
+            assert_eq!(code(&e), -32602);
             // unsupported content types are refused, never dropped
             let img = vec![s::ContentBlock::Image(s::ImageContent::new(
                 "AAAA",
@@ -1401,7 +1422,7 @@ async fn result_identity_and_truncation_match_live_and_after_load() {
             cx.send_request(s::LoadSessionRequest::new(sid.clone(), s.workspace()))
                 .block_task()
                 .await?;
-            Ok(())
+            close_after_commands(&cx, &rec2, &sid, 1).await
         })
         .await
         .unwrap();
@@ -1525,7 +1546,13 @@ async fn interrupted_attempt_is_never_replayed_through_acp() {
             cx.send_request(s::ResumeSessionRequest::new(sid, s.workspace()))
                 .block_task()
                 .await?;
-            assert!(resumed.for_session(sid).is_empty());
+            assert!(
+                resumed
+                    .for_session(sid)
+                    .iter()
+                    .all(|notice| matches!(notice, s::SessionUpdate::AvailableCommandsUpdate(_))),
+                "resume may discover commands, but must not replay history"
+            );
             let e = prompt(&cx, sid, text("go on")).await.unwrap_err();
             assert_eq!(code(&e), -32600);
             assert_eq!(e.data.as_ref().unwrap()["code"], "interrupted_effect");
@@ -1623,14 +1650,8 @@ async fn sessions_per_connection_are_capped_with_a_protocol_error() {
             // re-loading a session this connection already holds is not a new session
             cx.send_request(s::LoadSessionRequest::new(a.clone(), s.workspace()))
                 .block_task()
-                .await
-                .map(|_| ())
-                .or_else(|e| {
-                    // load may be refused for other reasons (no turns yet); never for the cap
-                    assert!(!e.message.contains("session limit"), "{}", e.message);
-                    Ok::<(), acp::Error>(())
-                })?;
-            Ok(())
+                .await?;
+            close_after_commands(&cx, &rec, &a, 2).await
         })
         .await
         .unwrap();
@@ -2908,9 +2929,9 @@ async fn malformed_frames_get_protocol_errors_and_the_connection_survives() {
     // unknown method
     let v = p.call(3, "bogus/method", json!({})).await;
     assert_eq!(v["error"]["code"], -32601, "{v}");
-    // a method that exists in the spec but is not advertised by this agent
+    // An advertised delete needs an actual session ID.
     let v = p.call(5, "session/delete", json!({})).await;
-    assert_eq!(v["error"]["code"], -32601, "{v}");
+    assert_eq!(v["error"]["code"], -32602, "{v}");
     // a client-side method sent to the agent is not served either
     let v = p
         .call(6, "fs/read_text_file", json!({"sessionId":"x","path":"/x"}))
@@ -3744,8 +3765,8 @@ async fn acp_session_new_with_a_cwd_overlapping_a_skills_root_is_refused() {
                     bad.display()
                 );
             }
-            new_session(&cx, &ws).await?;
-            Ok(())
+            let sid = new_session(&cx, &ws).await?;
+            close_after_commands(&cx, &rec, &sid, 1).await
         })
         .await
         .unwrap();
@@ -3980,6 +4001,7 @@ async fn inline_image_frame_over_transport_ceiling_never_reaches_provider() {
         )
         .await;
     let sid = new["result"]["sessionId"].as_str().unwrap();
+    commands::assert_discovery(&p.recv().await, sid);
     let journal = s.session_path(sid);
     let before = std::fs::read(&journal).unwrap();
     // The media is below the decoded limit. Its base64 plus the ACP envelope
@@ -4116,6 +4138,18 @@ async fn model_window_checkpoints_acp_and_reopens_with_verified_context_without_
         1
     );
 }
+
+#[path = "acp/commands.rs"]
+mod commands;
+
+#[path = "acp/delete.rs"]
+mod delete;
+
+#[path = "acp/controls.rs"]
+mod controls;
+
+#[path = "acp/questions.rs"]
+mod questions;
 
 #[path = "acp/skill_picker.rs"]
 mod skill_picker;

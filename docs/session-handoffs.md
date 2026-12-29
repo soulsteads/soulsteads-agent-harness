@@ -26,8 +26,11 @@ intermediate tool calls, tool responses and approvals.
 
 **Read every turn before confirming.** Chat is plain text. People and models
 can repeat private information in it, including facts from a tool response.
-Harness checks for known local paths and attachment markers. It cannot identify
-every secret. Anyone with access to the file can read its contents.
+Harness checks for attachment markers and known local paths, including the
+configured and resolved absolute paths of the workspace, profile directory,
+home and skill roots. If a turn contains one of these paths, you can still
+export the turn count without `--include-chat`. Harness cannot identify every
+secret or every possible alias. Anyone with access to the file can read it.
 
 ## Example with two homes
 

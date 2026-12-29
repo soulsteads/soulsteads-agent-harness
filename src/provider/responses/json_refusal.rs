@@ -4,7 +4,12 @@ use super::{
     credential_echo, invalid, response_usage, safe_served_model, unsupported, HarnessError, Value,
 };
 
-pub(super) fn check(response: &Value, key: &str) -> Result<(), HarnessError> {
+pub(super) fn check(
+    response: &Value,
+    key: &str,
+    expected_model: Option<&str>,
+    expected_effort: Option<&str>,
+) -> Result<(), HarnessError> {
     // The ordinary decoder owns failed/incomplete responses and all output
     // other than exactly one assistant message containing one refusal.
     if response["object"] != "response"
@@ -33,7 +38,9 @@ pub(super) fn check(response: &Value, key: &str) -> Result<(), HarnessError> {
     }
     if !nonblank(&response["id"])
         || !nonblank(&item["id"])
-        || !refusal_response_fields(response)
+        || (expected_effort.is_some()
+            && expected_model.is_some_and(|model| response["model"].as_str() != Some(model)))
+        || !refusal_response_fields(response, expected_effort)
         || !plain_message_fields(item)
     {
         return Err(invalid("invalid Responses standalone refusal envelope"));
@@ -63,7 +70,7 @@ pub(super) fn check(response: &Value, key: &str) -> Result<(), HarnessError> {
 
 // A refusal accepts request echoes for the adapter's plain text and direct
 // function slice. Other documented capabilities may appear as null defaults.
-fn refusal_response_fields(response: &Value) -> bool {
+fn refusal_response_fields(response: &Value, expected_effort: Option<&str>) -> bool {
     valid_fields(response, |name, value| match name {
         "id" | "model" => nonblank(value),
         "object" | "status" => value.is_string(),
@@ -80,8 +87,12 @@ fn refusal_response_fields(response: &Value) -> bool {
         "background" | "store" => value.is_null() || value == false,
         "reasoning" => {
             value.is_null()
-                || valid_fields(value, |field, setting| {
-                    matches!(field, "effort" | "summary" | "generate_summary") && setting.is_null()
+                || valid_fields(value, |field, setting| match field {
+                    "effort" => {
+                        setting.is_null() || expected_effort.is_some_and(|effort| setting == effort)
+                    }
+                    "summary" | "generate_summary" => setting.is_null(),
+                    _ => false,
                 })
         }
         "text" => value.is_null() || plain_text_config(value),

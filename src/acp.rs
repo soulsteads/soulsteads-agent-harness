@@ -33,6 +33,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+mod commands;
+mod controls;
+mod question;
 mod skill_picker;
 mod steering;
 mod websocket;
@@ -115,8 +118,8 @@ impl TryFrom<Value> for PromptRequest {
 
 struct Session {
     workspace: PathBuf,
-    /// Optional selection for this ACP attachment; not stored in the journal.
-    model: Mutex<Option<String>>,
+    /// These selections apply while this editor attachment is open.
+    selection: Mutex<controls::Selection>,
     picker: OnceLock<skill_picker::Picker>,
     /// MCP servers the ACP client supplied for this session (stdio only), when
     /// the operator enabled `acp.client_mcp_servers`. Every tool asks.
@@ -135,7 +138,7 @@ impl Session {
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
-            model: Mutex::new(None),
+            selection: Mutex::new(controls::Selection::default()),
             picker: OnceLock::new(),
             client_mcp,
             active: Mutex::new(None),
@@ -150,6 +153,7 @@ struct PromptTurn {
     session: Arc<Session>,
     sid: String,
     input: PromptInput,
+    selection: controls::Selection,
     cancel: CancellationToken,
     acp_cancellation: Option<AcpCancellation>,
 }
@@ -163,6 +167,7 @@ struct ActiveTurn {
 enum PromptInput {
     Task(String, Vec<crate::image::ImageRef>),
     LocalSkill { task: String, name: String },
+    SessionCommand(commands::Command),
     Retry,
 }
 
@@ -171,6 +176,7 @@ struct Shared {
     home: PathBuf,
     initialized: AtomicBool,
     goal_status: OnceLock<bool>,
+    operator_questions: OnceLock<bool>,
     stdio_config_options: OnceLock<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     pending_load: Mutex<Option<String>>,
@@ -1057,6 +1063,46 @@ impl Shared {
         self.sessions.lock().unwrap().remove(key);
     }
 
+    /// ACP defines deletion as removal from session/list. Reuse the local
+    /// archive operation and retain the journal for explicit operator recovery.
+    /// A failed archive leaves the attachment and its slot intact.
+    fn delete_session(
+        &self,
+        req: &s::DeleteSessionRequest,
+    ) -> Result<s::DeleteSessionResponse, acp::Error> {
+        self.require_init()?;
+        let sid: &str = &req.session_id.0;
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| invalid_params("attach the session on this connection first"))?;
+        if self.pending_load.lock().unwrap().as_deref() == Some(sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
+        let active = session.active.lock().unwrap();
+        if active.is_some() || session.closing.load(Ordering::Acquire) {
+            return Err(invalid_params(
+                "finish or cancel the active turn before removing this session",
+            ));
+        }
+        // Recheck a potentially replaced workspace before taking the store
+        // lock. change_session verifies the project again under that lock.
+        if self.workspace(&session.workspace)? != session.workspace {
+            return Err(invalid_params("the session workspace has changed"));
+        }
+        SessionStore::new(&self.home, &self.loaded.config.agent.id)
+            .change_session(
+                sid,
+                Some(&session.workspace),
+                crate::journal::catalog::Change::Archive,
+            )
+            .map_err(|e| map_harness(&e))?;
+        session.closing.store(true, Ordering::Release);
+        sessions.remove(sid);
+        Ok(s::DeleteSessionResponse::new())
+    }
+
     fn begin_close(&self, sid: &str) -> Result<Option<Arc<Session>>, acp::Error> {
         self.require_init()?;
         let sessions = self.sessions.lock().unwrap();
@@ -1126,93 +1172,6 @@ impl Shared {
         .map_err(|e| map_harness(&e))
     }
 
-    fn model_choices(&self) -> Vec<&str> {
-        let Ok(default) = self.loaded.config.provider.resolve_model_id() else {
-            return Vec::new();
-        };
-        let mut choices = vec![default];
-        for model in &self.loaded.config.acp.model_choices {
-            let model = model.as_str();
-            if !model.is_empty() && model.trim() == model && !choices.contains(&model) {
-                choices.push(model);
-            }
-        }
-        choices
-    }
-
-    fn model_options(&self, selected: Option<&str>) -> Option<Vec<s::SessionConfigOption>> {
-        let choices = self.model_choices();
-        let default = *choices.first()?;
-        let options = choices
-            .iter()
-            .map(|&model| s::SessionConfigSelectOption::new(model.to_owned(), model))
-            .collect::<Vec<_>>();
-        let mut option = s::SessionConfigOption::select(
-            "model",
-            "Model",
-            selected.unwrap_or(default).to_owned(),
-            options,
-        );
-        option.category = Some(s::SessionConfigOptionCategory::Model);
-        Some(vec![option])
-    }
-
-    fn set_config_option(
-        &self,
-        req: &s::SetSessionConfigOptionRequest,
-        cx: &Conn,
-    ) -> Result<s::SetSessionConfigOptionResponse, acp::Error> {
-        self.require_init()?;
-        if self.pending_load.lock().unwrap().as_deref() == Some(req.session_id.0.as_ref()) {
-            return Err(invalid_params("session history is still loading"));
-        }
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(req.session_id.0.as_ref())
-            .cloned()
-            .ok_or_else(|| invalid_params("Unknown ACP session"))?;
-        // No switch can land between prompt admission and the turn snapshot.
-        let active = session.active.lock().unwrap();
-        if session.closing.load(Ordering::Acquire) {
-            return Err(invalid_params("session is closing"));
-        }
-        if active.is_some() {
-            return Err(invalid_params(
-                "Cannot change options during an active turn",
-            ));
-        }
-        match req.config_id.0.as_ref() {
-            "model" => {
-                let Some(model) = req.value.as_value_id() else {
-                    return Err(invalid_params("The ACP model option requires a model ID"));
-                };
-                let model: &str = model.0.as_ref();
-                let choices = self.model_choices();
-                if !choices.contains(&model) {
-                    return Err(invalid_params("Model is not enabled for this ACP agent"));
-                }
-                *session.model.lock().unwrap() =
-                    (choices.first() != Some(&model)).then(|| model.to_owned());
-            }
-            skill_picker::ID => {
-                let picker = session
-                    .picker
-                    .get()
-                    .ok_or_else(|| invalid_params("Unknown ACP configuration option"))?;
-                if let Err(error) = picker.select(&req.value) {
-                    self.take_skill(&session, &req.session_id.0, cx)?;
-                    return Err(error);
-                }
-            }
-            _ => return Err(invalid_params("Unknown ACP configuration option")),
-        }
-        Ok(s::SetSessionConfigOptionResponse::new(
-            self.session_options(&session).unwrap_or_default(),
-        ))
-    }
-
     fn new_session(&self, req: &s::NewSessionRequest) -> Result<s::NewSessionResponse, acp::Error> {
         self.require_init()?;
         let (ws, client) = self.check_session_params(
@@ -1249,6 +1208,7 @@ impl Shared {
         }
         let mut response = s::NewSessionResponse::new(id.clone());
         response.config_options = self.session_options(&session);
+        response.modes = self.session_modes(&session);
         sessions.insert(id, session);
         Ok(response)
     }
@@ -1415,7 +1375,7 @@ impl Shared {
                 ));
             }
             if let Some(parent) = &parent {
-                *child.model.lock().unwrap() = parent.model.lock().unwrap().clone();
+                *child.selection.lock().unwrap() = parent.selection.lock().unwrap().clone();
             }
             engine
                 .fork_acp_session(sid, &child.workspace)
@@ -1428,8 +1388,9 @@ impl Shared {
             owners.insert(id.clone(), remote.id);
         }
         self.attach_picker(&child, &engine);
-        let response =
+        let mut response =
             s::ForkSessionResponse::new(id.clone()).config_options(self.session_options(&child));
+        response.modes = self.session_modes(&child);
         sessions.insert(id, child);
         Ok(response)
     }
@@ -1496,6 +1457,11 @@ impl Shared {
         }
         let session = Session::new(workspace, client_mcp, None);
         let reserved = self.reserve(sid, session.clone())?;
+        if !reserved {
+            if let Some(attached) = self.sessions.lock().unwrap().get(sid) {
+                *session.selection.lock().unwrap() = attached.selection.lock().unwrap().clone();
+            }
+        }
         let r = self
             .restore_updates(sid, &session, replay.is_some())
             .and_then(|updates| {
@@ -1571,13 +1537,17 @@ impl Shared {
         }
         let new_attachment = owners.insert(sid.clone(), remote.id).is_none();
         *pending = Some(sid.clone());
+        let session = Session::new(workspace, client_mcp, None);
+        if let Some(attached) = sessions.get(&sid) {
+            *session.selection.lock().unwrap() = attached.selection.lock().unwrap().clone();
+        }
         Ok((
             LoadReservation {
                 shared: self.clone(),
                 sid,
                 new_attachment,
             },
-            Session::new(workspace, client_mcp, None),
+            session,
         ))
     }
 
@@ -1655,26 +1625,26 @@ impl Shared {
             .is_some_and(|goal| goal.wait_for_review && !goal.delegate_group)
     }
 
-    fn advertise_retry(&self, cx: &Conn, sid: s::SessionId) -> Result<(), acp::Error> {
-        if self.supports_retry() {
-            let update = s::AvailableCommandsUpdate::new(vec![s::AvailableCommand::new(
-                "retry",
-                "Reattach to this session's receipt-backed Workboard goal",
-            )]);
-            notify(
-                cx,
-                self.remote.as_ref().map(|remote| remote.wire.as_ref()),
-                s::SessionNotification::new(sid, s::SessionUpdate::AvailableCommandsUpdate(update)),
-            )?;
-        }
-        Ok(())
-    }
-
     fn prompt_input(
         &self,
         req: &s::PromptRequest,
         selected: Option<String>,
     ) -> Result<PromptInput, acp::Error> {
+        if let Some(s::ContentBlock::Text(text)) = req.prompt.first() {
+            if let Some(command) = commands::Command::parse(&text.text)? {
+                if selected.is_some() {
+                    return Err(invalid_params(
+                        "Local skill selection cleared. Resend the session command without a selected skill.",
+                    ));
+                }
+                if req.prompt.len() != 1 {
+                    return Err(invalid_params(
+                        "Send a session command as one text block without attachments.",
+                    ));
+                }
+                return Ok(PromptInput::SessionCommand(command));
+            }
+        }
         if let Some(name) = selected {
             if !matches!(req.prompt.as_slice(), [s::ContentBlock::Text(t)]
                 if !t.text.trim().is_empty() && t.text.split_whitespace().next() != Some("/retry"))
@@ -1752,6 +1722,7 @@ impl Shared {
             });
         let acp_cancellation;
         let input;
+        let selection;
         {
             let mut active = session.active.lock().unwrap();
             if session.closing.load(Ordering::Acquire) {
@@ -1769,6 +1740,7 @@ impl Shared {
             }
             let selected = self.take_skill(&session, &sid, cx)?;
             input = self.prompt_input(req, selected)?;
+            selection = session.selection.lock().unwrap().clone();
             acp_cancellation = self.remote.as_ref().map(|remote| AcpCancellation {
                 disconnected: remote.wire.cancel.clone(),
                 explicit: remote.wire.start_turn(&sid),
@@ -1782,6 +1754,7 @@ impl Shared {
             session,
             sid,
             input,
+            selection,
             cancel,
             acp_cancellation,
         })
@@ -1796,11 +1769,17 @@ impl Shared {
             session,
             sid,
             input,
+            selection,
             cancel,
             acp_cancellation,
         } = turn;
         if self.remote.is_some() {
             self.workspace(&session.workspace)?;
+        }
+        if let PromptInput::SessionCommand(command) = input {
+            return self
+                .session_command(command, &sid, &session, &selection, cancel, &cx)
+                .await;
         }
         if self
             .loaded
@@ -1858,19 +1837,21 @@ impl Shared {
                 &session.client_mcp,
                 sink.clone(),
                 Some(Arc::new(AcpApprover {
-                    cx,
+                    cx: cx.clone(),
                     explicit_cancel: acp_cancellation.as_ref().map(|c| c.explicit.clone()),
                 })),
                 host.clone(),
             )?;
-            if let Some(model) = session.model.lock().unwrap().clone() {
-                let mut provider = self.loaded.config.provider.clone();
-                provider.model = Some(model);
-                engine.session_identity_model = Some(engine.provider.model().to_owned());
-                engine.provider =
-                    crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
-                        .map_err(|e| map_harness(&e))?;
+            if self.operator_questions.get() == Some(&true)
+                && crate::operator_question::workspace_is_separate(
+                    &session.workspace,
+                    &self.home,
+                    &self.loaded.config_file,
+                )
+            {
+                engine.registry.register(Arc::new(question::Question::new(cx)));
             }
+            self.apply_selection(&selection, &mut engine)?;
             let request = |task| RunRequest {
                 task,
                 session_id: Some(sid.clone()),
@@ -1879,6 +1860,7 @@ impl Shared {
                 allow_grants_change: false,
             };
             let out = match input {
+                PromptInput::SessionCommand(_) => unreachable!("handled before integration startup"),
                 PromptInput::LocalSkill { task, name } => {
                     // Detect a catalog change even if another process has since
                     // accepted new grants on the journal. run_with_skill also
@@ -1993,7 +1975,13 @@ where
     runs.len()
 }
 
-fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::InitializeResponse {
+fn initialize_response(
+    vision: bool,
+    steering: bool,
+    goal_status: bool,
+    operator_questions: bool,
+    session_delete: bool,
+) -> s::InitializeResponse {
     // Version negotiation: the SDK pins this connection to protocol v1 and
     // answers with the version this agent supports (v1); a client that cannot
     // speak it must disconnect, per the spec.
@@ -2005,6 +1993,7 @@ fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::In
                 .resume(s::SessionResumeCapabilities::new())
                 .fork(s::SessionForkCapabilities::new())
                 .title(s::SessionTitleCapabilities::new())
+                .delete(session_delete.then(s::SessionDeleteCapabilities::new))
                 .close(s::SessionCloseCapabilities::new()),
         )
         .prompt_capabilities(
@@ -2020,6 +2009,9 @@ fn initialize_response(vision: bool, steering: bool, goal_status: bool) -> s::In
     };
     if goal_status {
         meta.insert(GOAL_STATUS_CAPABILITY.into(), json!({"version": 1}));
+    }
+    if operator_questions {
+        meta.insert(question::CAPABILITY.into(), json!({"version": 1}));
     }
     let capabilities = if meta.is_empty() {
         capabilities
@@ -2142,6 +2134,9 @@ async fn serve_connection(
     surface: Surface,
 ) -> Result<(), HarnessError> {
     let stdio = matches!(surface, Surface::Stdio);
+    let operator_questions = stdio && question::enabled(&loaded);
+    // A remote, custom or goal connection never receives archive authority.
+    let session_delete = stdio && loaded.config.goal.is_none();
     let remote = match surface {
         Surface::WebSocket(attachment) => Some(attachment),
         _ => None,
@@ -2151,6 +2146,7 @@ async fn serve_connection(
         home,
         initialized: AtomicBool::new(false),
         goal_status: OnceLock::new(),
+        operator_questions: OnceLock::new(),
         stdio_config_options: OnceLock::new(),
         sessions: Mutex::new(HashMap::new()),
         pending_load: Mutex::new(None),
@@ -2171,7 +2167,9 @@ async fn serve_connection(
         shared.clone(),
     );
     let config_control = shared.clone();
+    let mode_control = shared.clone();
     let close_control = shared.clone();
+    let delete_control = shared.clone();
     let fork_control = shared.clone();
     let title_control = shared.clone();
     let result = Agent
@@ -2179,6 +2177,12 @@ async fn serve_connection(
         .on_receive_request(
             async move |req: s::SetSessionConfigOptionRequest, responder, cx| {
                 responder.respond_with_result(config_control.set_config_option(&req, &cx))
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::SetSessionModeRequest, responder, cx| {
+                responder.respond_with_result(mode_control.set_session_mode(&req, &cx))
             },
             acp::on_receive_request!(),
         )
@@ -2203,11 +2207,21 @@ async fn serve_connection(
                         .and_then(|meta| meta.get(GOAL_STATUS_CAPABILITY))
                         == Some(&json!({"version": 1}));
                 let goal_status = *s1.goal_status.get_or_init(|| requested);
+                let forms = operator_questions
+                    && req.protocol_version == ProtocolVersion::V1
+                    && req
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(s::ElicitationCapabilities::supports_form);
+                let operator_questions = *s1.operator_questions.get_or_init(|| forms);
                 s1.initialized.store(true, Ordering::SeqCst);
                 responder.respond(initialize_response(
                     s1.loaded.config.provider.vision.unwrap_or(false),
                     s1.loaded.config.acp.steering,
                     goal_status && requested,
+                    operator_questions && forms,
+                    session_delete,
                 ))
             },
             acp::on_receive_request!(),
@@ -2232,7 +2246,7 @@ async fn serve_connection(
                 Ok(response) => {
                     let sid = response.session_id.clone();
                     responder.respond(response)?;
-                    s3.advertise_retry(&cx, sid)
+                    s3.advertise_commands(&cx, sid)
                 }
                 Err(e) => responder.respond_with_error(e),
             },
@@ -2245,8 +2259,15 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: s::ForkSessionRequest, responder, _cx| {
-                responder.respond_with_result(fork_control.fork_session(&req))
+            async move |req: s::ForkSessionRequest, responder, cx| match fork_control
+                .fork_session(&req)
+            {
+                Ok(response) => {
+                    let sid = response.session_id.clone();
+                    responder.respond(response)?;
+                    fork_control.advertise_commands(&cx, sid)
+                }
+                Err(e) => responder.respond_with_error(e),
             },
             acp::on_receive_request!(),
         )
@@ -2276,27 +2297,18 @@ async fn serve_connection(
                                 )
                                 .await?;
                             }
-                            if sh.supports_retry() {
-                                let update =
-                                    s::AvailableCommandsUpdate::new(vec![s::AvailableCommand::new(
-                                    "retry",
-                                    "Reattach to this session's receipt-backed Workboard goal",
-                                )]);
-                                wire.notify_replay(
-                                    &cx,
-                                    s::SessionNotification::new(
-                                        sid,
-                                        s::SessionUpdate::AvailableCommandsUpdate(update),
-                                    ),
-                                )
-                                .await?;
-                            }
+                            wire.notify_replay(
+                                &cx,
+                                s::SessionNotification::new(sid, sh.command_update()),
+                            )
+                            .await?;
                             if wire.cancel.is_cancelled() {
                                 return Err(invalid_params("ACP WebSocket connection is closing"));
                             }
-                            reservation.attach(session);
                             let mut response = s::LoadSessionResponse::new();
-                            response.config_options = sh.model_options(None);
+                            response.config_options = sh.session_options(&session);
+                            response.modes = sh.session_modes(&session);
+                            reservation.attach(session);
                             Ok(response)
                         }
                         .await;
@@ -2315,8 +2327,9 @@ async fn serve_connection(
                     Ok(session) => {
                         let mut response = s::LoadSessionResponse::new();
                         response.config_options = s4.session_options(&session);
+                        response.modes = s4.session_modes(&session);
                         responder.respond(response)?;
-                        s4.advertise_retry(&cx, req.session_id)
+                        s4.advertise_commands(&cx, req.session_id)
                     }
                     Err(e) => responder.respond_with_error(e),
                 }
@@ -2335,10 +2348,20 @@ async fn serve_connection(
                 Ok(session) => {
                     let mut response = s::ResumeSessionResponse::new();
                     response.config_options = s8.session_options(&session);
+                    response.modes = s8.session_modes(&session);
                     responder.respond(response)?;
-                    s8.advertise_retry(&cx, req.session_id)
+                    s8.advertise_commands(&cx, req.session_id)
                 }
                 Err(e) => responder.respond_with_error(e),
+            },
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: s::DeleteSessionRequest, responder, _cx| {
+                if !session_delete {
+                    return responder.respond_with_error(acp::Error::method_not_found());
+                }
+                responder.respond_with_result(delete_control.delete_session(&req))
             },
             acp::on_receive_request!(),
         )

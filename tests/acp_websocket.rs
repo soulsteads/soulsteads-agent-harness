@@ -204,6 +204,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             .call(1, "initialize", json!({"protocolVersion":1}))
             .await;
         assert_eq!(response["result"]["protocolVersion"], 1, "{response}");
+        assert!(
+            response["result"]["agentCapabilities"]["sessionCapabilities"]
+                .get("delete")
+                .is_none()
+        );
     }
 
     async fn new_session(&mut self, workspace: &Path) -> String {
@@ -356,6 +361,7 @@ async fn websocket_replays_large_history_in_order_and_releases_interrupted_load(
     let mut first = service.peer().await;
     first.init().await;
     let sid = first.new_session(&setup.workspace()).await;
+    assert_commands(first.recv().await, &sid);
     let path = setup.session_path(&sid);
     let mut seed = std::fs::read(&path).unwrap();
     let header: Value = serde_json::from_slice(&seed).unwrap();
@@ -405,6 +411,7 @@ async fn websocket_replays_large_history_in_order_and_releases_interrupted_load(
     })
     .await
     .unwrap();
+    assert_commands(second.recv().await, &sid);
     second.send(rpc(101, "session/load", load())).await;
     tokio::time::timeout(Duration::from_secs(45), async {
         for i in 0..ROWS {
@@ -419,6 +426,7 @@ async fn websocket_replays_large_history_in_order_and_releases_interrupted_load(
                 Some(&json!(text(i)))
             );
         }
+        assert_commands(second.recv().await, &sid);
         let completed = second.recv().await;
         assert_eq!(completed["id"], 101);
         assert!(completed.get("result").is_some(), "{completed}");
@@ -430,6 +438,15 @@ async fn websocket_replays_large_history_in_order_and_releases_interrupted_load(
     service.stop().await;
 }
 
+fn assert_commands(update: Value, sid: &str) {
+    assert_eq!(update["method"], "session/update");
+    assert_eq!(update["params"]["sessionId"], sid);
+    let menu = &update["params"]["update"];
+    assert_eq!(menu["sessionUpdate"], "available_commands_update");
+    assert_eq!(menu["availableCommands"][0]["name"], "usage");
+    assert_eq!(menu["availableCommands"][1]["name"], "compact");
+}
+
 #[tokio::test]
 async fn websocket_fork_and_title_require_the_source_attachment() {
     let dir = tempfile::tempdir().unwrap();
@@ -438,7 +455,8 @@ async fn websocket_fork_and_title_require_the_source_attachment() {
         ok(text_body("fork reply")),
     ])
     .await;
-    let setup = Setup::new(dir.path(), &provider.url);
+    let workspace_root = dir.path().canonicalize().unwrap();
+    let setup = Setup::new(&workspace_root, &provider.url);
     let service = Service::start(&setup, None).await;
     let mut owner = service.peer().await;
     let mut other = service.peer().await;
@@ -449,6 +467,11 @@ async fn websocket_fork_and_title_require_the_source_attachment() {
         .send(prompt(3, &sid, "source context for own workspace"))
         .await;
     assert_eq!(owner.response(3).await["result"]["stopReason"], "end_turn");
+    let delete = owner
+        .call(301, "session/delete", json!({"sessionId":sid}))
+        .await;
+    assert_eq!(delete["error"]["code"], -32601);
+    assert!(!setup.session_path(&sid).with_extension("archive").exists());
     let fork = json!({"sessionId":sid,"cwd":setup.workspace(),"mcpServers":[]});
     let title = json!({"sessionId":sid,"title":"Owner sees this title"});
     assert!(other.call(3, "session/fork", fork.clone()).await["error"].is_object());
@@ -638,7 +661,8 @@ async fn close_settles_an_active_turn_before_releasing_the_websocket_attachment(
         ok(text_body("continued from another connection")),
     ])
     .await;
-    let mut setup = Setup::new(root.path(), &provider.url);
+    let workspace_root = root.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&workspace_root, &provider.url);
     setup.grants_extra = "approval = { write_file = \"ask\" }";
     let service = Service::start(&setup, None).await;
     let mut first = service.peer().await;
@@ -1262,10 +1286,11 @@ async fn local_skill_picker_never_exposes_or_accepts_selections_over_websocket()
             json!({"cwd":setup.workspace(),"mcpServers":[]}),
         )
         .await;
-    assert_eq!(
-        session["result"]["configOptions"].as_array().unwrap().len(),
-        1
-    );
+    assert!(session["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|option| option["id"] != "local-skill-once"));
     assert!(!session.to_string().contains("dispatch"));
     let refused = peer.call(3, "session/set_config_option",json!({
         "sessionId":session["result"]["sessionId"],"configId":"local-skill-once","value":"none"

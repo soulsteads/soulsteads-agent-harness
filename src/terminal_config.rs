@@ -256,7 +256,7 @@ impl PendingFirstProfile {
     }
 }
 
-const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
+const GUIDE: &str = "LLM setup (new profile, current session unchanged)\n/config endpoint URL · /config model ID\n/config kind openai-compat|openai-responses|anthropic-messages|gemini-generate-content\n/config key-env NAME (or none; never paste an API key)\n/config save · /config cancel";
 
 #[derive(Default)]
 pub(crate) struct Wizard {
@@ -595,7 +595,7 @@ impl Wizard {
                 None => "none",
             };
             let draft = self.draft.get_or_insert_with(Draft::default);
-            return format!("Current: {}; {current_model}; {active_endpoint}; credential: {key_status}\n{GUIDE}\n{}", current.kind.as_deref().filter(|k| matches!(*k, "openai-compat" | "openai-responses")).unwrap_or("openai-compat"), draft.summary());
+            return format!("Current: {}; {current_model}; {active_endpoint}; credential: {key_status}\n{GUIDE}\n{}", current.kind.as_deref().filter(|k| matches!(*k, "openai-compat" | "openai-responses" | "anthropic-messages" | "gemini-generate-content")).unwrap_or("openai-compat"), draft.summary());
         }
         if args == "cancel" {
             self.draft = None;
@@ -624,7 +624,9 @@ impl Wizard {
                 draft.kind = match value {
                     "openai-compat" => "openai-compat",
                     "openai-responses" => "openai-responses",
-                    _ => return "Use /config kind openai-compat or openai-responses.".into(),
+                    "anthropic-messages" => "anthropic-messages",
+                    "gemini-generate-content" => "gemini-generate-content",
+                    _ => return "Use /config kind openai-compat, openai-responses, anthropic-messages, or gemini-generate-content.".into(),
                 };
             }
             "key-env" => {
@@ -702,8 +704,12 @@ impl Draft {
         if !self.key_set {
             return Err("Choose /config key-env NAME or /config key-env none first.");
         }
-        if self.kind == "openai-responses" && self.key.is_none() {
-            return Err("OpenAI Responses requires an explicit credential environment variable.");
+        if matches!(
+            self.kind,
+            "openai-responses" | "anthropic-messages" | "gemini-generate-content"
+        ) && self.key.is_none()
+        {
+            return Err("This provider requires an explicit credential environment variable.");
         }
         let url = endpoint(base).ok_or("Invalid endpoint.")?;
         if self.key.is_some() && url.scheme() != "https" && !loopback(&url) {

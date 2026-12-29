@@ -152,6 +152,7 @@ The conversation appears above a fixed multiline composer.
 | Alt+Enter | Add a newline |
 | Esc | Cancel the active turn and keep the unsent draft |
 | F2 | Expand tool activity |
+| F9 | Open draft actions |
 | Page Up / Page Down | Scroll the conversation |
 
 The current source build adjusts the composer and shortcut hints to the terminal
@@ -174,6 +175,60 @@ answer. Copy does not use the clipped display text: exact source is retained up
 to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
+
+### Answer an agent question
+
+In the current source build, grant `ask_operator` to let the model pause an
+ordinary `chat --tui` turn for clarification. Use a workspace separate from
+the Harness home and configuration file. Keep this grant out of profiles
+that should never wait for input.
+
+```toml
+[grants]
+workspace = "/absolute/path/to/project"
+tools = ["read_file", "ask_operator"]
+```
+
+When **Agent question** opens, review all choices with Page Down if needed.
+Type one displayed number and press Enter. Esc skips the question and lets
+the agent continue. Ctrl+C cancels the turn and preserves the draft. Pasting
+an answer has no effect. The question can appear at most four times in
+one turn and uses the existing deadline.
+
+Only the number goes back as the tool result. The model and the private
+journal can see the choices, so keep secrets out of them. File changes
+retain their own approval requirements. Plain chat, pipes and goal profiles
+do not present this terminal tool. See also [background questions](BACKGROUND.md#answer-an-operator-question)
+and [ACP forms](PROTOCOLS.md#answer-a-numbered-operator-question).
+
+### Stash or edit an unsent draft
+
+When chat is idle, press **F9** to open the draft menu.
+
+| Action | What happens |
+| --- | --- |
+| **S** | Save the composer as a private stash and clear it. If the slot is occupied, the composer stays intact. |
+| **R** | Restore the stash into an empty composer. The saved copy stays available after restore or send. |
+| **D**, then **Y** | Delete the saved copy. |
+| **E** | Open the current composer in your configured terminal editor. |
+
+The stash survives a restart. Each agent has one slot per project in the active
+Harness home, plus one slot for chats without a configured project. The file is
+local and owner-only. Save explicitly with **S** before leaving if you want to
+keep the draft.
+
+Set `SOULSTEADS_HARNESS_EDITOR` before starting Harness. For example, launch
+with `SOULSTEADS_HARNESS_EDITOR=nvim soulsteads-harness chat --tui`. The setting
+takes one executable name or path. To supply options, point it at a local
+wrapper executable that takes the draft filename as its only argument and
+runs the editor in the foreground.
+
+**E** gives the editor a temporary private text file. Save and exit successfully
+to put the edited text in the composer. For example, use `:wq` in Vim to accept
+the file or `:cq` to cancel. An editor error or cancellation keeps the original
+composer. Drafts support UTF-8 text up to 64 KiB. Review the restored or edited
+text and press **Enter** to send it as a prompt. A leading slash in that text
+is treated as prompt content.
 
 ### Review a file excerpt before sending
 
@@ -222,6 +277,40 @@ between results, or Enter for the next one. Esc returns to your draft.
 Search does not load older journal records, scan files or call a model.
 Use `/help` for the scrollable command list. The arrows and Page Up or
 Page Down move through it even in a narrow terminal.
+
+### Search saved conversations
+
+Use `/history release notes` in full-screen chat to search this project's
+saved prompts, final answers and titles. The picker shows a short excerpt
+from the latest matching turn per conversation. Type to filter those
+results, use the arrow keys to select a session and press Enter to open
+it, or Esc to return. Opening a match makes no model request. Only the
+next message you send continues the selected chat.
+
+The CLI returns session IDs, match sources and journal record numbers.
+By default it omits snippets and the query. Add `--snippets` in a private
+terminal to see the matching text. Use `-` to read one line of search
+text on standard input if you want to keep it out of process arguments.
+
+```sh
+soulsteads-harness sessions search 'release notes'
+soulsteads-harness sessions search 'build failure' --archived --snippets
+soulsteads-harness sessions search 'review results' --all-projects --limit 10
+```
+
+Search matches literal text without regard to case. Limit the query to
+256 UTF-8 bytes. Results cover completed turns and explicit titles.
+Search skips tool arguments and results, checker messages, peer tasks and
+imported references. A visible reply may still repeat private information.
+It reads local journals directly and creates no index. `--archived` searches
+only archived sessions. `--all-projects` explicitly widens search within
+the current agent and data home.
+
+The scan considers up to 128 recent journals among at most 4,096 directory
+entries, with a 16 MiB per-file limit and 64 MiB total. The CLI returns up
+to 20 matches by default and accepts limits from 1 to 64. The terminal
+picker returns up to 32. A limited result can mean the scan hit a bound,
+a writer was active or a journal could not be read completely.
 
 ### Find and switch terminal sessions
 
@@ -388,8 +477,10 @@ Opening the TUI does not launch MCP or model work until a chat turn is submitted
 For a credentialed server, specify its **environment variable name** instead
 of `none` (not the API key itself); export it on the host before restarting.
 Credential references require HTTPS or literal HTTP loopback. For the
-Responses API, also select `/config kind openai-responses` and supply an
-explicit environment reference. No existing provider credentials or
+Responses API, Anthropic Messages, or Gemini generateContent, select
+`/config kind openai-responses`, `/config kind anthropic-messages`, or
+`/config kind gemini-generate-content` respectively and supply an explicit
+environment reference. No existing provider credentials or
 provider-specific options are carried across.
 
 `/config cancel` discards the draft. After saving a first profile, review the

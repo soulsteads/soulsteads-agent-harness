@@ -298,6 +298,77 @@ async fn rejected_in_run_summary_still_counts_toward_the_session_ceiling() {
 #[tokio::test]
 async fn compacts_once_between_completed_tool_rounds_before_the_next_request() {
     assert_compacts_between_rounds("auto_compact_bytes = 8192").await;
+    assert_compacts_between_rounds(
+        "auto_compact_bytes = 8192\ncompaction_max_output_tokens = 4096",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn resumed_text_turn_can_cover_its_own_tools_and_preserve_the_latest_correction() {
+    use soulsteads_harness::journal::compaction;
+    let dir = tempfile::tempdir().unwrap();
+    let mut steps = vec![ok(text_body("Waiting."))];
+    for path in ["early", "recent", "latest"] {
+        steps.push(ok(calls_body(&[(
+            path,
+            "read_file",
+            &format!(r#"{{"path":"{path}"}}"#),
+        )])));
+    }
+    steps.push(ok(text_body(
+        "First record checked. Follow the correction.",
+    )));
+    steps.push(ok(text_body("Ready for review.")));
+    let model = start(steps).await;
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.limits = "auto_compact_bytes=8192\nmax_context_bytes=30000";
+    for path in ["early", "recent", "latest"] {
+        std::fs::write(
+            setup.workspace().join(path),
+            format!("{path}-data\n").repeat(350),
+        )
+        .unwrap();
+    }
+    let (engine, _) = setup.engine();
+    let original = "Wait for the review.";
+    let correction = "Resumed task: read all three files. Write nothing.";
+    let id = go(&engine, None, original).await;
+    go(&engine, Some(&id), correction).await;
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 6);
+    let summary: serde_json::Value = serde_json::from_str(&requests[4]).unwrap();
+    assert!(summary.get("tools").is_none());
+    assert!(requests[4].contains("early-data"));
+    assert!(!requests[4].contains("recent-data"));
+    assert!(!requests[4].contains("latest-data"));
+    for text in [original, correction] {
+        assert_eq!(requests[5].matches(text).count(), 1);
+    }
+    assert!(!requests[5].contains("early-data"));
+    assert!(requests[5].contains("recent-data"));
+    assert!(requests[5].contains("latest-data"));
+    let mut records = SessionStore::new(&setup.home(), "tester")
+        .records(&id)
+        .unwrap();
+    let checkpoint = compaction::latest(&records).unwrap().unwrap();
+    assert_eq!(checkpoint.req.version, 4);
+    let start = records
+        .iter()
+        .position(|r| matches!(r, Record::CompactionStarted { .. }))
+        .unwrap();
+    // A manual summary would still preserve the newest turn in its tail.
+    assert!(compaction::boundary(&records[..start]).unwrap() < checkpoint.req.covered_records);
+    let (reopened, _) = setup.engine();
+    let preview = reopened
+        .preview_next(&request(Some(&id), "Verify the result."))
+        .unwrap();
+    assert_eq!(preview.semantic_compaction.unwrap().id, checkpoint.req.id);
+    let Record::CompactionStarted { request } = &mut records[start] else {
+        unreachable!()
+    };
+    request.version = 1;
+    assert!(compaction::latest(&records).is_err());
 }
 
 #[tokio::test]
@@ -435,7 +506,8 @@ async fn assert_compacts_between_rounds(limits: &str) {
     );
     let summary: serde_json::Value = serde_json::from_str(&wire[5]).unwrap();
     assert!(summary.get("tools").is_none(), "compaction is tool-free");
-    assert_eq!(summary["max_tokens"], 1024);
+    let budget = s.loaded().config.limits.compaction_max_output_tokens;
+    assert_eq!(summary["max_tokens"], budget);
     let prompt = summary["messages"][0]["content"].as_str().unwrap();
     for heading in [
         "Goal and acceptance",
@@ -748,6 +820,9 @@ async fn threshold_is_validated_at_load() {
     );
     assert!(load("auto_compact_bytes = 8192\nmax_context_bytes = 16384").is_ok());
     assert!(load("auto_compact_bytes = 8192").is_ok());
+    assert!(load("compaction_max_output_tokens = 0").is_err());
+    assert!(load("compaction_max_output_tokens = 8193").is_err());
+    assert!(load("compaction_max_output_tokens = 8192").is_ok());
     assert!(load("").is_ok());
 }
 

@@ -47,6 +47,15 @@ pub enum GoalConfig {
     LocalArtifact(LocalArtifactConfig),
 }
 
+/// Explicit, immutable consent for tool-free handoffs during durable work.
+/// Absence preserves the original verifier identity and request behavior.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCheckpoints {
+    pub trigger_bytes: usize,
+    pub max_output_tokens: u32,
+}
+
 pub(crate) fn local_goal_file_tool(name: &str) -> bool {
     matches!(
         name,
@@ -55,6 +64,13 @@ pub(crate) fn local_goal_file_tool(name: &str) -> bool {
 }
 
 impl GoalConfig {
+    pub(crate) fn checkpoints(&self) -> Option<GoalCheckpoints> {
+        match self {
+            Self::Workboard(config) => config.checkpoints,
+            Self::LocalArtifact(config) => config.checkpoints,
+        }
+    }
+
     pub fn workboard(&self) -> Option<&WorkboardGoalConfig> {
         match self {
             Self::Workboard(config) => Some(config),
@@ -88,6 +104,13 @@ pub enum GoalVerifier {
 }
 
 impl GoalVerifier {
+    pub(crate) fn checkpoints(&self) -> Option<GoalCheckpoints> {
+        match self {
+            Self::Workboard(goal) => goal.config.checkpoints,
+            Self::LocalArtifact(goal) => goal.checkpoints(),
+        }
+    }
+
     pub(crate) fn new(
         config: GoalConfig,
         workspace: Option<Arc<Workspace>>,
@@ -206,6 +229,8 @@ pub struct WorkboardGoalConfig {
     pub artifact_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent_reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<GoalCheckpoints>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1495,6 +1520,7 @@ mod tests {
                 writer_origin: None,
                 artifact_paths: vec![],
                 independent_reviewer: None,
+                checkpoints: None,
             },
             &[],
             None,

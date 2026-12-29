@@ -21,7 +21,7 @@ pub(super) struct Picker {
 }
 
 impl Picker {
-    fn option(&self) -> s::SessionConfigOption {
+    pub(super) fn option(&self) -> s::SessionConfigOption {
         // Omit category so category-based editor defaults can't auto-select.
         s::SessionConfigOption::select(
             ID,
@@ -46,6 +46,10 @@ impl Picker {
 
     pub(super) fn matches(&self, engine: &Engine) -> bool {
         self.grants == engine.grants
+    }
+
+    pub(super) fn clear(&self) {
+        *self.selected.lock().unwrap() = 0;
     }
 }
 
@@ -81,16 +85,6 @@ impl Shared {
                 selected: Mutex::new(0),
             });
         }
-    }
-
-    pub(super) fn session_options(&self, session: &Session) -> Option<Vec<s::SessionConfigOption>> {
-        let mut options = self
-            .model_options(session.model.lock().unwrap().as_deref())
-            .unwrap_or_default();
-        if let Some(picker) = session.picker.get() {
-            options.push(picker.option());
-        }
-        (!options.is_empty()).then_some(options)
     }
 
     /// Take before validating or running the prompt, including on cancellation.

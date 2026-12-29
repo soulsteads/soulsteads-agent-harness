@@ -11,12 +11,15 @@ and developer guides are separate from published-release qualification.
 | I want to... | Guide |
 | --- | --- |
 | Install Harness and send my first prompt | [Build and run Agent Harness](START-HERE.md) |
+| Close my terminal, check progress and steer a live task | [Background tasks](BACKGROUND.md) |
 | Set permissions, troubleshoot or recover after an interruption | [Operator guide](OPERATIONS.md) |
 | Start an alternate conversation without rewinding files | [Fork a conversation](conversation-forks.md) |
 | Share reviewed chat between local installations | [Local handoffs](session-handoffs.md) |
 | Work on a fork while a peer reviews, then join the answers | [Parallel review](parallel-review.md) |
 | Recall exact recorded session evidence | [Bounded current-session evidence](SESSION_EVIDENCE.md) |
 | Observe an exact run from another program | [Read-only lifecycle consumers](LIFECYCLE.md) |
+| Review model usage or tool outcomes across sessions | [Local usage statistics](OPERATIONS.md#review-local-usage-statistics) |
+| Undo a previously approved file edit | [Undo a reviewed edit](OPERATIONS.md#undo-a-reviewed-edit) |
 | Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |
 | Work toward an independently reviewed epic | [Work toward a Workboard epic](WORKBOARD-GOALS.md) |
 | Check one file against an independently approved digest | [Verify one local artifact](LOCAL-GOALS.md) |

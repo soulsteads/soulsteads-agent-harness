@@ -8,6 +8,19 @@ pub(super) struct CheckpointBudget<'a> {
     pub ordinals: &'a mut u32,
 }
 
+/// Leave at least one working request after a summary. The caller still
+/// rechecks cancellation, the absolute deadline and reported token usage.
+pub(super) fn goal_has_capacity(progress: &GoalProgress) -> bool {
+    progress.binding.version == 1
+        && progress.disposition == GoalDisposition::Runnable
+        && progress
+            .binding
+            .max_requests
+            .saturating_sub(progress.requests_reserved)
+            >= 2
+        && progress.binding.deadline_ms > now_ms() as u64
+}
+
 /// A working request may include run-local memory excerpts. They are not
 /// durable tool evidence, so the selected-history snapshot must not record
 /// them either. Match call IDs within each assistant round (IDs can recur).
@@ -71,13 +84,16 @@ impl Engine {
         }
         let records = self.store.records(sid)?;
         // A manual checkpoint does not participate in the durable goal's
-        // cumulative reservation or persisted deadline. Keep both checkpoint
-        // entry points closed until that accounting is proven. The journal
+        // cumulative reservation or persisted deadline. Only the active
+        // engine can charge an opt-in goal checkpoint. The journal
         // check also covers an operator reopening with a different config.
         if self.goal.is_some()
-            || records
-                .iter()
-                .any(|record| matches!(record, Record::GoalBound { .. }))
+            || records.iter().any(|record| {
+                matches!(
+                    record,
+                    Record::GoalBound { .. } | Record::GoalTeamBound { .. }
+                )
+            })
         {
             return Err(HarnessError::Unsupported(
                 "compaction is not admitted for durable goal sessions".into(),
@@ -120,8 +136,9 @@ impl Engine {
                 "context compact requires a positive deadline allowance".into(),
             ));
         }
+        let max_output_tokens = self.policy.limits.compaction_max_output_tokens;
         let reservation = Reservation {
-            version: if plan.base.is_some() { 2 } else { 1 },
+            version: compaction::reservation_version(plan.base.is_some(), max_output_tokens),
             id: uuid::Uuid::new_v4().to_string(),
             covered_records: covered,
             prefix_sha256: compaction::digest(&records[..covered])?,
@@ -132,7 +149,7 @@ impl Engine {
             model: self.provider.model().into(),
             endpoint_sha256: self.provider.endpoint_id(),
             max_requests: 1,
-            max_output_tokens: compaction::OUTPUT_TOKENS,
+            max_output_tokens,
             max_output_bytes: compaction::OUTPUT_MAX,
             deadline_secs,
             base: plan.base,
@@ -147,7 +164,7 @@ impl Engine {
         }
         let mreq = ModelRequest {
             reasoning_effort: None,
-            max_output_tokens: Some(compaction::OUTPUT_TOKENS),
+            max_output_tokens: Some(max_output_tokens),
             messages: vec![
                 Message::System {
                     content: summary_prompt,
@@ -387,9 +404,30 @@ impl Engine {
         cancel: &CancellationToken,
         deadline: Instant,
         mut shared: Option<CheckpointBudget<'_>>,
+        goal: Option<&mut GoalProgress>,
     ) -> Result<(Vec<Message>, Selection), HarnessError> {
         let records = self.store.records(sid)?;
-        if shared.is_some() {
+        let configured = match (&self.goal, goal.as_deref()) {
+            (None, None) => self.policy.limits.compaction_max_output_tokens,
+            (Some(verifier), Some(progress))
+                if shared.is_none()
+                    && goal_has_capacity(progress)
+                    && crate::journal::goals::progress(&records)?.as_ref() == Some(progress) =>
+            {
+                verifier
+                    .checkpoints()
+                    .ok_or_else(|| {
+                        HarnessError::SessionInvalid("goal has no checkpoint policy".into())
+                    })?
+                    .max_output_tokens
+            }
+            _ => {
+                return Err(HarnessError::SessionInvalid(
+                    "checkpoint requires a live goal with budget for continued work".into(),
+                ))
+            }
+        };
+        if shared.is_some() || goal.is_some() {
             let fresh = self.store.inspect(sid)?;
             if fresh.effects_unknown()
                 || fresh.pending_check.is_some()
@@ -403,20 +441,27 @@ impl Engine {
                 })
             {
                 return Err(HarnessError::SessionInvalid(
-                    "shared checkpoint refuses unresolved local or owned-child work".into(),
+                    "checkpoint refuses unresolved local or owned-child work".into(),
                 ));
             }
         }
         compaction::select(&records, &state.messages)?;
         let attempts = attempts(&records);
         if let Some(reason) = automatic_attempt_refusal(&attempts) {
+            if goal.is_some() {
+                return Err(HarnessError::SessionInvalid(
+                    "automatic goal checkpoints suspended after an unfinished request or two failed attempts".into(),
+                ));
+            }
             return Err(HarnessError::SessionInvalid(reason.into()));
         }
-        let plan = compaction::plan(&records)?;
+        let max_output_tokens = shared
+            .as_ref()
+            .map_or(configured, |s| s.budget.max_output_tokens.min(configured));
+        let (plan, version) = compaction::active_plan(&records, max_output_tokens)?;
         if active_attempt_covers_attempts(&attempts, plan.covered_records) {
             return Err(HarnessError::SessionInvalid(
-                "this coverage already failed; no automatic retry (run `context compact` explicitly)"
-                    .into(),
+                "this coverage already failed; no automatic retry".into(),
             ));
         }
         if let Some(c) = crate::usage::ceiling(
@@ -437,11 +482,8 @@ impl Engine {
         // The active deadline already includes the root shared deadline. The
         // summary has its own tighter wall-clock bound beneath that deadline.
         let deadline = deadline.min(Instant::now() + Duration::from_secs(180));
-        let max_output_tokens = shared.as_ref().map_or(compaction::OUTPUT_TOKENS, |s| {
-            s.budget.max_output_tokens.min(compaction::OUTPUT_TOKENS)
-        });
         let reservation = Reservation {
-            version: if plan.base.is_some() { 2 } else { 1 },
+            version,
             id: uuid::Uuid::new_v4().to_string(),
             covered_records: plan.covered_records,
             prefix_sha256: compaction::digest(&records[..plan.covered_records])?,
@@ -521,6 +563,22 @@ impl Engine {
         };
         if let (Some(budget), Some(record)) = (shared_budget, checkpoint_usage(false, None, None)) {
             budget.append(&record)?;
+        }
+        if let Some(progress) = goal {
+            // Charge the same journal as ordinary requests *before* either
+            // the compaction receipt or the transport call. Even a crash,
+            // truncation or refusal consumes the reservation permanently.
+            if pre_check(cancel, deadline).is_some() || !goal_has_capacity(progress) {
+                return Err(HarnessError::SessionInvalid(
+                    "goal checkpoint stopped before reservation".into(),
+                ));
+            }
+            let resource = GoalResource::ModelRequest;
+            let ordinal = progress.next_reservation(resource).ok_or_else(|| {
+                HarnessError::SessionInvalid("goal request budget exhausted".into())
+            })?;
+            journal.append(&Record::GoalReserved { resource, ordinal })?;
+            progress.reserve(resource, ordinal)?;
         }
         journal.append(&Record::CompactionStarted {
             request: reservation.clone(),

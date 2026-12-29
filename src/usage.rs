@@ -54,7 +54,7 @@ impl DetailCoverage {
 }
 
 impl Totals {
-    fn add(&mut self, prompt: Option<u64>, completion: Option<u64>) {
+    pub(crate) fn add(&mut self, prompt: Option<u64>, completion: Option<u64>) {
         self.requests += 1;
         self.prompt_tokens = self.prompt_tokens.saturating_add(prompt.unwrap_or(0));
         self.completion_tokens = self
@@ -63,6 +63,16 @@ impl Totals {
         if prompt.is_none() || completion.is_none() {
             self.unknown_requests += 1;
         }
+    }
+
+    pub(crate) fn record_usage(
+        &mut self,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        details: crate::provider::UsageDetails,
+    ) {
+        self.add(prompt, completion);
+        self.reported_breakdowns.add(details);
     }
 
     fn known(&self) -> u64 {
@@ -78,7 +88,9 @@ pub struct CompactionCoverage {
     pub reservations_without_result: u64,
 }
 
-fn compaction_response_tokens(result: &Completion) -> Option<(Option<u64>, Option<u64>)> {
+pub(crate) fn compaction_response_tokens(
+    result: &Completion,
+) -> Option<(Option<u64>, Option<u64>)> {
     let tokens = (result.prompt_tokens, result.completion_tokens);
     // A typed response-validation refusal is decoded even when neither token
     // count was reported. Keep missing usage distinct from a transport failure.
@@ -330,8 +342,7 @@ impl SessionUsage {
                 } else {
                     &mut self.worker
                 };
-                actor.add(*prompt_tokens, *completion_tokens);
-                actor.reported_breakdowns.add(*details);
+                actor.record_usage(*prompt_tokens, *completion_tokens, *details);
             }
             Record::DelegationCheckpointUsage {
                 finished: true,

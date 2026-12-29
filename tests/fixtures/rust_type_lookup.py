@@ -85,7 +85,10 @@ class Peer(ScriptedRequestHandler):
                     selectors = ("pattern", "rust_function", "rust_type",
                                  "rust_value", "rust_module", "rust_macro")
                     assert all(schema["properties"][key]["maxLength"] == 64 for key in selectors[1:])
-                    assert schema["oneOf"] == [{"required": [key]} for key in selectors]
+                    assert schema["oneOf"] == [
+                        *({"required": [key, "path"]} for key in selectors),
+                        {"required": ["windows"]},
+                    ]
                 reply = {"tool_calls": [{"id": "lookup", "type": "function", "function":
                          {"name": "read_batch", "arguments": json.dumps(peer.args)}}]}
             else:

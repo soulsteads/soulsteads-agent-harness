@@ -12,7 +12,9 @@ the selected configuration, workspace, session and tool authority explicit.
 | Review effective grants or approval behavior | [Configuration and approval](#configuration-and-approval) |
 | Select a trusted workspace and command boundary | [Workspace and commands](#workspace-and-commands) |
 | Continue after a cancellation, crash or uncertain effect | [Recovery](#recovery) |
+| Leave one task running and respond to approval requests later | [Background tasks](BACKGROUND.md) |
 | Understand checkpointing, model limits and usage | [Context, checkpoints and usage](#context-checkpoints-and-usage) |
+| Review model usage and tool outcomes across sessions | [Review local usage statistics](#review-local-usage-statistics) |
 | Connect an authenticated ACP client | [Serve ACP over WebSocket](#serve-acp-over-websocket) |
 | Inspect a goal without starting work | [Inspect a durable goal](#inspect-a-durable-goal) |
 | Watch recorded status or an approval wait | [Reconnect to one run's recorded status](#reconnect-to-one-runs-recorded-status) · [Observe approval waits without taking control](#observe-approval-waits-without-taking-control) |
@@ -154,18 +156,37 @@ Grant the tools the task needs:
   and string decoys. They do no name resolution, module following, compilation
   or macro expansion. Cargo diagnostic navigation reads an explicitly
   selected JSON diagnostic file and returns admitted workspace-relative spans.
+- For known files, grant `read_batch` and `read_file` and provide `windows`
+  in the tool arguments. `read_file` requires unconditional approval.
+  The `read_batch` approval applies to the whole request. Each request
+  can name up to four distinct workspace-relative regular files with up to
+  40 numbered lines per file. Symlinks and hard links are refused. Set `parallel: true` to use two local read
+  workers. For example, `{"windows":[{"path":"src/lib.rs","start_line":1,"end_line":12},{"path":"src/main.rs","start_line":1,"end_line":12}],"parallel":true}`.
+  Each window has a 1 MiB scan cap and a 1,536-byte selected text cap.
+  Results keep request order, each admitted window counts against the tool
+  budget, and aggregate output is at most 8 KiB or the profile limit.
+  Cancellation joins the workers before returning and discards their source
+  text. The windows are independent reads, so concurrent file edits can
+  affect the observed contents.
 - `run_command` requires an operator argv allowlist and an explicit sandbox
   mode. There is no shell expansion. Allowlisting a build tool or interpreter
   authorizes the code that program runs.
 
-### Review an edit across existing files
+<a id="review-an-edit-across-existing-files"></a>
 
-Add `edit_files` to `grants.tools` to let Harness propose up to eight exact
-replacements in existing UTF-8 files. Repeat a path for multiple changes in
-one file. Each old string must occur exactly once in the original, including
+### Review a batch of workspace changes
+
+Add `edit_files` to `grants.tools` to let Harness propose a batch of up to
+eight replacements or new UTF-8 files. Repeat a path for multiple replacements
+in one file. Each old string must occur exactly once in the original, including
 overlapping matches. Two changes may touch at their edges. Harness refuses
 overlapping ranges and changes that cancel each other out. Text inserted by
 one replacement cannot become the target of another.
+
+For each new file, set `"create": true` and give its complete contents in
+`new_string`. Omit `old_string`. Use each creation path once. The parent
+directory must already exist and the target must be absent. Harness creates
+regular files in mode 0600 and refuses any existing destination.
 
 The terminal, ACP permission request and CLI preview group changes in order
 of each file's first appearance. Within a file, review each numbered part in
@@ -176,10 +197,12 @@ so the review shows both positions for multi-part edits. Quotes and escapes
 make spaces, tabs and line endings visible. Surrounding text stays hidden.
 
 The CLI preview and ACP permission request include one `files` entry per
-replacement. Each entry has the original and replacement strings, a `diff`
-and hashes of the complete original and updated file. Repeated paths also
-have `part`, `parts`, `updated_line` and `updated_column`. Apply and recovery
-report each file once. Reordering the request requires a fresh CLI preview.
+change. Each entry has the reviewed strings, a `diff`, and hashes of the
+complete file contents. A creation has `operation: "create"` and shows the
+entire new file, including an explicit preview for an empty file. Repeated
+replacement paths also have `part`, `parts`, `updated_line` and
+`updated_column`. Apply and recovery report each path once. Reordering the
+request requires a fresh CLI preview.
 
 Page Down shows the rest of the terminal review on smaller screens.
 Type `yes` and press Enter to apply that batch, or press Escape to decline.
@@ -196,7 +219,8 @@ example, save this batch in `request.json`.
   "edits": [
     {"path":"src/lib.rs","old_string":"fn old_name()","new_string":"fn new_name()"},
     {"path":"README.md","old_string":"old_name","new_string":"new_name"},
-    {"path":"src/lib.rs","old_string":"old_name();","new_string":"new_name();"}
+    {"path":"src/lib.rs","old_string":"old_name();","new_string":"new_name();"},
+    {"path":"src/example.rs","create":true,"new_string":"pub const EXAMPLE: bool = true;\n"}
   ]
 }
 ```
@@ -222,8 +246,10 @@ through symlinks, hard-linked files, mounted files, `.git`, and special file
 metadata are refused. The workspace must sit outside the private Harness
 home and its control files.
 
-Each file is exchanged individually. If a write fails or is canceled, a
-previous file may already have changed. Inspect the recovery ID in the
+Harness records the reviewed batch before applying each file individually.
+It exchanges replacements and publishes creations using a rename that
+refuses an existing target. If a write fails or is canceled, a previous file
+may already have changed. Inspect the recovery ID in the
 result, or run `workspace-edit recover` to list IDs after an interruption.
 The report compares current files against the recorded versions. It shows
 the nearby `.harness-edit-*` copies. They can contain staged data from an
@@ -231,7 +257,65 @@ interrupted write, the displaced file, or a concurrent writer's data.
 These copies also allow recovery when a writer still held the former file open.
 After reviewing both versions and closing active editors, you can remove
 those copies. `recover EDIT_ID --original PATH` prints the reviewed original
-as a JSON string. Recovery inspection reads files and never replaces them.
+as a JSON string for replacements and for a creation that was later undone.
+Recovery inspection reads files without changing them.
+
+#### Undo a reviewed edit
+
+`workspace-edit revert EDIT_ID` previews an inverse edit using the run's
+recovery record. Choose the same profile, home and effective workspace used
+for the original edit. Review the inverse diff, then repeat the command with
+the confirmation code.
+
+```bash
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit revert EDIT_ID
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit revert EDIT_ID --confirm REVIEW_CODE
+```
+
+The command covers only files recorded as successfully applied. It checks
+every eligible file before writing and requires another review if the
+profile, home or workspace state changes. A file with different contents or
+permissions blocks the operation. New recovery records also require the same
+installed file identity. Undo of a creation previews `operation: "remove"`.
+If confirmed, Harness moves the unchanged created file to a nearby recovery
+name. Redo previews and publishes that file to the original path when the
+path is absent. A file that appeared since undo blocks the batch. If an
+edit or revert stopped partway through, use `recover` to inspect its result.
+Undo requires a durable applied outcome for the file. This workflow applies
+to `edit_files` and `workspace-edit` batches.
+
+#### Find and review a turn's edits
+
+`workspace-edit history SESSION` shows recent user turns with recorded
+`edit_files` attempts. It includes the turn number, run ID, file paths,
+recovery IDs, and recorded undo or reapply attempts. Use `--run RUN` to
+inspect a particular turn. Use `--workspace PATH` on each command if the
+turn ran from an admitted subdirectory of the configured workspace. Use a
+profile for the same agent with a current `edit_files` grant.
+
+```bash
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit history SESSION
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit history SESSION --run RUN
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit turn SESSION RUN EDIT_ID
+soulsteads-harness --config agent.toml --home STATE_DIR workspace-edit turn SESSION RUN EDIT_ID --confirm REVIEW_CODE
+```
+
+Pick a recovery ID from that turn. Review the exact inverse before copying its
+confirmation code. To reapply a change after undo, pick the undo's new
+recovery ID under `revisions` and review its inverse the same way. Each action
+handles one batch. If overlapping later changes or a manual save changed a
+file or its recorded identity, Harness refuses the reviewed operation. The
+history's recorded outcome describes the earlier write. The preview checks
+the current files, and confirmation checks them again.
+
+The session journal and private recovery files supply the history after
+restart without starting a model or an MCP server. A completed run can still
+have a partial edit outcome. Confirmed files are eligible for review, and
+uncertain session effects must be reconciled first. Older batches are
+discoverable when the journal retained their complete recovery receipt.
+The default history shows up to 24 turns and 64 batches from a journal up to
+16 MiB. It attributes `edit_files` batches to their originating turns.
+Use `workspace-edit recover` and `revert` directly for standalone batches.
 
 ### Allow a specific command
 
@@ -345,6 +429,37 @@ A2A receipt authority and automatic result retrieval require separate
 qualification. Run the
 [installed trusted-launch fixture](../tests/fixtures/trusted_launch.py) on
 a host with existing delegated IDs to verify the boundary.
+
+## Review local usage statistics
+
+Use `stats` to aggregate recorded model responses and tool attempts in the
+configured project. The command reads local journals without connecting to
+providers or starting tools. Archived sessions contribute their recorded work.
+Use `--workspace` to select an admitted subproject or `--all-projects` to
+include all projects for the configured agent.
+
+```bash
+soulsteads-harness --config agent.toml --home STATE_DIR stats
+soulsteads-harness --config agent.toml --home STATE_DIR stats --days 7 --models --tools --json
+```
+
+`--days 7` selects records from the last seven 24-hour periods. With no date
+filter, the scan covers all retained records up to the time it starts.
+`--models` shows provider-reported model IDs. Missing IDs have a separate
+row. `--tools` shows recorded tool names and outcomes. Each breakdown shows
+up to ten rows by default. Use `--limit` to change that.
+
+Token totals use the counts the provider returned. The report shows
+responses with missing fields, runs whose usage may be incomplete and
+compaction gaps separately. The tool breakdown counts actual journaled
+attempts. Permission denials before an attempt are outside that count.
+Work is attributed to the agent's own journals, so a copied fork history or
+a parent's delegation mirror adds no usage. The report does not contain
+conversation text, tool arguments, credentials, paths or billing estimates.
+
+The coverage section identifies live, unreadable, incomplete or oversized
+journals that the scan skipped. It also reports when the scan reached its
+directory or byte limit. For details on one session, use `show SESSION_ID`.
 
 ## Recovery
 
@@ -517,7 +632,47 @@ instructions remain protected.
 
 ### Check the model destination
 
-Use `context preview --destination` before sending a task, especially when
+Use `doctor` to check a profile before sending a task.
+
+```sh
+soulsteads-harness --config agent.toml doctor
+soulsteads-harness --config agent.toml --home STATE_DIR doctor --workspace /absolute/path/to/project --json
+```
+
+The default check is offline. It reports the selected adapter, model and
+HTTP(S) origin, whether a configured provider credential is available, and
+whether the workspace and local profile can load. Tool rows show the
+effective approval for available built-in tools. Some grants require a live
+surface, such as `ask_operator` in an eligible detached task or negotiated
+ACP connection. Configured MCP servers remain unchecked. The doctor
+starts no integrations and creates no sessions or state.
+
+Report output omits URL paths, credential names and values, workspace
+paths, instructions, command arguments and server response content. Model
+and origin are still useful identifiers for private deployments. The
+JSON report is versioned and uses fixed diagnostic codes. An unavailable
+profile or failed requested check gives a nonzero exit status.
+
+`--live` makes one bounded synthetic text request. To check individual
+features, name them explicitly.
+
+```sh
+soulsteads-harness --config agent.toml doctor --live
+soulsteads-harness --config agent.toml doctor --live streaming,tools,vision --json
+```
+
+Each requested feature makes at most one direct request to the configured
+provider, with a 45-second deadline and a bounded response. Live checks
+require a plain provider model ID. The request
+uses the configured provider credential when needed, omits custom wire-body
+fields, and carries only the fixed diagnostic prompt or image. The tool
+check recognizes one synthetic function selection without executing it.
+Streaming checks for decoded stream evidence. Vision asks the model to
+identify colors in a generated PNG. The report distinguishes a matching
+response, unexpected response, provider error and adapter limitation.
+
+Use `context preview --destination` to review a specific pending task.
+This helps when
 several profiles use the same model ID or an environment variable selects
 the server. Use the same `--config`, `--home`, `--session`, `--model` and
 `--workspace` choices you plan to use with `run`.
@@ -536,8 +691,8 @@ still fails the preview.
 
 `declared_streaming`, `declared_vision` and `declared_tool_calls` describe
 the local configuration and adapter. `probed` is always `false`. Preview
-reads no provider key and sends no request. Use `capabilities` to review
-tool grants separately. The display records a point in time. A later command
+reads no provider key and sends no request. The display records a point in
+time. A later command
 resolves its configuration again, and a resumed session still checks the
 endpoint path even when the displayed origin matches.
 
@@ -556,6 +711,28 @@ quarter of the configured trigger in free space, the next active checkpoint
 waits for that much growth, bounded by the hard context ceiling. This avoids
 re-summarizing near-identical context on successive small tool rounds.
 
+If a reasoning model repeatedly consumes the summary allowance before
+returning text, set `limits.compaction_max_output_tokens` in its profile.
+The default is 1024. Values from 1 through 8192 apply to manual and
+automatic checkpoints, including reasoning tokens. An existing lower
+provider or shared worker limit still applies. Larger allowances can
+increase latency and cost. They do not lift the one-request rule, the
+8192-byte summary limit, the response size bound, the run deadline or
+the requirement that a summary reduce the context.
+
+Allowances above 1024 use a version 3 reservation unless a resumed text
+turn needs version 4. Version 4 lets a long active turn summarize earlier
+tool rounds from that same turn. It retains the latest prompt verbatim
+with the other original user requirements, followed by at least four recent
+messages. It never splits an unfinished tool round. Image turns, A2A
+messages, manual compaction and preflight summaries keep the latest
+resumed user message in the original tail.
+
+Upgrade all clients sharing this session home before enabling automatic
+checkpoints. Older Harness releases reject completed checkpoints with a
+version they do not recognize. This build reads earlier checkpoints and
+checks mixed-version chains.
+
 Large `read_file` results use numbered pages at ordinary tool-output budgets.
 When a page supplies `next_start_line`, pass that value as `start_line` to
 continue at the first unread line. Pages are not snapshots: edits between
@@ -564,11 +741,45 @@ use the suggested `byte_offset` instead of line bounds. The byte excerpt is
 lossy text, does not claim line numbers, and can be continued with
 `next_byte_offset`. Pagination requires an output budget of at least 256 bytes.
 
-Automatic attempts are bounded, skip ineligible histories, and suspend after
-two consecutive unusable results until explicit compaction succeeds. Delegated
-runs do not compact automatically. Both manual and automatic compaction stay
-disabled for durable goals: checkpoints are not yet accounted against the
-goal's stored request budget and deadline.
+Automatic attempts skip ineligible histories. An unfinished request or two
+consecutive unusable results suspend automatic compaction. For ordinary
+sessions, a successful explicit compaction re-enables it. Delegating parents
+do not compact automatically.
+
+### Bound context for a durable goal
+
+For a long [local artifact](LOCAL-GOALS.md) or single-worker
+[Workboard](WORKBOARD-GOALS.md) goal, opt in before the first turn.
+Add this table after the goal fields in the agent profile.
+
+```toml
+[goal.checkpoints]
+trigger_bytes = 16384
+max_output_tokens = 4096
+```
+
+Choose a trigger of at least 4096 bytes below the nonzero
+`limits.max_context_bytes` ceiling, if configured. The summary allowance
+is 1–8192 output tokens, subject to the provider limit. These values are
+part of the recorded goal identity. Changing them requires a new goal.
+Ordinary automatic thresholds and declared model windows cannot opt in
+on behalf of an existing goal.
+
+Only a complete tool round with recorded results and no uncertain effects
+can trigger a summary. Harness reserves a model request against the
+original `max_turns` before contacting the provider. It keeps at least one
+request for subsequent work. A timeout, rejected summary or worker crash
+does not refund the reservation. The original deadline and session token
+ceiling still apply. A usable summary must be tool-free and reduce the
+selected context. It cannot authorize an operation or verify a goal.
+The journal keeps the actual tool results and independent verification.
+
+Goal sessions never perform a preflight summary or allow manual compaction.
+If automatic summaries stop, inspect the journal and remaining budget
+before resuming. Team goals and encrypted Responses replay do not support
+this option.
+
+### Test session continuity
 
 The [scripted Linux continuity fixture](../tests/fixtures/nh1_nh3_core_continuity.py)
 combines two linked explicit reductions, run-scoped evidence retrieval, an
@@ -659,7 +870,8 @@ completed tool rounds. Resume conservatively counts granted schemas; active
 rounds count only schemas that would be offered on the next request. A2A
 opts in between completed tool rounds only, after durable run admission.
 The legacy byte-only trigger still does not apply to A2A. Durable goals
-exclude separate semantic checkpoints. An owned delegated child with an exact
+use a [separate opt-in](#bound-context-for-a-durable-goal).
+An owned delegated child with an exact
 model-window opt-in can checkpoint after a complete tool round. The checkpoint
 uses one request from the parent's shared allowance, the existing shared
 provider slot and the remaining deadline. Harness records provider-reported

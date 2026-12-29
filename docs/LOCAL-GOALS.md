@@ -24,6 +24,10 @@ its own passing test or change the expected digest through a tool.
    sha256 = "REPLACE_WITH_VERIFIED_SHA256"
    ```
 
+   For long tasks, you can [set a goal checkpoint policy](OPERATIONS.md#bound-context-for-a-durable-goal)
+   before starting. Each tool-free summary spends one of the original
+   model requests. Only a fresh artifact read can satisfy this goal.
+
 3. Start a run with your task. Save its session ID from the events. After a
    process interruption, reattach explicitly without entering the task again:
 

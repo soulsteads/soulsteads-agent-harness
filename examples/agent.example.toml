@@ -45,6 +45,7 @@ skills_max_package_depth = 6
 skills_max_root_entries = 256
 max_context_bytes = 0              # 0 = off (default); e.g. 393216 bounds each agent model request (oldest tool results elided, request only; still too large = not sent, limit_exceeded)
 auto_compact_bytes = 0             # 0 = off (default); nonzero sets the byte threshold for automatic compaction at eligible resume and tool-round checkpoints
+compaction_max_output_tokens = 1024 # one tool-free summary, including reasoning; 1..8192. See docs/OPERATIONS.md before raising this on a shared home.
 # max_image_bytes = 4194304        # decoded bytes per image; ACP also has a 4 MiB serialized frame limit
 # max_images_per_message = 4       # CLI and ACP attachment count; provider image parts also have a 24 MiB request cap
 max_session_tokens = 0             # 0 = off; pre-request threshold on reported session tokens. An admitted response can cross it. Unverifiable usage blocks the next request.

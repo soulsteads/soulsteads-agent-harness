@@ -334,6 +334,62 @@ async fn stale_scope_unfinished_sources_and_unsafe_files_are_refused() {
 }
 
 #[tokio::test]
+async fn chat_export_refuses_both_configured_and_resolved_workspace_paths() {
+    let physical = private_dir();
+    let aliases = private_dir();
+    let alias = aliases.path().join("PRIVATE-alias");
+    symlink(physical.path(), &alias).unwrap();
+    let server = start(vec![ok(text_body("One")), ok(text_body("Two"))]).await;
+    let s = Setup::new(&alias, &server.url);
+    let output = aliases.path().join("handoff.json");
+    for path in [s.workspace(), s.workspace().canonicalize().unwrap()] {
+        let sid = run(&s, &["run", path.to_str().unwrap()]).await;
+        let export = [
+            "sessions",
+            "export",
+            &sid,
+            "--output",
+            output.to_str().unwrap(),
+        ];
+        let preview = cli(&s, &export).await;
+        assert_eq!(preview["handoff"]["completed_turns"], 1);
+        assert!(!preview.to_string().contains("PRIVATE"));
+        let mut with_chat = export.to_vec();
+        with_chat.push("--include-chat");
+        refused(&s, &with_chat).await;
+        assert!(!output.exists());
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_workspace_alias_is_private_and_keeps_the_resolved_project_binding() {
+    let profile = private_dir();
+    let aliases = private_dir();
+    let server = start(vec![ok(text_body("One"))]).await;
+    let s = Setup::new(profile.path(), &server.url);
+    let alias = aliases.path().join("PRIVATE-project");
+    symlink(s.workspace(), &alias).unwrap();
+    let alias = alias.to_str().unwrap();
+    let sid = run(&s, &["run", alias]).await;
+    let output = profile.path().join("handoff.json");
+    let export = [
+        "sessions",
+        "export",
+        &sid,
+        "--output",
+        output.to_str().unwrap(),
+    ];
+    let mut selected = export.to_vec();
+    selected.extend(["--workspace", alias]);
+    assert_eq!(cli(&s, &export).await, cli(&s, &selected).await);
+    selected.push("--include-chat");
+    refused(&s, &selected).await;
+    assert!(!output.exists());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_explicit_dot_config_does_not_turn_punctuation_into_a_source_path() {
     let a = private_dir();
     let server = start(vec![ok(text_body("Definite answer."))]).await;

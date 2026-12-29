@@ -31,6 +31,7 @@ pub mod handoff;
 pub mod jobs;
 pub mod observation;
 pub mod review;
+pub mod stats;
 pub(crate) mod workflows;
 
 use crate::error::HarnessError;
@@ -41,6 +42,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+
+const DISPLAY_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn is_harness_id(value: &str) -> bool {
     uuid::Uuid::try_parse(value).is_ok_and(|id| {
@@ -1177,15 +1180,25 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<SessionDisplaySnapshot, HarnessError> {
-        use std::io::Read;
-        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let mut budget = DISPLAY_SNAPSHOT_MAX_BYTES;
+        self.display_snapshot_with_budget(session_id, &mut budget)
+    }
+
+    fn display_snapshot_with_budget(
+        &self,
+        session_id: &str,
+        bytes_left: &mut u64,
+    ) -> Result<SessionDisplaySnapshot, HarnessError> {
         let writer_before = self.writer_live(session_id)?;
         let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
         crate::config::require_single_link(&file.metadata()?, "session journal")
             .map_err(HarnessError::SessionInvalid)?;
+        let limit = DISPLAY_SNAPSHOT_MAX_BYTES.min(*bytes_left);
         let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
+        let read = file.take(limit + 1).read_to_end(&mut bytes);
+        *bytes_left = bytes_left.saturating_sub(bytes.len() as u64);
+        read?;
+        if bytes.len() as u64 > limit {
             return Err(HarnessError::SessionInvalid(
                 "journal exceeds display snapshot limit".into(),
             ));
@@ -1442,12 +1455,39 @@ impl SessionStore {
 
     /// Hold a stopped session's existing lock against concurrent runs. This
     /// opens read-only and does not create, truncate or change its PID marker.
-    pub(crate) fn lock_existing_for_read(
-        &self,
-        session_id: &str,
-    ) -> Result<SessionLock, HarnessError> {
+    pub fn lock_existing_for_read(&self, session_id: &str) -> Result<SessionLock, HarnessError> {
         let path = self.path(session_id)?.with_extension("lock");
         self.shared_lock(&path, crate::private::open_read(&self.home, &path)?)
+    }
+
+    /// Fresh ACP sessions and forks have no lock file until the first run.
+    /// A closed snapshot of those is useful for reporting only. Do not create
+    /// a marker, repair a journal or use this as authority to resume a run.
+    pub(crate) fn usage_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionState, Vec<Record>), HarnessError> {
+        let path = self.path(session_id)?.with_extension("lock");
+        let read = || self.closed_source(session_id, 16 * 1024 * 1024);
+        let file = match crate::private::open_read(&self.home, &path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (state, records, _) = read()?;
+                // If a first writer arrived during the read, acquire its
+                // shared lock and validate a fresh snapshot below.
+                match crate::private::open_read(&self.home, &path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok((state, records))
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let _guard = self.shared_lock(&path, file)?;
+        let (state, records, _) = read()?;
+        Ok((state, records))
     }
 
     fn shared_lock(&self, path: &Path, mut file: File) -> Result<SessionLock, HarnessError> {

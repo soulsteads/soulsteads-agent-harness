@@ -6,7 +6,7 @@ use clap::Subcommand;
 use soulsteads_harness::{
     config::Config,
     events::JsonlSink,
-    goal_worker::{check_policy, Enrollment, Gate, Mode, WorkerPolicy},
+    goal_worker::{check_policy, Enrollment, Gate, Mode, Review, WorkerPolicy},
     journal::{goals::Disposition, SessionStore},
     HarnessError, RunStatus,
 };
@@ -25,6 +25,21 @@ pub(super) enum Command {
         session: String,
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
         wait_seconds: u64,
+        /// Enable individually reviewed operator decisions for ask tools.
+        #[arg(long)]
+        review: bool,
+    },
+    /// Show the exact current tool proposal in a private terminal.
+    Review { session: String },
+    /// Approve exactly the request shown by review, once.
+    Approve {
+        session: String,
+        request: uuid::Uuid,
+    },
+    /// Deny exactly the request shown by review, once.
+    Deny {
+        session: String,
+        request: uuid::Uuid,
     },
     /// Stop new admissions; any already admitted turn may finish. The worker waits offline.
     Pause { session: String },
@@ -64,6 +79,9 @@ pub(super) async fn exec(
         Command::Enroll { session }
         | Command::Status { session }
         | Command::Run { session, .. }
+        | Command::Review { session }
+        | Command::Approve { session, .. }
+        | Command::Deny { session, .. }
         | Command::Pause { session }
         | Command::Resume { session }
         | Command::Drain { session }
@@ -81,8 +99,17 @@ pub(super) async fn exec(
             let e = gate.enroll(policy)?;
             report(&session, Some(&e), "enrolled_without_starting");
         }
-        Command::Run { wait_seconds, .. } => {
+        Command::Run {
+            wait_seconds,
+            review,
+            ..
+        } => {
             let policy = check_policy(&initial, home)?;
+            if !review && !policy.allows_unreviewed() {
+                return Err(HarnessError::Config(
+                    "goal worker needs --review for an ask-only profile".into(),
+                ));
+            }
             return run(
                 path,
                 home,
@@ -91,8 +118,31 @@ pub(super) async fn exec(
                 policy,
                 initial.source_sha256,
                 wait_seconds,
+                review,
             )
             .await;
+        }
+        Command::Review { .. } | Command::Approve { .. } | Command::Deny { .. } => {
+            let policy = check_policy(&initial, home)?;
+            let review = Review::new(gate, policy, path.to_path_buf(), initial.source_sha256);
+            match command {
+                Command::Review { .. } => println!("{}", review.review()?),
+                Command::Approve { request, .. } => {
+                    review.decide(request, true)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"decision_submitted","request":request})
+                    );
+                }
+                Command::Deny { request, .. } => {
+                    review.decide(request, false)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"decision_submitted","request":request})
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         Command::Pause { .. } => report(&session, Some(&gate.set_mode(Mode::Paused)?), "paused"),
         Command::Resume { .. } => {
@@ -124,9 +174,17 @@ async fn run(
     policy: WorkerPolicy,
     source_sha256: String,
     wait_seconds: u64,
+    review_enabled: bool,
 ) -> Result<RunStatus, HarnessError> {
     let initial = gate.snapshot(&policy)?;
     let _owner = gate.claim_runner()?;
+    let reviewer = Arc::new(Review::new(
+        gate.clone(),
+        policy.clone(),
+        path.to_path_buf(),
+        source_sha256.clone(),
+    ));
+    reviewer.clear_stale()?;
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -209,11 +267,12 @@ async fn run(
                     home,
                     &Selection::default(),
                     Arc::new(JsonlSink),
-                    None,
+                    review_enabled
+                        .then(|| reviewer.clone() as Arc<dyn soulsteads_harness::policy::Approver>),
                     &cancel,
                 )
                 .await?;
-                let pin = match gate.pin(&policy) {
+                let pin = match gate.pin(&policy, review_enabled) {
                     Ok(pin) => pin,
                     Err(_err) if gate.snapshot(&policy)?.mode != Mode::Armed => continue,
                     Err(err) => return Err(err),

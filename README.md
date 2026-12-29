@@ -17,6 +17,8 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![GitHub Actions checks](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml/badge.svg?branch=main)](https://github.com/soulsteads/soulsteads-agent-harness/actions/workflows/linux-amd64.yml)
 
+[Build and test the container image](docs/container-image.md)
+
 ## What you can do with it
 
 **Ship a small change with a second set of eyes.** Ask a lead to coordinate a clearer error message. It can hand the edit to a worker, send the result to a read-only reviewer, and bring back findings for you to act on. The reviewer can look for a missing test without being able to rewrite the patch.
@@ -37,6 +39,7 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 ## Keep longer work on track
 
+- **Leave a task running.** With a source build, use [background tasks](docs/BACKGROUND.md) to close the terminal, check progress, send a correction or review a single tool request. Inspect the result and continue the same session later.
 - **Resume without starting over.** After a process exits, open the session record to see what ran, what completed, and what needs checking. Resume the same session instead of replaying an action with an unknown outcome.
 - **Keep the important context.** Supported sessions can checkpoint the goal, changed files, verified results, and next step while keeping the original record. [See how checkpoints work](docs/OPERATIONS.md#context-checkpoints-and-usage).
 - **Decide what counts as done.** In the optional [Workboard goal workflow](docs/OPERATIONS.md#inspect-a-durable-goal), a goal can wait for independent review. On explicit resume, Harness checks the recorded result instead of taking an agent’s “done” at face value.

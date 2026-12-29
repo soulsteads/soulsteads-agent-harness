@@ -2,6 +2,9 @@
 //! readable event printer and an approver that asks the human on the
 //! controlling terminal. Both plug into the one engine (no second loop).
 
+mod question;
+pub use question::{install_terminal_questions, QuestionInput};
+
 use crate::events::{Envelope, Event, EventSink};
 use crate::policy::{ApprovalDecision, ApprovalRequest, Approver};
 use async_trait::async_trait;
@@ -566,7 +569,7 @@ pub fn approval_details(req: &ApprovalRequest) -> Result<String, String> {
             .as_array()
             .ok_or("The edit review is unavailable")?;
         let mut text =
-            String::from("Files are replaced individually. Recovery is saved locally.\n");
+            String::from("Each file is changed individually. Recovery is saved locally.\n");
         for file in files {
             text.push('\n');
             text.push_str(

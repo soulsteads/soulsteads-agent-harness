@@ -6,7 +6,23 @@ use crate::instructions::sha256_hex;
 pub const INPUT_MAX: usize = 131072;
 pub const OUTPUT_MAX: usize = 8192;
 pub const OUTPUT_TOKENS: u32 = 1024;
+pub const MAX_OUTPUT_TOKENS: u32 = 8192;
+
+/// Higher limits are an explicit opt-in. Keep the version 1 and 2 bounds
+/// intact when checking older records, including old links in a new chain.
+pub fn reservation_version(chained: bool, max_tokens: u32) -> u32 {
+    if max_tokens > OUTPUT_TOKENS {
+        3
+    } else if chained {
+        2
+    } else {
+        1
+    }
+}
 pub const TAIL_MESSAGES: usize = 4;
+// A resumed, active text turn may move its latest user message into the
+// verbatim anchors. Earlier readers require it in the unsummarized tail.
+const ACTIVE_TEXT_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Reservation {
@@ -26,7 +42,7 @@ pub struct Reservation {
     pub max_output_tokens: u32,
     pub max_output_bytes: usize,
     pub deadline_secs: u64,
-    /// Version 2 only: the previous validated checkpoint this one extends. The
+    /// Version 2 or a chained version 3/4: the previous validated checkpoint. The
     /// supplied source is then that summary plus original records
     /// `base.covered_records + 1 ..= covered_records`; coverage still names the
     /// whole original prefix and `prefix_sha256` still binds all of it.
@@ -63,7 +79,7 @@ pub struct Selection {
     pub summary_sha256: String,
     pub retained_user_messages: usize,
     pub tail_messages: usize,
-    /// Previous checkpoint this one extends (version 2), if any.
+    /// Previous checkpoint this one extends, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_id: Option<String>,
     /// Number of linked checkpoints (1 = a first, unchained summary). Omitted
@@ -276,6 +292,48 @@ pub fn source(records: &[Record]) -> Result<String, HarnessError> {
 /// the tail (the first user message is also retained verbatim as a separate
 /// anchor). Ascending.
 pub fn boundaries(records: &[Record]) -> Result<Vec<usize>, HarnessError> {
+    boundaries_for(records, None)
+}
+
+/// Only a live, resumed text turn can anchor its latest prompt. Keep images
+/// and protocol-specific metadata in the original tail. Manual and preflight
+/// compactions retain their existing boundary even for a text-only history.
+fn active_text_turn(records: &[Record]) -> Option<(usize, &str)> {
+    let mut users = records
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, r)| match r {
+            Record::UserMessage {
+                run_id,
+                images,
+                a2a,
+                ..
+            } => Some((i, run_id.as_str(), images.is_empty() && a2a.is_none())),
+            _ => None,
+        });
+    let (index, run_id, true) = users.next()? else {
+        return None;
+    };
+    users.next()?;
+    let latest = records[index + 1..].iter().rev().find(|r| {
+        matches!(
+            r,
+            Record::RunStarted { .. } | Record::RunFinished { .. } | Record::RunAdmitted { .. }
+        )
+    });
+    match latest {
+        Some(Record::RunStarted { run_id: active, .. }) if active == run_id => {
+            Some((index, run_id))
+        }
+        _ => None,
+    }
+}
+
+fn boundaries_for(
+    records: &[Record],
+    active: Option<(usize, &str)>,
+) -> Result<Vec<usize>, HarnessError> {
     let total = records.iter().filter_map(project_message).count();
     let last_user = records
         .iter()
@@ -305,7 +363,9 @@ pub fn boundaries(records: &[Record]) -> Result<Vec<usize>, HarnessError> {
         if outstanding.is_empty()
             && count >= 2
             && total.saturating_sub(count) >= TAIL_MESSAGES
-            && (first_user == last_user || last_user.is_some_and(|u| i < u))
+            && (first_user == last_user || last_user.is_some_and(|u| i < u)
+                || active.is_some_and(|(index, id)| i > index
+                    && matches!(r, Record::ToolResult { run_id, check_id: None, .. } if run_id == id)))
             && matches!(
                 r,
                 Record::ToolResult { .. } | Record::AssistantMessage { .. }
@@ -330,7 +390,7 @@ pub struct Checkpoint<'a> {
     pub chain_length: usize,
 }
 
-/// Validate the newest completed summary and, for version 2, the whole chain
+/// Validate the newest completed summary and, for linked summaries, the whole chain
 /// beneath it. `Ok(None)` = no completed summary. Any mismatch is an error:
 /// an invalid old checkpoint is never hidden by a new one.
 pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError> {
@@ -352,13 +412,19 @@ pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError
         return Err(invalid("completed summary has no unique reservation"));
     }
     let (started_at, req) = starts[0];
-    let versions_ok = matches!((req.version, &req.base), (1, None) | (2, Some(_)));
-    if !versions_ok
+    let before = &records[..started_at];
+    let active = active_text_turn(before).filter(|(index, _)| *index < req.covered_records);
+    let version = if active.is_some() {
+        ACTIVE_TEXT_VERSION
+    } else {
+        reservation_version(req.base.is_some(), req.max_output_tokens)
+    };
+    if req.version != version
         || req.covered_records == 0
         || req.covered_records > started_at
         || req.max_requests != 1
         || req.max_output_tokens == 0
-        || req.max_output_tokens > OUTPUT_TOKENS
+        || req.max_output_tokens > MAX_OUTPUT_TOKENS
         || req.max_output_bytes != OUTPUT_MAX
     {
         return Err(invalid("invalid coverage/version/resource provenance"));
@@ -375,7 +441,6 @@ pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError
             "stale/mismatched summary digest or coverage boundary",
         ));
     }
-    let before = &records[..started_at];
     let prefix = &records[..req.covered_records];
     let (prev, from, chain_length) = match &req.base {
         None => (None, 0, 1),
@@ -401,7 +466,7 @@ pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError
         || sha256_hex(src.as_bytes()) != req.source_sha256
         || src.len() != req.source_bytes
         || messages(prefix).len() != req.covered_messages
-        || !boundaries(before)?.contains(&req.covered_records)
+        || !boundaries_for(before, active)?.contains(&req.covered_records)
     {
         return Err(invalid(
             "stale/mismatched summary digest or coverage boundary",
@@ -444,8 +509,28 @@ pub struct Plan {
 /// the existing chain first. A long session is covered by several bounded
 /// slices rather than refused.
 pub fn plan(records: &[Record]) -> Result<Plan, HarnessError> {
+    plan_for(records, None)
+}
+
+/// Keep the four-message tail and every user requirement verbatim even if
+/// a long resumed run has outgrown its own original prompt.
+pub(crate) fn active_plan(
+    records: &[Record],
+    max_tokens: u32,
+) -> Result<(Plan, u32), HarnessError> {
+    let active = active_text_turn(records);
+    let plan = plan_for(records, active)?;
+    let version = if active.is_some_and(|(index, _)| index < plan.covered_records) {
+        ACTIVE_TEXT_VERSION
+    } else {
+        reservation_version(plan.base.is_some(), max_tokens)
+    };
+    Ok((plan, version))
+}
+
+fn plan_for(records: &[Record], active: Option<(usize, &str)>) -> Result<Plan, HarnessError> {
     let prev = latest(records)?;
-    let all = boundaries(records)?;
+    let all = boundaries_for(records, active)?;
     let from = prev.as_ref().map_or(0, |p| p.req.covered_records);
     // A slice must add real input (checker records project to no message), or the
     // "new" summary would only restate the previous one.

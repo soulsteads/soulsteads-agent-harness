@@ -2,6 +2,9 @@
 //! only stop or permit worker admission; the session journal remains the sole
 //! source of goal identity, budgets, result and effect evidence.
 
+mod review;
+pub use review::Review;
+
 use crate::{
     config::Loaded,
     journal::{
@@ -41,6 +44,13 @@ pub struct Enrollment {
 pub struct WorkerPolicy {
     digest: String,
     workspace_identity: (u64, u64),
+    has_allow: bool,
+}
+
+impl WorkerPolicy {
+    pub fn allows_unreviewed(&self) -> bool {
+        self.has_allow
+    }
 }
 
 #[derive(Clone)]
@@ -72,7 +82,7 @@ impl Gate {
         let md = file.metadata()?;
         // SAFETY: geteuid takes no pointers and has no side effects.
         let owner = unsafe { libc::geteuid() };
-        if md.uid() != owner || md.nlink() != 1 || md.mode() & 0o077 != 0 {
+        if !md.is_file() || md.uid() != owner || md.nlink() != 1 || md.mode() & 0o077 != 0 {
             return Err(invalid("state file is not private and single-linked"));
         }
         Ok(())
@@ -90,6 +100,20 @@ impl Gate {
 
     pub fn claim_runner(&self) -> Result<File, HarnessError> {
         self.take(&self.owner)
+    }
+
+    fn runner_alive(&self) -> Result<bool, HarnessError> {
+        let file = match private::open_read(self.store.home(), &self.owner) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        self.verified_file(&file)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     pub fn read(&self) -> Result<Option<Enrollment>, HarnessError> {
@@ -263,9 +287,10 @@ pub struct Pin {
     pub(crate) goal_id: String,
     policy: WorkerPolicy,
     revision: u64,
+    reviewed: bool,
 }
 impl Gate {
-    pub fn pin(&self, policy: &WorkerPolicy) -> Result<Pin, HarnessError> {
+    pub fn pin(&self, policy: &WorkerPolicy, reviewed: bool) -> Result<Pin, HarnessError> {
         let e = self.snapshot(policy)?;
         if e.mode != Mode::Armed {
             return Err(invalid("enrollment is not armed"));
@@ -275,11 +300,16 @@ impl Gate {
             goal_id: e.goal_id,
             policy: policy.clone(),
             revision: e.revision,
+            reviewed,
         })
     }
 }
 
 impl Pin {
+    pub(crate) fn review_enabled(&self) -> bool {
+        self.reviewed
+    }
+
     pub(crate) fn verify_tool_workspace(
         &self,
         registry: &crate::tools::ToolRegistry,
@@ -326,7 +356,7 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<WorkerPolicy, Harnes
         || !g.tools.iter().any(|t| {
             g.approval
                 .get(t)
-                .is_none_or(|m| *m == crate::policy::ApprovalMode::Allow)
+                .is_none_or(|m| *m != crate::policy::ApprovalMode::Deny)
         })
     {
         return Err(invalid("requires a Workboard goal and only scoped file tools without additional hooks or provider overrides"));
@@ -369,7 +399,7 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<WorkerPolicy, Harnes
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     let l = &c.limits;
-    let digest = crate::instructions::sha256_hex(&serde_json::to_vec(&serde_json::json!({
+    let mut policy_fields = serde_json::json!({
         "workspace": ws, "home": home, "config_file": config_file, "modes": modes,
         "max_turns": l.max_turns, "max_tool_calls": l.max_tool_calls, "deadline_secs": l.deadline_secs,
         "tool_output_max_bytes": l.tool_output_max_bytes, "max_write_bytes": l.max_write_bytes,
@@ -377,10 +407,29 @@ pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<WorkerPolicy, Harnes
         "max_session_tokens": l.max_session_tokens, "retry_interrupted_stream": l.retry_interrupted_stream,
         "api_key_env": c.provider.api_key_env, "base_url_env": c.provider.base_url_env,
         "max_tokens": c.provider.max_tokens, "temperature": c.provider.temperature, "stream": c.provider.stream
-    })).map_err(|_| invalid("cannot encode policy identity"))?);
+    });
+    if let Some(checkpoints) = c
+        .goal
+        .as_ref()
+        .and_then(crate::goal::GoalConfig::workboard)
+        .and_then(|board| board.checkpoints)
+    {
+        policy_fields["checkpoints"] = serde_json::to_value(checkpoints)
+            .map_err(|_| invalid("cannot encode checkpoint policy"))?;
+    }
+    let digest = crate::instructions::sha256_hex(
+        &serde_json::to_vec(&policy_fields)
+            .map_err(|_| invalid("cannot encode policy identity"))?,
+    );
+    let has_allow = g.tools.iter().any(|t| {
+        g.approval
+            .get(t)
+            .is_none_or(|m| *m == crate::policy::ApprovalMode::Allow)
+    });
     Ok(WorkerPolicy {
         digest,
         workspace_identity,
+        has_allow,
     })
 }
 
@@ -399,6 +448,7 @@ mod tests {
         let policy = WorkerPolicy {
             digest: "fixture".into(),
             workspace_identity: enrolled.directory_identity().unwrap(),
+            has_allow: true,
         };
         let pin = Pin {
             gate: Gate::new(
@@ -409,6 +459,7 @@ mod tests {
             goal_id: uuid::Uuid::new_v4().to_string(),
             policy,
             revision: 1,
+            reviewed: false,
         };
         let original_registry = ToolRegistry::with_file_tools(enrolled);
         fs::rename(&path, fixture.path().join("original-workspace")).unwrap();

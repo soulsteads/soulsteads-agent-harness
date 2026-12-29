@@ -4,7 +4,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
-pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Value> {
+pub(in crate::provider) fn parse(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<UniqueValue>(bytes).map(|value| value.0)
 }
 

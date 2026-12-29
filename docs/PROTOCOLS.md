@@ -31,6 +31,20 @@ pause on inconclusive replies.
 ### Chat Completions (default)
 
 Chat Completions is the default. Set the provider base URL and model explicitly.
+Supply an HTTP or HTTPS base URL such as `https://models.example.org/v1`.
+The client appends `/chat/completions` to that path. It refuses embedded
+credentials, query parameters and fragments before sending a request.
+Use `api_key_env` to name the environment variable holding the credential.
+When `api_key_env` is configured, the endpoint must use HTTPS or HTTP on exact
+`localhost` or a literal loopback IP. Credentialed loopback requests bypass
+ambient HTTP proxies. An unauthenticated HTTP endpoint remains available for
+local and private-network model servers, including Tailnet deployments; those
+connections do not provide transport confidentiality by themselves. Existing
+credentialed non-loopback HTTP deployments must use HTTPS or a secure local
+relay. Offline provider identity and destination preview apply the same rule
+for configured keys without reading the credential value or contacting the
+server. A credential-free offline budget preview can still display a hidden
+destination for an invalid URL. It does not validate connectivity.
 Streaming is opt-in and uses the Chat Completions SSE format. For inline PNG,
 JPEG, GIF or WebP attachments, declare `provider.vision = true` and use
 `run --image` or ACP inline image blocks. The harness validates the bytes and
@@ -39,7 +53,10 @@ attachment limits before dispatch. It does not fetch image URLs.
 Chat Completions waits for a validated SSE terminal outcome before displaying
 text. When the provider reports a refusal or a content filter, the run fails
 without publishing its answer or dispatching its tool calls. This also
-applies to before-stop checks; reported usage is still counted.
+applies to before-stop checks; reported usage is still counted. If the
+provider stops at the output limit while returning tool calls, Harness
+discards the unfinished result and records `max_tokens`. Reported usage
+is retained.
 
 ### Responses API (opt in)
 
@@ -49,17 +66,86 @@ loopback for a local test peer. The adapter sends local history and
 `store:false` on each request. Provider retention and billing are separate.
 It supports a completed plain message, one ordinary function call, or the
 message immediately followed by that call. Tools still need normal grants
-and approvals. Reasoning items, hosted tools, other mixed outputs,
-`temperature`, `extra_body` and Codex OAuth are outside this path.
+and approvals. For [typed reasoning effort](reasoning-effort.md#responses),
+enable the bounded encrypted continuation path on a compatible model.
+Hosted tools, other mixed outputs, `temperature`, `extra_body` and Codex OAuth
+are outside this path.
 
 A validated standalone JSON refusal produces `response_refusal` without
 returning refusal text. With `provider.stream = true`, working turns use
 bounded SSE assembly. The adapter releases results only after a validated
-`response.completed` and clean EOF. Incomplete or failed streams and
-unsupported outputs are refused. SSE does not expose incremental text or
+`response.completed` and clean EOF. When a validated JSON response or
+`response.incomplete` event reports `max_output_tokens`, Harness records
+`max_tokens` and reported usage without publishing partial text or executing
+calls. Other incomplete or failed streams and unsupported outputs are refused. SSE does not expose incremental text or
 calls and reports refusal content as unsupported. Checker and compaction
 requests use JSON. The Responses adapter uses the declared credential and
 does not follow redirects or retry with another provider.
+
+### Anthropic Messages (opt in)
+
+Set `provider.kind = "anthropic-messages"`, a Messages API base URL such as
+`https://api.anthropic.com/v1`, a model, and `provider.api_key_env` naming an
+exported credential. HTTPS and literal loopback HTTP are supported; redirects,
+proxies and automatic retries are disabled. The adapter sends `x-api-key` and
+`anthropic-version: 2023-06-01`, and never falls back to a different provider.
+The terminal wizard accepts `/config kind anthropic-messages`.
+
+The supported subset is text, ordinary tool calls and matching tool results;
+normal grants and approvals still apply. Images, reasoning, arbitrary extra
+body fields and encrypted Responses replay are unsupported. A configured
+`max_tokens` and request output cap are both honored; the default is 4096.
+Usage includes reported input, cache and output counts when available.
+Provider error bodies and credentials are withheld from errors. Refusals and
+output limits never release partial text or tool calls.
+
+With `provider.stream = true`, working turns use bounded Messages SSE. Text
+and tool calls are held until a valid `message_stop` and clean end of stream;
+there are no incremental callbacks. Checker and compaction requests use JSON.
+Incomplete, unsupported or malformed events fail closed, and interrupted
+streams are not retried. Loopback tests use synthetic fixtures, not paid
+inference.
+
+### Gemini generateContent (opt in)
+
+Set `provider.kind = "gemini-generate-content"`, a base URL such as
+`https://generativelanguage.googleapis.com/v1beta`, a simple model ID such as
+`gemini-2.5-flash`, and `provider.api_key_env` naming an exported credential.
+The adapter appends the model and method, sends the key in `x-goog-api-key`,
+and accepts only HTTPS or literal loopback HTTP. It disables redirects,
+proxies and automatic retries. The terminal wizard accepts
+`/config kind gemini-generate-content`.
+
+Text, ordinary function calls and matching function responses are supported;
+multiple simultaneous calls with the same function name are rejected because
+the wire format does not reliably identify their results. Tools still require
+normal grants and approvals. The adapter uses JSON Schema
+function declarations, rejects images, reasoning and arbitrary provider body
+fields, and refuses thought content or thought signatures: the current
+history cannot preserve signatures for continuation. Signature-dependent
+models are therefore unsupported. Output limits and safety refusals do not
+release partial answers or tool calls. Reported usage is retained and provider
+error bodies and credentials are withheld.
+
+With `provider.stream = true`, working turns use bounded SSE with the nonsecret
+`alt=sse` query. Results are held until a terminal candidate and clean EOF;
+there are no incremental callbacks. Unsupported or malformed stream events
+fail closed, and interrupted streams are not retried. Checker and compaction
+requests use JSON. Loopback tests use synthetic fixtures, not paid inference.
+
+### Limits for long provider requests
+
+Use `limits.deadline_secs` for the full run, including tool rounds. The
+optional `provider.read_timeout_secs` bounds the idle wait for provider
+headers or the next body chunk for all protocol adapters. Each incoming
+chunk renews the idle timer, and the run deadline still applies. Leave
+the provider setting unset if the server needs long silent intervals
+during generation.
+
+An idle timeout reports `provider_idle_timeout` without retrying the
+request. The provider may have accepted it before the timeout. The
+HTTP clients do not automatically retry model POSTs. Inspect the
+session before submitting more work.
 
 ## ACP editor agent
 
@@ -84,6 +170,31 @@ The default transport is ACP v1 stdio. Standard output carries protocol frames.
 [A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
 also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
 
+### Choose an editor mode or reasoning effort
+
+The session mode selector offers **Build** and **Plan**. Build uses the
+operator's normal tool grants and approval rules. Plan limits the turn to
+granted `read_file`, `list_dir`, `search_files`, `read_batch`, and a
+[negotiated `ask_operator` tool](#answer-a-numbered-operator-question).
+Existing approvals still apply. The engine rejects attempted writes,
+commands, skill calls, and other tools outside those grants.
+Profiles with MCP, a goal, delegation, or an enabled `before_stop` hook
+keep their configured workflow and omit the mode selector.
+
+Choose `mode` with `session/set_config_option`, or use
+`session/set_mode` with `modeId: "plan"` or `"build"`. Both apply to the
+same conversation between turns. A mode or model choice stays selected
+for that attachment and a fork made from it. Closing and reopening a
+session starts with Build and the configured model. Operator grants and
+the journal's identity stay tied to the profile.
+
+When the selected model has a [declared reasoning policy](reasoning-effort.md),
+the `effort` selector offers **Profile default** and the profile's declared
+levels. Selecting a level uses it for each working model request in
+subsequent turns. Profile default restores the configured fixed or adaptive
+behavior. Selecting a different model clears the override. An alternate
+model receives no typed reasoning setting from the first model's profile.
+
 ### Choose a local skill for one prompt
 
 The [editor picker](EDITORS.md#choose-a-skill-for-one-prompt) is off by
@@ -103,9 +214,10 @@ manual skill. It may see eligible names hidden from model discovery.
   `local-skill-once` and an opaque `value` from the advertised select.
   Send `none` or an empty string to clear it. A rejected skill ID clears a
   pending choice. A running turn rejects changes. Switching models
-  preserves the choice. Sending slash text never selects a skill.
+  preserves the choice. Entering Plan clears it and hides the picker.
+  Sending slash text never selects a skill.
 - The next `session/prompt` must contain one nonempty text block. Attachments,
-  multiple blocks and `/retry` are refused. On receiving a decoded prompt
+  multiple blocks, `/retry`, `/usage` and `/compact` are refused. On receiving a decoded prompt
   for an idle session, Harness consumes the choice and sends a
   `config_option_update` reset before validation and inference. A failed or
   cancelled turn consumes it too. Use `session/cancel` to disarm an idle
@@ -161,8 +273,10 @@ not attach contents. Images have [separate requirements](#chat-completions-defau
 | `session/load` | Attach and replay historical updates. |
 | `session/resume` | Attach with the same admission and slots, without historical updates. |
 | `session/fork` (unstable) | Attach a new child session with the source's admitted history and exact workspace, model identity and grants. Forks require a clean source and a free slot. On WebSocket the source must already belong to that connection. |
+| `session/set_config_option` and `session/set_mode` | Change advertised editor controls between turns. Plan narrows the tools available in the current turn. |
 | `session/set_title` (unstable) | Save a plain single-line title of up to 240 bytes for an attached idle session. The title appears in `session/list` and the terminal session picker. |
 | `session/close` | Cancel and settle an active turn on this connection, then detach and release its slot. The saved journal remains available for an explicit load or resume. |
+| `session/delete` (unstable) | Archive an attached idle session and release its slot. Removes it from `session/list` while retaining its journal, title and recovery history. Available on local stdio without a goal profile. |
 | `session/cancel` | Cancel the local wait and owned turn cleanup. This does not promise remote cancellation or rollback of an already started effect. |
 
 After loading or resuming, the next prompt uses the same journal context and
@@ -180,6 +294,28 @@ runs no tool, and preserves the source journal. Forks start with their own
 title. Clients can call `session/load` on the child to display inherited
 history. Title edits update a private metadata file beside the existing
 journal, so older journal readers can still open the conversation.
+
+### Restore an archived editor session
+
+Check `agentCapabilities.sessionCapabilities.delete` before offering removal.
+Call `session/delete` on the attachment before closing it. A closed session
+must first be attached again. A busy, locked or unresolved session stays in
+place. WebSocket, custom transports and configured goals omit this capability.
+Archiving preserves the files and permits explicit load or resume by ID under
+the original admission rules. It does not erase stored data.
+
+To return a conversation to the active list, use the same agent, data home
+and absolute project directory. A profile without a workspace or context
+project can use the editor's directory for metadata management. That selection
+grants no file access.
+
+```sh
+soulsteads-harness --config FILE --home STATE sessions list --archived --workspace /path/to/project
+soulsteads-harness --config FILE --home STATE sessions restore SESSION_ID --workspace /path/to/project
+```
+
+For a profile scoped only by its configured context project, omit
+`--workspace` and select the profile for the original project.
 
 ### Client-supplied MCP (trusted stdio clients only)
 
@@ -238,6 +374,31 @@ editors and the current Messaging ACP subprocess adapter have no direct
 listener support. Streamable HTTP and SSE are outside this listener's wire
 contract.
 
+### Inspect usage and compact a session
+
+After `session/new`, `session/load`, `session/resume` or `session/fork`,
+read the `available_commands_update` for the attached session ID. A client
+should accept discovery notifications on either side of the RPC response.
+Clear the previous catalog on a session change. Send an advertised command
+in a single `session/prompt` text block with no arguments, attachments or
+pending skill selection.
+
+| Command | Expected behavior |
+| --- | --- |
+| `/usage` | Read a closed snapshot of this session's journal, up to 16 MiB. Return known input and output tokens, requests with missing or partial usage and any configured session limit. The total is a lower bound. No model, MCP or checker request runs. |
+| `/compact` | Make at most one tool-free summarization request using the selected model. Preserve the original journal, original user requirements and a recent tail of at least four messages. The command is unavailable for durable goals and bounded delegation. |
+
+Both commands share the active-turn lock. A successful command returns
+one `agent_message_chunk` and `stopReason: "end_turn"`. The response
+`_meta.soulsteads` names the command and sets `task_completed` to `false`.
+Compaction reports the number of messages covered and retained. The
+summary itself stays in the private journal. A cancellation after model
+dispatch can still consume provider tokens. A short history, an uncertain
+effect, a token limit or a summary that does not reduce context can
+prevent a checkpoint. Check the error and session record before retrying.
+See [context and usage](OPERATIONS.md#context-checkpoints-and-usage) for
+the CLI equivalents and accounting limits.
+
 ### Retry a Workboard goal
 
 Harness announces `retry` via `session/update` with
@@ -259,6 +420,38 @@ embedding the word or containing other blocks follows ordinary prompt handling.
 Other ACP backends define their own commands. Clients should offer this
 operator action only when connected to a Harness that announces it and should
 preserve the original session ID. See [Retry a Workboard goal](OPERATIONS.md#retry-a-workboard-goal).
+
+### Answer a numbered operator question
+
+On a trusted local stdio connection, enable `[acp] operator_questions = true`
+and add `ask_operator` to `grants.tools`. Keep the session workspace separate
+from the profile and Harness home. The tool is available in ordinary Plan and
+Build turns, including after resume with the same grants. Goal profiles,
+WebSocket, and custom transports omit the tool.
+
+The first ACP v1 `initialize` request must advertise
+`clientCapabilities.elicitation.form = {}`. Harness acknowledges support in
+`agentCapabilities._meta["soulsteads/operator-questions"] = {"version":1}`.
+Clients without form support continue with their usual grants. The
+operator question is omitted from the model's tools on those connections.
+
+Harness sends the standard ACP `elicitation/create` request with
+`mode: "form"`, the active `sessionId`, and the corresponding `toolCallId`.
+Its `message` contains the single-line question. The `requestedSchema`
+requires a single string property named `choice`. Its `oneOf` contains
+numbered string constants and titles for the two to four available choices.
+The question is at most 280 UTF-8 bytes. Each distinct single-line choice
+is at most 96 UTF-8 bytes before its numbering prefix. A turn can present
+up to four questions within its normal deadline and tool budget.
+
+Return `{"action":"accept","content":{"choice":"2"}}` with the selected
+number as a string. The reply supplies only the number to the model. `{"action":"decline"}`
+returns no choice and lets the turn continue. `{"action":"cancel"}` cancels
+the turn. Dismiss the form if Harness cancels its JSON-RPC request or the
+turn ends. A reply belongs to the same outstanding request and cannot be
+reused on a later prompt or connection. Never ask for credentials in a
+question. The tool accepts only a numbered choice. Each operation that
+requires approval still uses its own `session/request_permission`.
 
 ### Same-connection corrections
 
@@ -325,7 +518,7 @@ Streamable HTTP endpoint. The pinned client accepts MCP 2026-07-28 and
 2025-11-25. It exposes bounded `tools/list` and `tools/call` results, with tool
 names of the form `mcp__SERVER__TOOL`. Default approval is deny. Tool lists
 and schemas are fixed for a connection. The harness has no MCP server,
-OAuth, sampling, elicitation, or prompt browsing surface.
+OAuth, sampling, MCP elicitation, or prompt browsing surface.
 On-demand loading checks the advertised definition before dispatch. In eager
 mode, set `refresh_before_call = true` to enable this check. The startup
 catalog and approval rules stay fixed for the connection. Definition checks

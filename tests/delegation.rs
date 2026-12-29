@@ -1187,3 +1187,166 @@ fn unfinished_shared_checkpoint_keeps_token_usage_unknown_after_restart() {
     assert_eq!(resolved.known_tokens(), 100);
     assert_eq!(resolved.unknown_requests(), 0);
 }
+
+const AUDIT_ROLE: &str = r#"
+[delegation.roles.audit]
+instructions = "Inspect the disposable child workspace."
+tools = ["list_dir"]
+"#;
+
+#[tokio::test]
+async fn named_delegate_narrows_tools_and_shares_the_lifetime_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let server = start(vec![
+        ok(calls_body(&[
+            (
+                "bad",
+                "delegate",
+                r#"{"task":"no dispatch","role":"missing"}"#,
+            ),
+            (
+                "good",
+                "delegate",
+                r#"{"task":"inspect files","role":"audit"}"#,
+            ),
+        ])),
+        ok(calls_body(&[
+            (
+                "denied",
+                "write_file",
+                r#"{"path":"escape.txt","content":"denied"}"#,
+            ),
+            ("read", "list_dir", r#"{"path":"."}"#),
+        ])),
+        ok(text_body("child fixture result")),
+        ok(text_body("parent fixture result")),
+        ok(calls_body(&[(
+            "again",
+            "delegate",
+            r#"{"task":"repeat","role":"audit"}"#,
+        )])),
+        ok(text_body("parent resumed")),
+    ])
+    .await;
+    let policy = policy(root, 6, 12).replace(
+        r#"tools = ["write_file"]"#,
+        r#"tools = ["write_file", "list_dir"]"#,
+    ) + AUDIT_ROLE;
+    let mut setup = Setup::new(root, &server.url);
+    setup.tools = &["delegate", "write_file", "list_dir"];
+    setup.extra_toml = &policy;
+    let (engine, sink) = setup.engine();
+    let first = engine
+        .run(request(None), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(first.status, RunStatus::Completed);
+    let second = engine
+        .run(request(Some(&first.session_id)), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(second.status, RunStatus::Completed);
+    let records = engine.store.records(&first.session_id).unwrap();
+    let starts: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::ChildStarted {
+                role, workspace, ..
+            } => Some((role.as_deref(), workspace)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].0, Some("audit"));
+    assert!(!std::path::Path::new(starts[0].1)
+        .join("escape.txt")
+        .exists());
+    let observed = soulsteads_harness::journal::children::inspect(
+        &engine.store,
+        &first.session_id,
+        engine.delegation.as_ref().unwrap(),
+        None,
+        None,
+        false,
+        8192,
+        None,
+    )
+    .unwrap();
+    assert_eq!(observed["children"][0]["role"], "audit");
+    assert_eq!(observed["children"][0]["status"], "completed");
+    let mut changed = engine.delegation.as_ref().unwrap().clone();
+    changed
+        .roles
+        .get_mut("audit")
+        .unwrap()
+        .tools
+        .push("write_file".into());
+    assert!(soulsteads_harness::journal::children::inspect(
+        &engine.store,
+        &first.session_id,
+        &changed,
+        None,
+        None,
+        false,
+        8192,
+        None,
+    )
+    .is_err());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let initial: Value = serde_json::from_str(&requests[0]).unwrap();
+    let delegate = initial["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "delegate")
+        .unwrap();
+    assert_eq!(
+        delegate["function"]["parameters"]["properties"]["role"]["enum"],
+        json!(["audit"])
+    );
+    let child: Value = serde_json::from_str(&requests[1]).unwrap();
+    let child_tools: Vec<_> = child["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_tools, ["list_dir"]);
+    assert_eq!(child["model"], initial["model"]);
+    assert!(requests[1].contains("Inspect the disposable child workspace."));
+    assert!(requests[2].contains("write_file"));
+    assert!(requests[3].contains("child role is not configured"));
+    assert!(requests[5].contains("never automatically relaunched"));
+    let parent_events = sink.0.lock().unwrap();
+    assert!(!parent_events.iter().any(|envelope| matches!(
+        &envelope.event,
+        soulsteads_harness::events::Event::AssistantMessage { content: Some(text) }
+            if text == "child fixture result"
+    )));
+}
+
+#[test]
+fn named_role_policy_rejects_expansion_duplicates_and_reserved_names() {
+    for role in [
+        AUDIT_ROLE.replace("list_dir", "write_file"),
+        AUDIT_ROLE.replace("list_dir", "list_dir\", \"list_dir"),
+        AUDIT_ROLE.replace(".audit]", ".reviewer]"),
+        AUDIT_ROLE.replace(".audit]", ".unsafe_role]"),
+        format!("{AUDIT_ROLE}\nroute = 'injected'"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = policy(dir.path(), 6, 12)
+            .replace(r#"tools = ["write_file"]"#, r#"tools = ["list_dir"]"#)
+            + &role;
+        let mut setup = Setup::new(dir.path(), "http://127.0.0.1:1/v1");
+        setup.tools = &["delegate", "write_file", "list_dir"];
+        setup.extra_toml = &policy;
+        std::fs::write(dir.path().join("tester.toml"), setup.toml()).unwrap();
+        assert!(
+            soulsteads_harness::config::Config::load(&dir.path().join("tester.toml")).is_err(),
+            "{role}"
+        );
+    }
+}

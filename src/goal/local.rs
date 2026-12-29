@@ -17,6 +17,8 @@ const MAX_BYTES: u64 = 1024 * 1024;
 pub struct LocalArtifactConfig {
     pub artifact: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<super::GoalCheckpoints>,
 }
 
 impl LocalArtifactConfig {
@@ -55,6 +57,10 @@ pub struct LocalArtifact {
 }
 
 impl LocalArtifact {
+    pub(super) fn checkpoints(&self) -> Option<super::GoalCheckpoints> {
+        self.config.checkpoints
+    }
+
     pub(super) fn new(
         config: LocalArtifactConfig,
         workspace: Arc<crate::tools::Workspace>,

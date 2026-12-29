@@ -14,6 +14,23 @@ use std::path::{Path, PathBuf};
 pub(crate) enum Command {
     #[command(flatten)]
     Manage(Manage),
+    /// Search titles and completed conversations without contacting a model.
+    Search {
+        /// Literal text, or - to read one bounded line on stdin.
+        query: String,
+        /// Include other projects owned by this agent.
+        #[arg(long)]
+        all_projects: bool,
+        /// Search archived sessions only.
+        #[arg(long)]
+        archived: bool,
+        /// Include a short excerpt from each match. May contain private data.
+        #[arg(long)]
+        snippets: bool,
+        /// Maximum number of matching sessions.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=64))]
+        limit: u32,
+    },
     /// Preview and confirm a new private handoff file. Metadata only by default.
     Export {
         session: String,
@@ -130,9 +147,47 @@ pub(crate) fn cli(
         }
         return Ok(json!({"agent_id": agent,"sessions":store.list()?}));
     };
-    let project = project(loaded, workspace)?;
+    // An ACP client supplies a project directory even with no workspace
+    // grant. Permit that same selector for local metadata management only.
+    // Preserve configured project scope and all handoff admission checks.
+    let project = match (&cmd, workspace) {
+        (Command::Manage(_) | Command::Search { .. }, Some(path))
+            if loaded.config.grants.workspace.is_none() && loaded.context_project()?.is_none() =>
+        {
+            Some(permitted_workspace(loaded, path)?)
+        }
+        _ => project(loaded, workspace)?,
+    };
     let cmd = match cmd {
         Command::Manage(command) => command,
+        Command::Search {
+            mut query,
+            all_projects,
+            archived,
+            snippets,
+            limit,
+        } => {
+            if query == "-" {
+                use std::io::{BufRead, Read};
+                query.clear();
+                std::io::stdin().lock().take(259).read_line(&mut query)?;
+                if query.ends_with('\n') {
+                    query.pop();
+                    if query.ends_with('\r') {
+                        query.pop();
+                    }
+                }
+            }
+            let result = store.search_conversations(
+                project.as_deref(),
+                &query,
+                all_projects,
+                archived,
+                limit as usize,
+                snippets,
+            )?;
+            return Ok(json!(result));
+        }
         Command::Export {
             session,
             output,
@@ -142,7 +197,9 @@ pub(crate) fn cli(
             return handoff::review(
                 loaded,
                 home,
-                project.as_deref(),
+                // Preserve an explicit alias for the export path check.
+                // The handoff revalidates and resolves the selected workspace.
+                workspace.or(project.as_deref()),
                 Action::Export {
                     session: &session,
                     include_chat,

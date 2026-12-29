@@ -61,13 +61,34 @@ max_nesting = 0
 artifacts = ["duration.json"]
 ```
 
-The model calls `delegate` with only `{"task":"..."}`. The operator's child tool
-list must be a subset of the parent's file/evidence grants; each approval mode
+The model calls `delegate` with `{"task":"..."}` for the default child. The
+operator's child tool list must be a subset of the parent's file/evidence grants; each approval mode
 is inherited. The child cannot approve itself. `delegate` still passes the
 ordinary parent grant/precheck/approval/attempt/result path. Each task gets a
 harness-generated UUID, child agent identity, home, session and workspace beneath
 `children_root`. Child file tools retain descriptor-relative path confinement.
 The child has its own configured instructions and no parent conversation import.
+
+### Configure reusable child roles
+
+The operator can define up to eight roles under `delegation.roles`. Each role
+has its own instructions and a distinct subset of `delegation.tools`. An omitted
+or empty role tool list gives the child no tools.
+
+```toml
+[delegation.roles.summarizer]
+instructions = "Summarize the supplied task and identify remaining questions."
+tools = []
+```
+
+Both `delegate` and `child_start` advertise the configured names and accept
+`{"task":"...", "role":"summarizer"}`. Role names start with an ASCII lowercase
+letter and contain up to 24 lowercase letters, digits or hyphens. The names
+`child` and `reviewer` are reserved. Unknown roles are refused before dispatch.
+The role uses the same provider, workspace confinement, approval rules, limits
+and lifetime reservation as the default child. Group workers and their reviewer
+use the separately configured group policy. The delegation policy pin includes
+the role definitions.
 
 ### Shared budget and usage
 
@@ -89,8 +110,8 @@ refuse semantic compaction.
 
 | Journal record or field | What it records |
 | --- | --- |
-| `child_started` | Parent tool attempt, task/session/agent IDs, paths, remaining counters and deadline, persisted before creating child state or calling its provider. |
-| `child_finished` | Bounded outcome metadata, summary (up to 1024 bytes), journal/workspace refs and up to eight operator-selected artifact size/hash refs. |
+| `child_started` | Parent tool attempt, selected role when present, task/session/agent IDs, paths, remaining counters and deadline, persisted before creating child state or calling its provider. |
+| `child_finished` | Bounded outcome metadata, selected role when present, summary (up to 1024 bytes), journal/workspace refs and up to eight operator-selected artifact size/hash refs. |
 | `child_status` and `effects_unknown` | The joined child outcome, independently of parent completion. |
 
 Artifact content is not returned. Missing or refused artifacts are
@@ -292,8 +313,8 @@ This is an operator CLI surface; no new model tool, ACP method or grant is added
 Grant `child_start`, `child_status`, `child_wait`, and `child_cancel` individually
 in the parent `grants.tools`, alongside the approved child file tools. Keep the
 same explicit `[delegation]` policy above, `max_children = 1`, `max_nesting = 0`,
-and set `limits.tool_output_max_bytes` to at least 16384. No new child profile or
-route input is admitted. The handle, `delegate`, and `delegate_group` share the
+and set `limits.tool_output_max_bytes` to at least 16384. The handle,
+`delegate`, and `delegate_group` share the
 same lifetime start reservation: using one prevents the others from starting.
 
 The native agent can call these tools through the ordinary Engine tool loop:
@@ -312,6 +333,12 @@ The native agent can call these tools through the ordinary Engine tool loop:
    Follow with `child_wait` to join. `cancel_requested` is separate from terminal
    status and `remote_cancellation_confirmed` is always false: this local API
    cannot establish remote computation termination or external-effect rollback.
+
+The handle response includes the selected role when present and an `activity`
+object with live counts of child model replies, tool attempts and tool results.
+Each count is an observation from the current Engine. A denied tool can record
+a result without an attempt. The counts carry no child message or tool content,
+and the child journal and terminal result provide the durable evidence.
 
 A terminal result includes the actual bounded child summary and up to 2048 total
 UTF-8 bytes of operator-selected artifact snapshots with hashes. Larger, unsafe,
@@ -349,8 +376,8 @@ soulsteads-harness --config parent.toml --home ./parent-home steer PARENT_SESSIO
 soulsteads-harness --config parent.toml --home ./parent-home steer-status PARENT_SESSION --child HANDLE FOLLOWUP_ID
 ```
 
-The CLI resolves the handle through the parent's recorded policy, tool
-attempt and run, and checks the child's backlink and live session lock.
+The CLI resolves the handle through the parent's recorded policy, selected role,
+tool attempt and run, and checks the child's backlink and live session lock.
 Enqueue and a recorded parent cancellation share the parent's admission
 lock. Child termination closes its inbox under the child's admission lock.
 The existing inbox limits apply: 8 KiB of text, eight queued items, and four

@@ -299,6 +299,8 @@ async fn retained_uncertainty(
         cancel: token,
         parent_store: parent.store.clone(),
         parent_session: ctx.session_id.clone(),
+        role: None,
+        activity: Arc::new(ChildActivity::default()),
         task: Some(task),
         result: None,
         cancel_requested: false,

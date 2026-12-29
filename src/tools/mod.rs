@@ -72,6 +72,13 @@ pub struct ToolOutput {
     pub text: String,
 }
 
+/// Identity of a tool attempt already recorded by the engine.
+pub struct ToolInvocation<'a> {
+    pub session_id: &'a str,
+    pub run_id: &'a str,
+    pub attempt_id: &'a str,
+}
+
 /// Run a blocking tool body on the blocking pool. Dropping the returned future
 /// (run cancelled / deadline) does NOT stop a body that already started: the
 /// engine therefore records an interrupted attempt as unknown-effect.
@@ -116,6 +123,16 @@ pub trait Tool: Send + Sync {
     }
     async fn call(&self, args: &Value, cancel: &CancellationToken)
         -> Result<ToolOutput, ToolError>;
+
+    /// Tools that need the owning run can consume its exact recorded attempt.
+    async fn call_in_run(
+        &self,
+        args: &Value,
+        cancel: &CancellationToken,
+        _invocation: ToolInvocation<'_>,
+    ) -> Result<ToolOutput, ToolError> {
+        self.call(args, cancel).await
+    }
 }
 
 #[derive(Default, Clone)]

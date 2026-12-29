@@ -1,5 +1,6 @@
 //! Optional full-screen view of the existing chat engine. No tool output or
 //! arguments in the transcript; full arguments are displayed for approvals.
+use crate::chat_input::Submission;
 use async_trait::async_trait;
 use crossterm::{
     event::{self, Event as KeyEvent, KeyCode, KeyEventKind, KeyModifiers},
@@ -30,8 +31,10 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod clipboard;
+mod drafts;
 mod history;
 mod markdown;
+mod review;
 mod sessions;
 mod transcript;
 
@@ -57,9 +60,16 @@ fn input_ready() -> io::Result<bool> {
 // Each review and subsequent submission require a fresh gesture. A large
 // paste must not overflow the bounded drain into a confirmation or submit.
 fn discard_review_typeahead() -> io::Result<()> {
+    if drain_review_input()? {
+        return Ok(());
+    }
+    Err(io::Error::other("input limit reached during review"))
+}
+
+fn drain_review_input() -> io::Result<bool> {
     for _ in 0..256 {
         if !input_ready()? {
-            return Ok(());
+            return Ok(true);
         }
         if let KeyEvent::Key(key) = event::read()? {
             if interrupt(key) {
@@ -67,7 +77,7 @@ fn discard_review_typeahead() -> io::Result<()> {
             }
         }
     }
-    Err(io::Error::other("input limit reached during review"))
+    Ok(false)
 }
 
 type Screen = Terminal<CrosstermBackend<Stderr>>;
@@ -110,17 +120,29 @@ struct State {
     saved_summary: Option<String>,
     recall: Option<usize>,
     draft: String,
+    recall_draft_literal: bool,
+    draft_store: Result<drafts::Store, String>,
+    draft_menu: Option<DraftMenu>,
+    literal_draft: bool,
+    draft_review_pending: bool,
     command_choice: usize,
     redraw_at: std::time::Instant,
     scroll: u16,
     viewport: Option<(u16, u16, u16)>,
     keyboard_visible: bool,
-    approval: Option<Approval>,
+    review: Option<review::Review>,
     sessions: Option<sessions::Picker>,
     reviewed_turn: Option<soulsteads_harness::journal::fork::TurnPoint>,
     storage_menu: Option<String>,
     transcript_panel: Option<transcript::Panel>,
 }
+
+enum DraftMenu {
+    Actions,
+    Delete,
+}
+
+pub(crate) const EDIT_DRAFT: &str = "\0edit-draft";
 #[derive(Default)]
 struct Turn {
     user: String,
@@ -160,6 +182,7 @@ impl Tool {
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Command guide"),
     ("/find", "Search loaded prompts and replies"),
+    ("/history", "Search saved conversations in this project"),
     ("/config", "Set up a new local LLM profile"),
     (
         "/copy",
@@ -187,17 +210,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/ack", "Acknowledge an uncertain attempt"),
     ("/exit", "Leave chat"),
 ];
-struct Approval {
-    title: &'static str,
-    detail: String,
-    response: oneshot::Sender<bool>,
-    scroll: u16,
-    step: u16,
-    at_end: bool,
-    ready: bool,
-    typed: String,
-}
-
 fn editor() -> TextArea<'static> {
     let mut e = TextArea::default();
     e.set_block(block(" Compose ", EDGE));
@@ -255,12 +267,17 @@ impl View {
             saved_summary: None,
             recall: None,
             draft: String::new(),
+            recall_draft_literal: false,
+            draft_store: Err("Draft scope is unavailable.".into()),
+            draft_menu: None,
+            literal_draft: false,
+            draft_review_pending: false,
             command_choice: 0,
             redraw_at: std::time::Instant::now(),
             scroll: 0,
             viewport: None,
             keyboard_visible: false,
-            approval: None,
+            review: None,
             sessions: None,
             reviewed_turn: None,
             storage_menu: None,
@@ -349,6 +366,16 @@ impl View {
         s.dirty = true;
     }
 
+    pub(crate) fn show_search(
+        &self,
+        found: soulsteads_harness::journal::catalog::ConversationMatches,
+        current: Option<&str>,
+    ) {
+        let mut state = self.0.lock().unwrap();
+        state.sessions = Some(sessions::Picker::search(found, current));
+        state.dirty = true;
+    }
+
     pub(crate) fn show_excerpt(&self, review: soulsteads_harness::excerpt::Review) {
         let mut s = self.0.lock().unwrap();
         if s.model_mismatch() {
@@ -387,6 +414,60 @@ impl View {
         let mut s = self.0.lock().unwrap();
         s.display = display;
         s.dirty = true;
+    }
+
+    pub(crate) fn set_draft_scope(
+        &self,
+        home: &std::path::Path,
+        agent: &str,
+        project: Result<Option<std::path::PathBuf>, soulsteads_harness::error::HarnessError>,
+    ) {
+        self.0.lock().unwrap().draft_store = project
+            .map(|path| drafts::Store::new(home, agent, path.as_deref()))
+            .map_err(|error| format!("Draft scope is unavailable: {error}"));
+    }
+
+    pub(crate) async fn edit_draft(&self, stop: &CancellationToken) -> io::Result<()> {
+        let prepare = (|| {
+            let program = std::env::var_os(drafts::EDITOR_ENV)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "Set SOULSTEADS_HARNESS_EDITOR to a terminal editor executable.",
+                    )
+                })?;
+            let s = self.0.lock().unwrap();
+            s.draft_store
+                .as_ref()
+                .map_err(|error| io::Error::other(error.clone()))?
+                .editor(&s.editor.lines().join("\n"), program)
+        })();
+        let editor = match prepare {
+            Ok(editor) => editor,
+            Err(error) => {
+                self.notice(format!("Could not open draft editor. {error}"));
+                return Ok(());
+            }
+        };
+        self.close();
+        let outcome = match crate::settings_storage::TerminalMode::save() {
+            Ok(_mode) => editor.run(stop).await,
+            Err(error) => Err(error),
+        };
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        self.reopen()?;
+        let mut s = self.0.lock().unwrap();
+        s.draft_review_pending = true;
+        match outcome {
+            Ok(text) => {
+                s.replace_composer(&text, true);
+                s.push_notice("Edited draft ready to review. Press Enter when ready to send.");
+            }
+            Err(error) => s.push_notice(&format!("Draft editor closed. Composer kept. {error}")),
+        }
+        Ok(())
     }
 
     pub(crate) fn show_storage_menu(&self, message: String) {
@@ -430,9 +511,9 @@ impl View {
             s.saved_summary = Some(history.summary);
             s.saved_model = Some(history.model);
         }
-        s.editor = editor();
-        s.recall = None;
-        s.draft.clear();
+        s.replace_composer("", false);
+        s.draft_menu = None;
+        s.draft_review_pending = false;
         s.activity = None;
         s.activity_expanded = false;
         s.reveal_activity = false;
@@ -486,7 +567,7 @@ impl View {
         }
         s.dirty = true;
     }
-    pub(crate) async fn next(&self, during_work: bool) -> io::Result<Option<String>> {
+    pub(crate) async fn next(&self, during_work: bool) -> io::Result<Option<Submission>> {
         loop {
             for _ in 0..64 {
                 if let Some(line) = self.tick(during_work)? {
@@ -502,7 +583,7 @@ impl View {
     /// Process bounded, already-buffered input before admitting the first turn.
     pub(crate) fn drain_ready_input(
         &self,
-        mut submit: impl FnMut(String) -> bool,
+        mut submit: impl FnMut(Submission) -> bool,
     ) -> io::Result<()> {
         for _ in 0..256 {
             if !input_ready()? {
@@ -522,7 +603,7 @@ impl View {
         Ok(())
     }
 
-    fn tick(&self, during_work: bool) -> io::Result<Option<String>> {
+    fn tick(&self, during_work: bool) -> io::Result<Option<Submission>> {
         let mut s = self.0.lock().unwrap();
         if s.dirty
             || (s.current.as_ref().is_some_and(|t| t.started.is_some())
@@ -530,6 +611,9 @@ impl View {
         {
             s.redraw_at = std::time::Instant::now();
             s.draw()?;
+        }
+        if s.draft_review_pending {
+            return Ok(None);
         }
         if !input_ready()? {
             return Ok(None);
@@ -540,9 +624,9 @@ impl View {
             s.draw()?;
             return Ok(None);
         }
-        // Approval consumes its own keystrokes. Enter without a typed yes is a
-        // denial. Pasted input, including terminal bracketed paste, is ignored.
-        if let Some(a) = s.approval.as_mut() {
+        // Only fresh keystrokes can answer a review. Each response goes to the
+        // original one-use channel. Bracketed paste is ignored for both kinds.
+        if let Some(a) = s.review.as_mut() {
             if let KeyEvent::Key(k) = input {
                 if k.kind == KeyEventKind::Release {
                     return Ok(None);
@@ -552,8 +636,8 @@ impl View {
                     return Ok(None);
                 }
                 if k.code == KeyCode::Esc {
-                    let a = s.approval.take().unwrap();
-                    let _ = a.response.send(false);
+                    let a = s.review.take().unwrap();
+                    a.submit(false);
                     return Ok(None);
                 }
                 if !a.ready {
@@ -571,17 +655,12 @@ impl View {
                     KeyCode::Backspace => {
                         a.typed.pop();
                     }
-                    KeyCode::Char(c)
-                        if a.at_end
-                            && c.is_ascii_alphabetic()
-                            && a.typed.len() < 3
-                            && k.modifiers.is_empty() =>
-                    {
-                        a.typed.push(c)
-                    }
+                    KeyCode::Char(c) if a.at_end && k.modifiers.is_empty() => a.push(c),
                     KeyCode::Enter => {
-                        let a = s.approval.take().unwrap();
-                        let _ = a.response.send(a.at_end && a.typed == "yes");
+                        let a = s.review.take().unwrap();
+                        // A leftover paste must never answer the next request.
+                        discard_review_typeahead()?;
+                        a.submit(true);
                     }
                     _ => {}
                 }
@@ -592,6 +671,7 @@ impl View {
             && s.sessions.is_none()
             && s.storage_menu.is_none()
             && s.transcript_panel.is_none()
+            && s.draft_menu.is_none()
             && matches!(&input, KeyEvent::Key(k) if k.code == KeyCode::Esc && k.kind == KeyEventKind::Press)
         {
             return Ok(Some("/stop".into()));
@@ -605,7 +685,24 @@ impl View {
                         s.sessions = None;
                         s.storage_menu = None;
                         s.transcript_panel = None;
+                        s.draft_menu = None;
                     }
+                }
+            }
+            return Ok(None);
+        }
+        if s.draft_menu.is_some() {
+            if let KeyEvent::Key(k) = input {
+                if k.kind != KeyEventKind::Press {
+                    return Ok(None);
+                }
+                if interrupt(k) {
+                    interrupt_process();
+                } else if matches!(k.code, KeyCode::Esc | KeyCode::F(9)) {
+                    s.draft_menu = None;
+                    s.draft_review_pending = true;
+                } else if k.modifiers.is_empty() {
+                    return Ok(s.draft_action(k.code));
                 }
             }
             return Ok(None);
@@ -648,7 +745,7 @@ impl View {
                     sessions::KeyAction::Close => s.sessions = None,
                     sessions::KeyAction::Open(command) => {
                         s.sessions = None;
-                        return Ok(Some(command));
+                        return Ok(Some(command.into()));
                     }
                     sessions::KeyAction::Fork(turn) => {
                         discard_review_typeahead()?;
@@ -659,7 +756,7 @@ impl View {
                     sessions::KeyAction::Profile(index) => {
                         discard_review_typeahead()?;
                         s.sessions = None;
-                        return Ok(Some(format!("\0profile:{index}")));
+                        return Ok(Some(format!("\0profile:{index}").into()));
                     }
                 }
             }
@@ -706,6 +803,13 @@ impl View {
                     KeyCode::F(6) => return Ok(Some("/sessions".into())),
                     KeyCode::F(7) => return Ok(Some("/model".into())),
                     KeyCode::F(8) => return Ok(Some("/storage".into())),
+                    KeyCode::F(9) if during_work => {
+                        s.push_notice("Draft actions are available when the chat is idle.")
+                    }
+                    KeyCode::F(9) if k.kind == KeyEventKind::Press => {
+                        s.draft_menu = Some(DraftMenu::Actions);
+                        s.draft_review_pending = true;
+                    }
                     KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.transcript_panel = Some(transcript::Panel::find(""));
                     }
@@ -741,19 +845,21 @@ impl View {
                     }
                     KeyCode::Enter => {
                         let text = s.editor.lines().join("\n");
-                        let command = text.split_whitespace().next().unwrap_or_default();
+                        let literal = s.literal_draft;
+                        let command = if literal {
+                            ""
+                        } else {
+                            text.split_whitespace().next().unwrap_or_default()
+                        };
                         if s.model_mismatch()
-                            && !command.is_empty()
+                            && !text.trim().is_empty()
                             && (!command.starts_with('/')
                                 || matches!(command, "/compact" | "/retry" | "/skill"))
                         {
                             s.push_notice("Choose this chat's saved model with F7 or /model. Your draft is still in the composer.");
                             return Ok(None);
                         }
-                        s.editor = editor();
-                        s.recall = None;
-                        s.draft.clear();
-                        s.command_choice = 0;
+                        s.replace_composer("", false);
                         match command {
                             "/copy" => {
                                 let note = s.copy_latest(&text);
@@ -775,7 +881,11 @@ impl View {
                         if text.contains('\0') {
                             return Ok(None);
                         }
-                        return Ok(Some(text));
+                        return Ok(Some(if literal {
+                            Submission::literal(text)
+                        } else {
+                            text.into()
+                        }));
                     }
                     _ => {
                         // Bound input memory before handing the key to the widget.
@@ -833,6 +943,80 @@ fn interrupt_process() {
 }
 
 impl State {
+    fn replace_composer(&mut self, text: &str, literal: bool) {
+        self.editor = editor();
+        self.editor.insert_str(text);
+        self.literal_draft = literal && !text.is_empty();
+        self.recall = None;
+        self.draft.clear();
+        self.recall_draft_literal = false;
+        self.command_choice = 0;
+    }
+
+    fn draft_action(&mut self, key: KeyCode) -> Option<Submission> {
+        if matches!(self.draft_menu, Some(DraftMenu::Delete)) {
+            if key != KeyCode::Char('y') {
+                return None;
+            }
+        } else if key == KeyCode::Char('d') {
+            self.draft_menu = Some(DraftMenu::Delete);
+            self.draft_review_pending = true;
+            return None;
+        } else if !matches!(key, KeyCode::Char('s' | 'r' | 'e')) {
+            return None;
+        }
+        self.draft_menu = None;
+        self.draft_review_pending = true;
+        let store = match &self.draft_store {
+            Ok(store) => store,
+            Err(error) => {
+                self.push_notice(&error.clone());
+                return None;
+            }
+        };
+        if self.recall.is_some()
+            && !self.draft.is_empty()
+            && matches!(key, KeyCode::Char('s' | 'e'))
+        {
+            self.push_notice("Use Ctrl-N to return to the current draft first.");
+            return None;
+        }
+        let text = self.editor.lines().join("\n");
+        let result = match key {
+            KeyCode::Char('s') if text.trim().is_empty() => {
+                self.push_notice("The composer is empty.");
+                return None;
+            }
+            KeyCode::Char('s') => store.stash(&text).map(|()| {
+                self.replace_composer("", false);
+                "Draft stashed for this project."
+            }),
+            KeyCode::Char('r') if !text.is_empty() => {
+                self.push_notice("Empty the composer before restoring the stashed draft.");
+                return None;
+            }
+            KeyCode::Char('r') => store.restore().map(|text| {
+                self.replace_composer(&text, true);
+                self.draft_review_pending = true;
+                "Draft restored. Review it and press Enter when ready to send."
+            }),
+            KeyCode::Char('y') => store.delete().map(|()| "Stashed draft deleted."),
+            KeyCode::Char('e') => return Some(EDIT_DRAFT.into()),
+            _ => return None,
+        };
+        match result {
+            Ok(notice) => self.push_notice(notice),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.push_notice("A draft is already stashed. Delete it before stashing another.")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.push_notice("There is no stashed draft for this project.")
+            }
+            Err(error) => self.push_notice(&format!("Draft action failed. {error}")),
+        }
+        None
+    }
+
     fn model_mismatch(&self) -> bool {
         self.saved_model.is_some() && self.saved_model != self.model
     }
@@ -878,6 +1062,9 @@ impl State {
     }
 
     fn commands(&self) -> Vec<(&'static str, &'static str)> {
+        if self.literal_draft {
+            return Vec::new();
+        }
         let [input] = self.editor.lines() else {
             return Vec::new();
         };
@@ -953,12 +1140,14 @@ impl State {
         let i = match (self.recall, forward) {
             (None, _) => {
                 self.draft = self.editor.lines().join("\n");
+                self.recall_draft_literal = self.literal_draft;
                 prompts.len() - 1
             }
             (Some(i), false) => i.saturating_sub(1),
             (Some(i), true) => i.saturating_add(1),
         };
         self.recall = (i < prompts.len()).then_some(i);
+        self.literal_draft = self.recall.is_some() || self.recall_draft_literal;
         self.editor = editor();
         self.editor
             .insert_str(prompts.get(i).copied().unwrap_or(&self.draft));
@@ -966,6 +1155,12 @@ impl State {
     }
 
     fn draw(&mut self) -> io::Result<()> {
+        if self.draft_review_pending {
+            if !drain_review_input()? {
+                return Ok(());
+            }
+            self.draft_review_pending = false;
+        }
         // Drain before showing a new confirmation, including when paging to
         // the end or returning from a terminal too small to show the review.
         let excerpt = matches!(&self.transcript_panel, Some(transcript::Panel::Excerpt { at_end, .. }) if !at_end || !self.keyboard_visible);
@@ -973,7 +1168,7 @@ impl State {
             .sessions
             .as_ref()
             .is_some_and(|picker| picker.opening_review(self.keyboard_visible));
-        if self.approval.is_none() && (excerpt || selection) {
+        if self.review.is_none() && (excerpt || selection) {
             discard_review_typeahead()?;
         }
         let model_mismatch = self.model_mismatch();
@@ -989,17 +1184,17 @@ impl State {
             return Ok(());
         };
         self.dirty = false;
-        let mut approval_visible = false;
+        let mut review_visible = false;
         screen.draw(|frame| {
             let area = frame.area();
             self.keyboard_visible = area.width >= MIN_COLUMNS && area.height >= MIN_ROWS;
             if !self.keyboard_visible {
                 self.viewport = None;
-                let hint = if self.approval.is_some() {
+                let hint = if self.review.is_some() {
                     "Enlarge terminal\nEsc denies this request"
                 } else if self.transcript_panel.is_some() {
                     "Enlarge terminal\nEsc returns to chat"
-                } else if self.sessions.is_some() || self.storage_menu.is_some() {
+                } else if self.sessions.is_some() || self.storage_menu.is_some() || self.draft_menu.is_some() {
                     "Enlarge terminal\nEsc closes the picker"
                 } else if working {
                     "Enlarge terminal\nEsc cancels the turn"
@@ -1007,16 +1202,17 @@ impl State {
                     "Enlarge terminal\nCtrl-C to exit"
                 };
                 frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), area);
-                if let Some(a) = self.approval.as_mut() {
+                if let Some(a) = self.review.as_mut() {
                     a.ready = false;
                     a.at_end = false;
+                    a.typed.clear();
                 }
                 return;
             }
             let compact = area.width < 74;
-            let show_profile = self.approval.is_none() && (!compact || area.height >= 14);
+            let show_profile = self.review.is_none() && (!compact || area.height >= 14);
             let footer_rows =
-                u16::from(compact && area.height >= 14 && self.approval.is_none()) + 1;
+                u16::from(compact && area.height >= 14 && self.review.is_none()) + 1;
             let composer_rows =
                 (self.editor.lines().len().min(8) as u16 + 2).clamp(3, (area.height / 3).max(3));
             let [header, body, suggestions, composer, footer] = Layout::vertical([
@@ -1024,7 +1220,7 @@ impl State {
                     2 + u16::from(show_profile) + u16::from(self.saved_summary.is_some()),
                 ),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(suggestion.is_some() && self.approval.is_none())),
+                Constraint::Length(u16::from(suggestion.is_some() && self.review.is_none())),
                 Constraint::Length(composer_rows),
                 Constraint::Length(footer_rows),
             ])
@@ -1086,7 +1282,21 @@ impl State {
                 header_lines.push(styled(format!("  {summary}"), AMBER));
             }
             frame.render_widget(Paragraph::new(header_lines), header);
-            if let (None, Some(message)) = (&self.approval, &self.storage_menu) {
+            if let (None, Some(menu)) = (&self.review, &self.draft_menu) {
+                self.viewport = None;
+                let controls = match menu {
+                    DraftMenu::Actions => "S  Stash and clear the composer\nR  Restore into an empty composer\nD  Delete the stash\nE  Open external editor\nEsc  Back",
+                    DraftMenu::Delete => "Delete the stashed draft for this project?\n\nY  Delete · Esc  Back",
+                };
+                frame.render_widget(
+                    Paragraph::new(controls)
+                        .wrap(Wrap { trim: true })
+                        .block(block(" Drafts ", EDGE)),
+                    body.union(suggestions).union(composer).union(footer),
+                );
+                return;
+            }
+            if let (None, Some(message)) = (&self.review, &self.storage_menu) {
                 self.viewport = None;
                 frame.render_widget(
                     Paragraph::new(format!(
@@ -1098,7 +1308,7 @@ impl State {
                 );
                 return;
             }
-            if let (None, Some(picker)) = (&self.approval, self.sessions.as_mut()) {
+            if let (None, Some(picker)) = (&self.review, self.sessions.as_mut()) {
                 self.viewport = None;
                 picker.render(
                     frame,
@@ -1107,7 +1317,7 @@ impl State {
                 );
                 return;
             }
-            if let (None, Some(panel)) = (&self.approval, self.transcript_panel.as_mut()) {
+            if let (None, Some(panel)) = (&self.review, self.transcript_panel.as_mut()) {
                 self.viewport = None;
                 panel.render(
                     frame,
@@ -1116,7 +1326,7 @@ impl State {
                 );
                 return;
             }
-            if let Some(a) = self.approval.as_mut() {
+            if let Some(a) = self.review.as_mut() {
                 self.viewport = None;
                 let available = body.union(composer);
                 let hint_rows = available.height.saturating_sub(3).min(2);
@@ -1133,29 +1343,18 @@ impl State {
                     .saturating_sub(height);
                 a.scroll = a.scroll.min(limit);
                 a.step = height;
-                approval_visible = height > 0;
+                review_visible = height > 0;
                 // Hold back the entire review, including the title and Esc
                 // hint, until fresh input can no longer be discarded.
                 if !a.ready {
                     return;
                 }
-                a.at_end = approval_visible && a.scroll == limit;
+                a.at_end = review_visible && a.scroll == limit;
                 frame.render_widget(
                     p.scroll((a.scroll, 0)).block(block(a.title, AMBER)),
                     details,
                 );
-                let prompt = if a.at_end {
-                    let instructions = if compact {
-                        "Type yes, then Enter."
-                    } else {
-                        "Type yes, then Enter to allow once. Enter alone denies."
-                    };
-                    format!("{instructions}\n> {}", a.typed)
-                } else if compact {
-                    "PgDn to review arguments.".into()
-                } else {
-                    "Page Down to review all arguments before approving.".into()
-                };
+                let prompt = a.prompt(compact);
                 frame.render_widget(
                     Paragraph::new(prompt)
                         .wrap(Wrap { trim: false })
@@ -1163,7 +1362,9 @@ impl State {
                     hint,
                 );
                 frame.render_widget(
-                    Paragraph::new(if compact {
+                    Paragraph::new(if a.question() {
+                        "Esc skip · Ctrl-C cancel"
+                    } else if compact {
                         "Esc deny · Ctrl-C cancel"
                     } else {
                         "  Esc deny  ·  Ctrl-C cancel turn"
@@ -1293,9 +1494,9 @@ impl State {
             }
             frame.render_widget(&self.editor, composer);
             let hints = if footer.width >= 98 {
-                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · F8 storage · /help"
+                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · F8 storage · F9 drafts · /help"
             } else {
-                "  Enter send · Ctrl-F find · F2 activity · F6 sessions · F7 models · /help"
+                "  Enter send · Ctrl-F find · F6 sessions · F7 models · F9 drafts · /help"
             };
             let footer_text = if working && compact {
                 "Esc cancel · Enter queue".into()
@@ -1308,7 +1509,7 @@ impl State {
             } else if self.scroll > 0 && compact {
                 "Earlier · PgDn for latest".into()
             } else if compact && footer.height > 1 {
-                "Enter send · Alt+Enter ↵\nCtrl-F find · /help · F6/F7".into()
+                "Enter send · Alt+Enter ↵\nF9 drafts · Ctrl-F find · /help".into()
             } else if compact {
                 "Enter send · Ctrl-F find".into()
             } else if !self.session.is_empty() && footer.width >= 96 {
@@ -1324,13 +1525,13 @@ impl State {
                 footer,
             );
         })?;
-        if let Some(a) = self.approval.as_mut() {
-            if !approval_visible {
+        if let Some(a) = self.review.as_mut() {
+            if !review_visible {
                 a.ready = false;
                 return Ok(());
             }
             if !a.ready {
-                // Drop any pending type-ahead on the transition to approval.
+                // Drop any pending type-ahead on the transition to a review.
                 // Don't arm until the prior input queue is empty.
                 for _ in 0..64 {
                     if !input_ready()? {
@@ -1482,60 +1683,6 @@ impl Turn {
             if let Some(start) = tool.started.take() {
                 tool.elapsed = Some(start.elapsed());
             }
-        }
-    }
-}
-
-#[async_trait]
-impl Approver for View {
-    async fn approve(&self, req: &ApprovalRequest, cancel: &CancellationToken) -> ApprovalDecision {
-        let deny = |reason: String| ApprovalDecision::Deny {
-            source: "tty".into(),
-            reason,
-        };
-        let detail = match approval_details(req) {
-            Ok(x) => x,
-            Err(reason) => return deny(reason),
-        };
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut s = self.0.lock().unwrap();
-            if s.screen.is_none() || s.approval.is_some() {
-                return deny("interactive approval unavailable".into());
-            }
-            s.approval = Some(Approval {
-                title: if req.tool == soulsteads_harness::workspace_edit::TOOL {
-                    " Review workspace edits "
-                } else {
-                    " Approval required "
-                },
-                detail: format!(
-                    "{}\nEffect: {}\n\nComplete arguments\n{}",
-                    safe(&req.tool, 200, false),
-                    safe(&req.effect.to_string(), 200, false),
-                    detail
-                ),
-                response: tx,
-                scroll: 0,
-                step: 1,
-                at_end: false,
-                ready: false,
-                typed: String::new(),
-            });
-            s.dirty = true;
-        }
-        let result = tokio::select! { biased; _ = cancel.cancelled() => None, r = rx => Some(r.unwrap_or(false)) };
-        let mut s = self.0.lock().unwrap();
-        s.approval = None;
-        s.dirty = true;
-        match result {
-            None => ApprovalDecision::Cancelled {
-                source: "tty".into(),
-            },
-            Some(true) => ApprovalDecision::Allow {
-                source: "tty".into(),
-            },
-            Some(false) => deny("declined on the terminal".into()),
         }
     }
 }

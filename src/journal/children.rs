@@ -110,6 +110,38 @@ pub struct SteeringTarget {
     pub(crate) ended: bool,
 }
 
+fn exact_child_attempt<'a>(
+    records: &'a [(u128, Record)],
+    target: &str,
+    tools: &[&str],
+    role: Option<&str>,
+) -> Option<&'a str> {
+    let mut matching = records.iter().filter_map(|(_, record)| match record {
+        Record::ToolAttempt { attempt_id, .. } if attempt_id == target => Some(record),
+        _ => None,
+    });
+    let Record::ToolAttempt {
+        run_id,
+        name,
+        arguments,
+        check_id: None,
+        ..
+    } = matching.next()?
+    else {
+        return None;
+    };
+    if matching.next().is_some() || !tools.contains(&name.as_str()) {
+        return None;
+    }
+    let arguments: Value = serde_json::from_str(arguments).ok()?;
+    let selected = arguments.as_object()?.get("role");
+    match role {
+        Some(role) if selected.and_then(Value::as_str) == Some(role) => Some(run_id),
+        None if selected.is_none_or(Value::is_null) => Some(run_id),
+        _ => None,
+    }
+}
+
 /// Resolve under the configured parent identity and original delegation policy.
 /// A copied snapshot or a direct path is never a steering destination.
 pub fn steering_target(
@@ -140,50 +172,49 @@ pub fn steering_target(
     if policies.next() != Some(&policy.identity()) || policies.next().is_some() {
         return Err(denied());
     }
-    let mut matches = parent.records.iter().filter(
-        |(_, record)| matches!(record, Record::ChildStarted { task_id, .. } if task_id == handle),
+    let mut matches = parent.records.iter().enumerate().filter(
+        |(_, (_, record))| matches!(record, Record::ChildStarted { task_id, .. } if task_id == handle),
     );
     let Some((
-        _,
-        Record::ChildStarted {
-            group_id: None,
-            role: None,
-            parent_session,
-            parent_attempt,
-            child_agent,
-            child_session,
-            home,
-            workspace,
-            ..
-        },
+        start_index,
+        (
+            _,
+            Record::ChildStarted {
+                group_id: None,
+                role,
+                parent_session,
+                parent_attempt,
+                child_agent,
+                child_session,
+                home,
+                workspace,
+                ..
+            },
+        ),
     )) = matches.next()
     else {
         return Err(denied());
     };
+    let selected_role = role.as_deref();
+    let role = selected_role.unwrap_or("child");
     let root = policy.children_root.canonicalize()?;
     let child_home = root.join(handle).join("home");
     if matches.next().is_some()
         || parent_session != session
-        || child_agent != &format!("child-{handle}")
+        || selected_role.is_some_and(|role| !policy.roles.contains_key(role))
+        || child_agent != &format!("{role}-{handle}")
         || Path::new(home) != child_home
         || Path::new(workspace) != root.join(handle).join("workspace")
     {
         return Err(denied());
     }
-    let mut attempts = parent
-        .records
-        .iter()
-        .filter_map(|(_, record)| match record {
-            Record::ToolAttempt {
-                attempt_id,
-                run_id,
-                name,
-                check_id: None,
-                ..
-            } if attempt_id == parent_attempt && name == "child_start" => Some(run_id),
-            _ => None,
-        });
-    let owner_run = attempts.next().ok_or_else(denied)?;
+    let owner_run = exact_child_attempt(
+        &parent.records[..start_index],
+        parent_attempt,
+        &["child_start"],
+        selected_role,
+    )
+    .ok_or_else(denied)?;
     let lifecycle: Vec<_> = parent
         .records
         .iter()
@@ -197,12 +228,11 @@ pub fn steering_target(
             _ => None,
         })
         .collect();
-    if attempts.next().is_some()
-        || lifecycle
-            .iter()
-            .filter(|state| **state == "started")
-            .count()
-            != 1
+    if lifecycle
+        .iter()
+        .filter(|state| **state == "started")
+        .count()
+        != 1
     {
         return Err(denied());
     }
@@ -535,8 +565,24 @@ pub fn inspect(
         else {
             continue;
         };
-        let role = role.as_deref().unwrap_or("child");
-        if !["child", "worker_1", "worker_2", "reviewer"].contains(&role)
+        let selected_role = role.as_deref();
+        let role = selected_role.unwrap_or("child");
+        let named = group_id.is_none() && selected_role.is_some();
+        let role_valid = if group_id.is_some() {
+            matches!(role, "worker_1" | "worker_2" | "reviewer")
+        } else if named {
+            policy.roles.contains_key(role)
+                && exact_child_attempt(
+                    &parent.records[..i],
+                    parent_attempt,
+                    &["delegate", "child_start"],
+                    selected_role,
+                )
+                .is_some()
+        } else {
+            true
+        };
+        if !role_valid
             || !super::valid_session_id(task_id)
             || !super::valid_session_id(child_session)
             || !super::valid_session_id(parent_attempt)
@@ -547,7 +593,6 @@ pub fn inspect(
             || group_id.as_ref().is_some_and(|g| {
                 !groups.contains_key(g) || groups[g]["parent_attempt"] != *parent_attempt
             })
-            || (group_id.is_some() != (role != "child"))
         {
             return Err(invalid("child identity/home is outside approved scope"));
         }
@@ -571,20 +616,22 @@ pub fn inspect(
                     parent_attempt: a,
                     task_id: t,
                     result,
-                } if t == task_id && a == parent_attempt => Some((n, result)),
+                } if t == task_id && (named || a == parent_attempt) => Some((n, a, result)),
                 _ => None,
             });
         let finish = finishes.next();
         if finishes.next().is_some() {
             return Err(invalid("duplicate child finish"));
         }
-        if let Some((n, f)) = finish {
+        if let Some((n, attempt, f)) = finish {
             if n <= i
+                || attempt != parent_attempt
                 || f["child_agent"] != *child_agent
                 || f["child_session"] != *child_session
                 || f["task_id"] != *task_id
                 || f["parent_session"] != session
                 || f["parent_attempt"] != *parent_attempt
+                || (named && f["role"] != role)
             {
                 return Err(invalid("child finish identity mismatch"));
             }
@@ -596,7 +643,7 @@ pub fn inspect(
             "model_usage_coverage":null,
             "charges":{"requests":charged[0],"tools":charged[1],"complete":parent.complete},
             "status":"unknown","effects_unknown":true,"writer_live":false,"parent_completion_proven":false,
-            "parent_recorded_status":finish.map(|(_, f)| status(f["child_status"].as_str().unwrap_or("unknown")))});
+            "parent_recorded_status":finish.map(|(_, _, f)| status(f["child_status"].as_str().unwrap_or("unknown")))});
         let lifecycle: Vec<Value> = parent.records.iter().enumerate().filter_map(|(n, (_, r))| {
             match r {
                 Record::ChildLifecycle { parent_attempt: a, task_id: t, control_attempt, state, details }
@@ -632,7 +679,7 @@ pub fn inspect(
                 let runs = derive_runs(&snap.records, &snap.state.dangling, live);
                 let run = runs.last();
                 let derived = run.map_or("unknown", |r| r.status);
-                let parent_unknown = finish.is_some_and(|(_, f)| {
+                let parent_unknown = finish.is_some_and(|(_, _, f)| {
                     f["effects_unknown"] != false || f["child_status"] == "uncertain"
                 });
                 let historical_unknown =
@@ -642,7 +689,7 @@ pub fn inspect(
                     || !parent.complete
                     || parent_unknown
                     || derived == "uncertain";
-                let mismatch = finish.is_some_and(|(_, f)| {
+                let mismatch = finish.is_some_and(|(_, _, f)| {
                     run.is_some_and(|r| f["child_status"] != r.engine_status)
                 });
                 child["status"] = json!(if uncertain || mismatch {
@@ -713,7 +760,7 @@ pub fn inspect(
         }
         if include_result {
             let mut artifacts = vec![];
-            if let Some((n, f)) = finish {
+            if let Some((n, _, f)) = finish {
                 let items = f["artifacts"]
                     .as_array()
                     .ok_or_else(|| invalid("invalid artifact manifest"))?;

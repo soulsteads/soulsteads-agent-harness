@@ -1539,3 +1539,51 @@ async fn smallest_slice_above_the_source_bound_is_refused_before_any_request() {
         "no request sent"
     );
 }
+
+#[tokio::test]
+async fn larger_summary_budget_is_opt_in_versioned_and_still_obeys_the_provider_cap() {
+    let _serial = serial();
+    for (extra, expected) in [("", 4096), ("max_tokens = 768", 768)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut steps = initial();
+        steps.push(ok(text_body("Keep the original amount and await review.")));
+        steps.push(ok(text_body("Resumed from the checkpoint.")));
+        let srv = start(steps).await;
+        let mut s = Setup::new(d.path(), &srv.url);
+        s.provider_extra = extra;
+        s.limits = "compaction_max_output_tokens = 4096";
+        std::fs::write(s.workspace().join("old.txt"), "evidence\n".repeat(300)).unwrap();
+        std::fs::write(s.workspace().join("new.txt"), "recent evidence").unwrap();
+        let (engine, _) = s.engine();
+        let sid = history(&engine).await;
+        engine
+            .compact(request(Some(&sid), ""), CancellationToken::new())
+            .await
+            .unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(&srv.requests.lock().unwrap()[4]).unwrap();
+        assert_eq!(summary["max_tokens"], expected);
+        assert!(summary.get("tools").is_none());
+        let store = SessionStore::new(&s.home(), "tester");
+        let mut records = store.records(&sid).unwrap();
+        let check = soulsteads_harness::journal::compaction::latest;
+        let marker = check(&records).unwrap().unwrap();
+        assert_eq!(marker.req.max_output_tokens, 4096);
+        assert_eq!(marker.req.version, 3);
+        for row in &mut records {
+            if let Record::CompactionStarted { request } = row {
+                request.version = 1;
+            }
+        }
+        assert!(check(&records).is_err());
+        // Reopening at the old defaults must still validate the new receipt.
+        s.limits = "";
+        let (engine, _) = s.engine();
+        let outcome = engine
+            .run(request(Some(&sid), "continue"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(srv.requests.lock().unwrap()[5].contains("Keep the original amount"));
+    }
+}

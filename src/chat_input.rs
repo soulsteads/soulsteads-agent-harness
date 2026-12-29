@@ -13,12 +13,53 @@ const MAX_QUEUED_LINES: usize = 8;
 const MAX_POLL_BYTES: usize = 256;
 pub(crate) type InputGate = Arc<Mutex<()>>;
 
+pub(crate) struct Submission {
+    pub(crate) text: String,
+    literal: bool,
+}
+
+impl Submission {
+    pub(crate) fn literal(text: String) -> Self {
+        Self {
+            text,
+            literal: true,
+        }
+    }
+
+    pub(crate) fn command(&self) -> (&str, &str) {
+        if self.literal {
+            return ("", "");
+        }
+        let text = self.text.trim();
+        text.split_once(char::is_whitespace).unwrap_or((text, ""))
+    }
+
+    pub(crate) fn is_stop(&self) -> bool {
+        !self.literal && self.text.trim() == "/stop"
+    }
+}
+
+impl From<String> for Submission {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            literal: false,
+        }
+    }
+}
+
+impl From<&str> for Submission {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 pub(crate) struct ChatInput {
     gate: InputGate,
     view: Option<Arc<crate::terminal_ui::View>>,
     line: Vec<u8>,
     continued: Vec<u8>,
-    queued: VecDeque<String>,
+    queued: VecDeque<Submission>,
     eof: bool,
 }
 
@@ -34,14 +75,14 @@ impl ChatInput {
         }
     }
 
-    pub(crate) async fn next(&mut self) -> io::Result<Option<String>> {
+    pub(crate) async fn next(&mut self) -> io::Result<Option<Submission>> {
         if let Some(line) = self.queued.pop_front() {
             return Ok(Some(line));
         }
         self.read_line(false).await
     }
 
-    pub(crate) fn restore_next(&mut self, line: String) {
+    pub(crate) fn restore_next(&mut self, line: Submission) {
         self.queued.push_front(line);
     }
 
@@ -51,7 +92,7 @@ impl ChatInput {
         count
     }
 
-    async fn read_line(&mut self, during_work: bool) -> io::Result<Option<String>> {
+    async fn read_line(&mut self, during_work: bool) -> io::Result<Option<Submission>> {
         if let Some(ui) = &self.view {
             return ui.next(during_work).await;
         }
@@ -60,7 +101,7 @@ impl ChatInput {
                 return Ok(None);
             }
             if let Some(line) = self.poll_input()? {
-                return Ok(Some(line));
+                return Ok(Some(line.into()));
             }
             if !self.eof {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -143,11 +184,11 @@ impl ChatInput {
 
     fn buffer_during_work(
         &mut self,
-        line: String,
+        line: Submission,
         cancel: &CancellationToken,
         warned_full: &mut bool,
     ) {
-        if line.trim() == "/stop" {
+        if line.is_stop() {
             self.notice("[cancelling the current turn]".into());
             cancel.cancel();
         } else if self.queued.len() < MAX_QUEUED_LINES {

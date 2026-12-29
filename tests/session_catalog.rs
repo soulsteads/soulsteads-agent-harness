@@ -445,3 +445,6 @@ async fn a_hermes_project_does_not_adopt_an_unscoped_conversation() {
     assert!(list["sessions"][0]["project"].is_null());
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
+
+#[path = "catalog/search.rs"]
+mod search;

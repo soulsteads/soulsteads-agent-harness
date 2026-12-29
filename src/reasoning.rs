@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Conservative subset of OpenAI Chat Completions levels. A model's supported
+/// Conservative subset of OpenAI reasoning levels. A model's supported
 /// subset is an operator declaration, not an inference from its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,8 +47,12 @@ pub enum ReasoningReason {
 impl ReasoningPolicy {
     pub(crate) fn validate(&self, provider: &ProviderConfig) -> Result<(), HarnessError> {
         let err = |why: &str| HarnessError::Config(format!("provider.reasoning: {why}"));
-        if provider.kind()? != ProviderKind::ChatCompletions {
-            return Err(err("typed reasoning effort currently requires openai-compat; Responses reasoning-item replay is not implemented"));
+        if provider.kind()? == ProviderKind::Responses
+            && provider.responses_encrypted_replay != Some(true)
+        {
+            return Err(err(
+                "openai-responses requires provider.responses_encrypted_replay = true",
+            ));
         }
         if self.model != provider.resolve_model()? {
             return Err(err(

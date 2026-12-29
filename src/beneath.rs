@@ -114,7 +114,7 @@ fn mkdirat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
 
 impl Dir {
     /// Metadata for this already-open directory, not a second path lookup.
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         File::from(self.fd.try_clone()?).metadata()
     }
 

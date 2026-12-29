@@ -11,6 +11,7 @@
 pub mod a2a;
 pub mod acp;
 pub mod approval_shadow;
+pub mod background;
 pub mod beneath;
 pub mod config;
 pub mod engine;
@@ -28,6 +29,11 @@ pub mod journal;
 pub mod markdown_definitions;
 pub mod mcp;
 pub mod mcp_oauth;
+#[doc(hidden)]
+pub mod operator_doctor;
+mod operator_question;
+#[doc(hidden)]
+pub mod operator_work;
 pub mod plugins;
 pub mod policy;
 pub mod private;
@@ -694,12 +700,14 @@ fn build_engine_from(
     }
     registry.register(Arc::new(tasks::TaskListTool));
     let delegation = cfg.delegation.clone().filter(|d| d.enabled);
-    if delegation.is_some() {
-        registry.register(Arc::new(engine::delegation::DelegateTool));
+    if let Some(policy) = &delegation {
+        registry.register(Arc::new(engine::delegation::DelegateTool::new(policy)));
         for name in engine::delegation::LIFECYCLE_TOOLS {
-            registry.register(Arc::new(engine::delegation::LifecycleTool(name)));
+            registry.register(Arc::new(engine::delegation::LifecycleTool::new(
+                name, policy,
+            )));
         }
-        if delegation.as_ref().is_some_and(|d| d.group.is_some()) {
+        if policy.group.is_some() {
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }

@@ -1,9 +1,9 @@
-//! Exact, operator-reviewed replacements across existing workspace files.
+//! Exact, operator-reviewed replacements and new workspace files.
 use crate::{beneath::Dir, private};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{File, Metadata, Permissions},
     io::{self, Read, Write},
@@ -15,6 +15,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub mod history;
 
 pub const MAX_INPUT: usize = 8 * 1024;
 pub const TOOL: &str = "edit_files";
@@ -56,8 +58,15 @@ impl Tool {
         Ok(review)
     }
 
-    pub(crate) fn apply(&self, review: Review, cancel: &CancellationToken) -> io::Result<Report> {
-        apply(&self.home, review, cancel)
+    pub(crate) fn apply(
+        &self,
+        mut review: Review,
+        origin: history::TurnOrigin,
+        cancel: &CancellationToken,
+    ) -> io::Result<Report> {
+        let id = origin.original;
+        review.turn = Some(origin);
+        apply_named(&self.home, review, id, cancel)
     }
 }
 
@@ -67,12 +76,18 @@ impl crate::tools::Tool for Tool {
         TOOL
     }
     fn description(&self) -> &str {
-        "Propose up to eight exact replacements in existing UTF-8 workspace files for operator review. Read each file first. Repeat a path for multiple changes. Each old string must match once in the original file without overlapping another match."
+        "Propose up to eight changes for operator review. For an existing UTF-8 file, read it first and provide path, old_string and new_string. Each old string must match once without overlapping other replacements. To create an absent file in an existing directory, provide path, create=true and new_string with the complete contents. Omit old_string for creation. A batch may mix replacements and creations."
     }
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({"type":"object","properties":{"edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{
-            "type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string","minLength":1},"new_string":{"type":"string"}},
-            "required":["path","old_string","new_string"],"additionalProperties":false
+            "type":"object","properties":{
+                "path":{"type":"string"},
+                "old_string":{"type":"string","minLength":1,"description":"Exact existing text for a replacement. Omit for creation."},
+                "new_string":{"type":"string","description":"Replacement text or complete contents of a new file."},
+                "create":{"type":"boolean","enum":[true],"description":"Set true to create an absent file. Omit for a replacement."}
+            },
+            "required":["path","new_string"],"oneOf":[{"required":["old_string"]},{"required":["create"]}],
+            "additionalProperties":false
         }}},"required":["edits"],"additionalProperties":false})
     }
     fn effect(&self) -> crate::tools::Effect {
@@ -91,13 +106,24 @@ impl crate::tools::Tool for Tool {
 const MAX_EDITS: usize = 8;
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_RECORD: usize = MAX_TEXT * 12 + 32 * 1024;
+const MAX_RESULT: usize = 32 * 1024;
 const AREA: &str = "workspace-edits";
 const TEMP: &str = ".harness-edit-";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edits {
-    edits: Vec<Edit>,
+    edits: Vec<RequestedEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedEdit {
+    path: String,
+    old_string: Option<String>,
+    new_string: String,
+    #[serde(default)]
+    create: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -167,6 +193,9 @@ struct Fragment {
     // and sorting the fragments into source order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_position: Option<usize>,
+    // Old records can derive the offset from the original unique match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
     // These display coordinates are only needed for fresh previews.
     #[serde(skip)]
     column: usize,
@@ -183,9 +212,27 @@ struct FileEdit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional: Vec<Fragment>,
     parent: Directory,
-    stamp: Stamp,
+    #[serde(default, skip_serializing_if = "Operation::is_replace")]
+    operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<Stamp>,
     before: String,
     after: String,
+}
+
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    #[default]
+    Replace,
+    Create,
+    Remove,
+}
+
+impl Operation {
+    fn is_replace(&self) -> bool {
+        *self == Self::Replace
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -193,6 +240,10 @@ pub struct Review {
     root: PathBuf,
     directory: Directory,
     files: Vec<FileEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverts: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<history::TurnOrigin>,
 }
 
 /// The operator's selection belongs to the standalone confirmation only.
@@ -213,6 +264,8 @@ pub struct Change<'a> {
     pub new_string: &'a str,
     pub before_sha256: String,
     pub after_sha256: String,
+    #[serde(skip_serializing_if = "Operation::is_replace")]
+    operation: Operation,
     #[serde(flatten)]
     pub position: Option<Part>,
 }
@@ -244,6 +297,27 @@ pub struct FileReport {
 struct Manifest {
     version: u8,
     review: Review,
+}
+
+#[derive(Serialize)]
+struct SavedResult<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    installed: BTreeMap<String, Stamp>,
+}
+
+#[derive(Deserialize)]
+struct PriorResult {
+    recovery: Uuid,
+    files: Vec<PriorFile>,
+    #[serde(default)]
+    installed: BTreeMap<String, Stamp>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PriorFile {
+    path: String,
+    status: String,
 }
 
 fn refuse(message: impl Into<String>) -> io::Error {
@@ -321,6 +395,17 @@ fn open_owned(dir: &Dir, name: &OsStr, device: u64) -> io::Result<(File, Stamp)>
     Ok((file, stamp))
 }
 
+fn require_absent(parent: &Dir, name: &OsStr) -> io::Result<()> {
+    match parent.stat_nofollow(Path::new(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the creation target already exists",
+        )),
+    }
+}
+
 fn load_file(file: &File, stamp: &Stamp, cap: usize) -> io::Result<String> {
     if stamp.len > cap as u64 {
         return Err(refuse("file exceeds the edit budget"));
@@ -342,30 +427,51 @@ fn describe_path(path: &str, error: io::Error) -> io::Error {
 
 struct FileRequest {
     path: String,
+    create: bool,
     edits: Vec<(usize, Edit)>,
 }
 
 fn group_edits(edits: Edits) -> io::Result<Vec<FileRequest>> {
     if !(1..=MAX_EDITS).contains(&edits.edits.len()) {
-        return Err(refuse("choose one to eight replacements in existing files"));
+        return Err(refuse("choose one to eight replacements or file creations"));
     }
     // Preserve the first appearance of each file for approval and partial writes.
     let mut files = Vec::<FileRequest>::new();
-    for (index, edit) in edits.edits.into_iter().enumerate() {
-        if edit.old_string.is_empty()
-            || edit.old_string == edit.new_string
-            || edit.new_string.contains('\0')
-            || edit.old_string.len() + edit.new_string.len() > MAX_INPUT
-        {
-            return Err(refuse(
-                "each exact replacement needs different bounded old and new text",
-            ));
+    for (
+        index,
+        RequestedEdit {
+            path,
+            old_string,
+            new_string,
+            create,
+        },
+    ) in edits.edits.into_iter().enumerate()
+    {
+        let old_string = match (create, old_string) {
+            (true, None) => String::new(),
+            (false, Some(old)) if !old.is_empty() && old != new_string => old,
+            _ => return Err(refuse("provide distinct old and new text for each replacement, or create=true and complete new text for a new file")),
+        };
+        if new_string.contains('\0') || old_string.len() + new_string.len() > MAX_INPUT {
+            return Err(refuse("each change needs bounded text without NUL bytes"));
         }
+        let edit = Edit {
+            path,
+            old_string,
+            new_string,
+        };
         if let Some(file) = files.iter_mut().find(|file| file.path == edit.path) {
+            if create || file.create {
+                return Err(describe_path(
+                    &edit.path,
+                    refuse("a creation needs a unique path in the batch"),
+                ));
+            }
             file.edits.push((index + 1, edit));
         } else {
             files.push(FileRequest {
                 path: edit.path.clone(),
+                create,
                 edits: vec![(index + 1, edit)],
             });
         }
@@ -399,6 +505,14 @@ fn replacements(
     // Read only the original when locating matches. Copy source ranges in
     // order so previously inserted text cannot become another match.
     matches.sort_by_key(|m| m.0);
+    replacements_at(before, matches, cap)
+}
+
+fn replacements_at(
+    before: &str,
+    matches: Vec<(usize, usize, Edit)>,
+    cap: usize,
+) -> io::Result<(String, Vec<Fragment>)> {
     let multiple = matches.len() > 1;
     let mut cursor = 0;
     let mut after = String::with_capacity(before.len());
@@ -407,17 +521,26 @@ fn replacements(
         if index < cursor {
             return Err(refuse("replacements overlap in the original file"));
         }
+        let end = index
+            .checked_add(edit.old_string.len())
+            .ok_or_else(|| refuse("replacement position is out of range"))?;
+        if before.get(index..end) != Some(edit.old_string.as_str()) {
+            return Err(refuse(
+                "replacement text does not match its recorded position",
+            ));
+        }
         after.push_str(&before[cursor..index]);
         let (line, column) = position(&before[..index]);
         let updated = position(&after);
         after.push_str(&edit.new_string);
-        cursor = index + edit.old_string.len();
+        cursor = end;
         fragments.push(Fragment {
             edit,
             line,
             column,
             updated,
             request_position: multiple.then_some(number),
+            offset: Some(index),
         });
     }
     after.push_str(&before[cursor..]);
@@ -443,7 +566,12 @@ pub fn preview(
     let mut inodes = BTreeSet::new();
     let mut files = Vec::new();
     let mut budget = 0;
-    for FileRequest { path, edits } in requests {
+    for FileRequest {
+        path,
+        create,
+        mut edits,
+    } in requests
+    {
         if cancel.is_cancelled() {
             return Err(refuse("edit review cancelled"));
         }
@@ -456,6 +584,27 @@ pub fn preview(
             return Err(refuse("file path crosses a mount"));
         }
         let cap = max_write.min(MAX_TEXT - budget);
+        if create {
+            require_absent(&parent, name).map_err(|error| describe_path(&path, error))?;
+            let (_, edit) = edits.remove(0);
+            if edit.new_string.len() > cap {
+                return Err(describe_path(
+                    &path,
+                    refuse("new file exceeds the edit budget"),
+                ));
+            }
+            budget += edit.new_string.len();
+            files.push(FileEdit {
+                after: edit.new_string.clone(),
+                before: String::new(),
+                first: Fragment::whole_file(edit),
+                additional: Vec::new(),
+                parent: identity,
+                operation: Operation::Create,
+                stamp: None,
+            });
+            continue;
+        }
         let (file, stamp) =
             open_owned(&parent, name, directory.device).map_err(|e| describe_path(&path, e))?;
         if !inodes.insert((stamp.device, stamp.inode)) {
@@ -469,7 +618,8 @@ pub fn preview(
             first: fragments.remove(0),
             additional: fragments,
             parent: identity,
-            stamp,
+            operation: Operation::Replace,
+            stamp: Some(stamp),
             before,
             after,
         });
@@ -478,6 +628,8 @@ pub fn preview(
         root,
         directory,
         files,
+        reverts: None,
+        turn: None,
     })
 }
 
@@ -486,46 +638,152 @@ impl FileEdit {
         &self.first.edit.path
     }
 
+    fn expected_stamp(&self) -> io::Result<&Stamp> {
+        self.stamp
+            .as_ref()
+            .ok_or_else(|| refuse("reviewed file identity is missing"))
+    }
+
+    fn current_parent<'a>(&'a self, base: &Dir) -> io::Result<(Dir, &'a OsStr)> {
+        let (relative, name) = approved_path(self.path())?;
+        let parent = base.walk(relative, None)?;
+        if Directory::new(&parent)? != self.parent {
+            return Err(refuse("The parent directory changed. Review again."));
+        }
+        Ok((parent, name))
+    }
+
+    fn preflight(&self, base: &Dir) -> io::Result<()> {
+        if self.operation == Operation::Create {
+            let (parent, name) = self.current_parent(base)?;
+            require_absent(&parent, name)
+        } else {
+            check_file(base, self).map(drop)
+        }
+    }
+
+    fn reversed_fragments(&self) -> io::Result<Vec<Fragment>> {
+        let mut matches = Vec::new();
+        let (mut prior_end, mut updated_end) = (0usize, 0usize);
+        for (index, fragment) in std::iter::once(&self.first)
+            .chain(&self.additional)
+            .enumerate()
+        {
+            let edit = &fragment.edit;
+            let offset = fragment
+                .offset
+                .or_else(|| self.before.find(&edit.old_string))
+                .ok_or_else(|| refuse("recovery fragment has no original position"))?;
+            let end = offset
+                .checked_add(edit.old_string.len())
+                .ok_or_else(|| refuse("recovery fragment position is out of range"))?;
+            if offset < prior_end
+                || self.before.get(offset..end) != Some(edit.old_string.as_str())
+                || edit.path != self.path()
+            {
+                return Err(refuse("recovery fragment does not match the original"));
+            }
+            let updated_offset = updated_end + (offset - prior_end);
+            matches.push((
+                updated_offset,
+                fragment.request_position.unwrap_or(index + 1),
+                Edit {
+                    path: edit.path.clone(),
+                    old_string: edit.new_string.clone(),
+                    new_string: edit.old_string.clone(),
+                },
+            ));
+            prior_end = end;
+            updated_end = updated_offset + edit.new_string.len();
+        }
+        let (restored, fragments) = replacements_at(&self.after, matches, self.before.len())?;
+        if restored != self.before {
+            return Err(refuse("recovery fragments do not reconstruct the original"));
+        }
+        Ok(fragments)
+    }
+
     fn current_version(&self, parent: &Dir, name: &OsStr) -> io::Result<&'static str> {
-        let (current, stamp) = open_owned(parent, name, self.stamp.device)?;
+        let (current, stamp) = match (self.operation, open_owned(parent, name, self.parent.device))
+        {
+            (Operation::Create, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok("original");
+            }
+            (Operation::Remove, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok("proposed");
+            }
+            (_, other) => other?,
+        };
         // A different length rules out both versions without reading an
         // arbitrarily large file that the user saved after applying the edit.
         if stamp.len != self.before.len() as u64 && stamp.len != self.after.len() as u64 {
             return Ok("changed");
         }
         let text = load_file(&current, &stamp, stamp.len as usize)?;
-        Ok(if text == self.before {
-            "original"
-        } else if text == self.after {
-            "proposed"
-        } else {
-            "changed"
-        })
+        Ok(
+            if self.operation != Operation::Create && text == self.before {
+                "original"
+            } else if self.operation != Operation::Remove && text == self.after {
+                "proposed"
+            } else {
+                "changed"
+            },
+        )
     }
 }
 
 impl Fragment {
-    fn change(&self, part: usize, parts: usize, before: &str, after: &str) -> Change<'_> {
+    fn whole_file(edit: Edit) -> Self {
+        Self {
+            edit,
+            line: 1,
+            request_position: None,
+            offset: Some(0),
+            column: 1,
+            updated: (1, 1),
+        }
+    }
+
+    fn change(
+        &self,
+        part: usize,
+        parts: usize,
+        before: &str,
+        after: &str,
+        operation: Operation,
+    ) -> Change<'_> {
         use std::fmt::Write;
         let column = self.column;
         let (updated_line, updated_column) = self.updated;
-        let mut diff = if parts == 1 {
-            format!(
+        let mut diff = match operation {
+            Operation::Create => format!("{:?} · create file\n", self.edit.path),
+            Operation::Remove => format!("{:?} · remove file\n", self.edit.path),
+            Operation::Replace if parts == 1 => format!(
                 "{:?} · line {}, column {column}\n",
                 self.edit.path, self.line
-            )
-        } else {
-            format!("{:?} · part {part} of {parts}\n", self.edit.path)
+            ),
+            Operation::Replace => format!("{:?} · part {part} of {parts}\n", self.edit.path),
         };
         for (marker, fragment, line, col) in [
             ('-', &self.edit.old_string, self.line, column),
             ('+', &self.edit.new_string, updated_line, updated_column),
         ] {
+            if matches!(
+                (operation, marker),
+                (Operation::Create, '-') | (Operation::Remove, '+')
+            ) {
+                continue;
+            }
             if parts > 1 {
                 writeln!(diff, "{marker} line {line}, column {col}").unwrap();
             }
             if fragment.is_empty() {
-                diff.push_str("+ (delete)\n");
+                diff.push_str(match (operation, marker) {
+                    (Operation::Replace, '-') => "- (insert)\n",
+                    (Operation::Replace, _) => "+ (delete)\n",
+                    (Operation::Create, _) => "+ (empty file)\n",
+                    (Operation::Remove, _) => "- (empty file)\n",
+                });
                 continue;
             }
             for (index, part) in fragment.split_inclusive('\n').enumerate() {
@@ -543,6 +801,7 @@ impl Fragment {
             new_string: &self.edit.new_string,
             before_sha256: before.to_owned(),
             after_sha256: after.to_owned(),
+            operation,
             position: (parts > 1).then_some(Part {
                 part,
                 parts,
@@ -564,7 +823,7 @@ impl Review {
                 .chain(&file.additional)
                 .enumerate()
             {
-                changes.push(fragment.change(index + 1, parts, &before, &after));
+                changes.push(fragment.change(index + 1, parts, &before, &after, file.operation));
             }
         }
         changes
@@ -624,13 +883,10 @@ impl Review {
 }
 
 fn check_file<'a>(base: &Dir, file: &'a FileEdit) -> io::Result<(Dir, &'a OsStr, File)> {
-    let (relative, name) = approved_path(file.path())?;
-    let parent = base.walk(relative, None)?;
-    if Directory::new(&parent)? != file.parent {
-        return Err(refuse("The parent directory changed. Review again."));
-    }
-    let (opened, stamp) = open_owned(&parent, name, file.stamp.device)?;
-    if stamp != file.stamp || load_file(&opened, &stamp, file.before.len())? != file.before {
+    let (parent, name) = file.current_parent(base)?;
+    let expected = file.expected_stamp()?;
+    let (opened, stamp) = open_owned(&parent, name, expected.device)?;
+    if stamp != *expected || load_file(&opened, &stamp, file.before.len())? != file.before {
         return Err(refuse("The file changed. Review again."));
     }
     Ok((parent, name, opened))
@@ -660,7 +916,7 @@ fn temporary(id: Uuid, index: usize) -> String {
 }
 
 enum Replacement {
-    Applied,
+    Applied(Option<Stamp>),
     Conflict(String),
     Uncertain(String),
 }
@@ -673,13 +929,17 @@ fn stage_file(parent: &Dir, temporary: &OsStr, file: &FileEdit) -> io::Result<Fi
         None,
     )?;
     staged.write_all(file.after.as_bytes())?;
-    if staged.metadata()?.gid() != file.stamp.gid {
-        // SAFETY: valid descriptor; -1 keeps the creator's uid.
-        if unsafe { libc::fchown(staged.as_raw_fd(), !0, file.stamp.gid as libc::gid_t) } != 0 {
-            return Err(io::Error::last_os_error());
+    if let Some(stamp) = &file.stamp {
+        if staged.metadata()?.gid() != stamp.gid {
+            // SAFETY: valid descriptor; -1 keeps the creator's uid.
+            if unsafe { libc::fchown(staged.as_raw_fd(), !0, stamp.gid as libc::gid_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
+        staged.set_permissions(Permissions::from_mode(stamp.mode & 0o777))?;
+    } else {
+        staged.set_permissions(Permissions::from_mode(0o600))?;
     }
-    staged.set_permissions(Permissions::from_mode(file.stamp.mode & 0o777))?;
     if attributes(&staged)? {
         return Err(refuse(
             "The temporary file inherited unsupported extended attributes",
@@ -687,6 +947,34 @@ fn stage_file(parent: &Dir, temporary: &OsStr, file: &FileEdit) -> io::Result<Fi
     }
     staged.sync_all()?;
     Ok(staged)
+}
+
+fn check_staged(
+    file: &FileEdit,
+    parent: &Dir,
+    temporary: &OsStr,
+    staged: &File,
+) -> io::Result<Stamp> {
+    let (current, stamp) = open_owned(parent, temporary, file.parent.device)?;
+    if Stamp::new(&staged.metadata()?) != stamp
+        || load_file(&current, &stamp, file.after.len())? != file.after
+    {
+        return Err(refuse(
+            "The staged file changed. Inspect the recovery copies before reviewing again.",
+        ));
+    }
+    Ok(stamp)
+}
+
+fn verify_installed(
+    review: &Review,
+    file: &FileEdit,
+    parent: &Dir,
+    target: &OsStr,
+    staged: &File,
+) -> io::Result<Stamp> {
+    file.current_parent(&review.current_base()?)?;
+    check_staged(file, parent, target, staged)
 }
 
 fn swap_staged(
@@ -702,14 +990,7 @@ fn swap_staged(
         return Err(refuse("Cancelled before replacing this file"));
     }
     check_file(&review.current_base()?, file)?;
-    let (current, stamp) = open_owned(parent, temporary, file.stamp.device)?;
-    if Stamp::new(&staged.metadata()?) != stamp
-        || load_file(&current, &stamp, file.after.len())? != file.after
-    {
-        return Err(refuse(
-            "The staged file changed. Inspect the recovery copies before reviewing again.",
-        ));
-    }
+    check_staged(file, parent, temporary, staged)?;
     if cancel.is_cancelled() {
         return Err(refuse("Cancelled before replacing this file"));
     }
@@ -722,12 +1003,18 @@ fn apply_file(
     name: &str,
     cancel: &CancellationToken,
 ) -> io::Result<Replacement> {
+    if file.operation == Operation::Create {
+        return create_file(review, file, name, cancel);
+    }
     let (parent, target, locked) = check_file(&review.current_base()?, file)?;
     // SAFETY: the open file remains live while the lock is held.
     if unsafe { libc::flock(locked.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(refuse("file is in use by another reviewed edit"));
     }
     let temporary = OsStr::new(name);
+    if file.operation == Operation::Remove {
+        return remove_created_file(review, file, &parent, target, temporary, cancel);
+    }
     // Preserve this recovery name on errors as well. A concurrent writer
     // may have replaced it, and unlink has no conditional-inode variant.
     let staged = stage_file(&parent, temporary, file)?;
@@ -739,52 +1026,108 @@ fn apply_file(
     }
     // Any writer uncoordinated with flock may have reached the name in the
     // last window. Keep its inode at the recovery name instead of deleting it.
-    let displaced = (|| {
-        let (old, stamp) = open_owned(&parent, temporary, file.stamp.device)?;
-        if !file.stamp.matches_displaced(stamp.clone())
-            || load_file(&old, &stamp, file.before.len())? != file.before
-        {
-            return Err(refuse("another writer changed the displaced file"));
-        }
-        Ok::<_, io::Error>(())
-    })();
-    if displaced.is_err() {
+    if check_displaced(file, &parent, temporary).is_err() {
         return Ok(Replacement::Conflict(format!(
             "Concurrent change preserved at {name} in this file's directory. Inspect both copies."
         )));
     }
-    let checked = (|| {
-        let (current, target_stamp) = open_owned(&parent, target, file.stamp.device)?;
-        let staged_stamp = Stamp::new(&staged.metadata()?);
-        if staged_stamp != target_stamp
-            || load_file(&current, &target_stamp, file.after.len())? != file.after
-            || Directory::new(
-                &review
-                    .current_base()?
-                    .walk(approved_path(file.path())?.0, None)?,
-            )? != file.parent
-        {
-            return Err(refuse("target changed immediately after replacement"));
-        }
-        Ok(())
-    })();
-    match checked {
-        Ok(()) => Ok(Replacement::Applied),
+    match verify_installed(review, file, &parent, target, &staged) {
+        Ok(stamp) => Ok(Replacement::Applied(Some(stamp))),
         Err(error) => Ok(Replacement::Uncertain(format!(
             "{error}. Inspect {name} in this file's directory."
         ))),
     }
 }
 
+fn check_displaced(file: &FileEdit, parent: &Dir, temporary: &OsStr) -> io::Result<()> {
+    let expected = file.expected_stamp()?;
+    let (old, stamp) = open_owned(parent, temporary, expected.device)?;
+    if !expected.matches_displaced(stamp.clone())
+        || load_file(&old, &stamp, file.before.len())? != file.before
+    {
+        return Err(refuse("another writer changed the displaced file"));
+    }
+    Ok(())
+}
+
+fn create_file(
+    review: &Review,
+    file: &FileEdit,
+    name: &str,
+    cancel: &CancellationToken,
+) -> io::Result<Replacement> {
+    let (parent, target) = file.current_parent(&review.current_base()?)?;
+    require_absent(&parent, target)?;
+    let temp = OsStr::new(name);
+    let staged = stage_file(&parent, temp, file)?;
+    file.current_parent(&review.current_base()?)?;
+    check_staged(file, &parent, temp, &staged)?;
+    if cancel.is_cancelled() {
+        return Err(refuse("Cancelled before creating this file"));
+    }
+    match parent.rename_noreplace(Path::new(""), temp, target) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(Replacement::Conflict(format!(
+                "Creation target exists. The staged contents were kept at {name}."
+            )));
+        }
+        other => other?,
+    }
+    match parent
+        .sync(Path::new(""))
+        .and_then(|()| verify_installed(review, file, &parent, target, &staged))
+    {
+        Ok(stamp) => Ok(Replacement::Applied(Some(stamp))),
+        Err(error) => Ok(Replacement::Uncertain(format!(
+            "{error}. Inspect the creation target and recovery record."
+        ))),
+    }
+}
+
+fn remove_created_file(
+    review: &Review,
+    file: &FileEdit,
+    parent: &Dir,
+    target: &OsStr,
+    temporary: &OsStr,
+    cancel: &CancellationToken,
+) -> io::Result<Replacement> {
+    check_file(&review.current_base()?, file)?;
+    if cancel.is_cancelled() {
+        return Err(refuse("Cancelled before undoing this file creation"));
+    }
+    parent.rename_noreplace(Path::new(""), target, temporary)?;
+    let checked = parent.sync(Path::new("")).and_then(|()| {
+        check_displaced(file, parent, temporary)?;
+        let (current_parent, current_target) = file.current_parent(&review.current_base()?)?;
+        require_absent(&current_parent, current_target)
+    });
+    match checked {
+        Ok(()) => Ok(Replacement::Applied(None)),
+        Err(error) => Ok(Replacement::Uncertain(format!(
+            "{error}. Inspect {temporary:?} and the creation target."
+        ))),
+    }
+}
+
 pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Result<Report> {
+    apply_named(home, review, Uuid::new_v4(), cancel)
+}
+
+fn apply_named(
+    home: &Path,
+    review: Review,
+    id: Uuid,
+    cancel: &CancellationToken,
+) -> io::Result<Report> {
     let base = review.current_base()?;
     for file in &review.files {
-        check_file(&base, file).map_err(|e| describe_path(file.path(), e))?;
+        file.preflight(&base)
+            .map_err(|e| describe_path(file.path(), e))?;
     }
     if cancel.is_cancelled() {
         return Err(refuse("cancelled before writing files"));
     }
-    let id = Uuid::new_v4();
     let directory = state(home, id);
     private::ensure_dirs(home, &directory)?;
     for path in [home.join(AREA), directory.clone()] {
@@ -802,20 +1145,34 @@ pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Res
         .strip_prefix("/")
         .map_err(|_| refuse("recovery directory must be absolute"))?;
     Dir::open_base(Path::new("/"))?.walk_durable(relative, private::DIR_MODE)?;
-    let manifest = Manifest { version: 1, review };
+    let version = if review.files.iter().all(|file| file.operation.is_replace()) {
+        1
+    } else {
+        2
+    };
+    let manifest = Manifest { version, review };
     save(home, &directory, "review.json", &manifest)?;
+    if let (Some(turn), Some(parent)) = (&manifest.review.turn, manifest.review.reverts) {
+        history::record_revision(home, turn.original, id, parent)?;
+    }
     let mut report = Report {
         recovery: id.to_string(),
         status: "applied",
         files: Vec::new(),
     };
+    let mut installed = BTreeMap::new();
     for (index, file) in manifest.review.files.iter().enumerate() {
         let result = if report.status != "applied" || cancel.is_cancelled() {
             report.status = "incomplete";
             ("not_attempted", None)
         } else {
             match apply_file(&manifest.review, file, &temporary(id, index), cancel) {
-                Ok(Replacement::Applied) => ("applied", None),
+                Ok(Replacement::Applied(stamp)) => {
+                    if let Some(stamp) = stamp {
+                        installed.insert(file.path().to_owned(), stamp);
+                    }
+                    ("applied", None)
+                }
                 Ok(Replacement::Conflict(error)) => ("conflict", Some(error)),
                 Ok(Replacement::Uncertain(error)) => ("unconfirmed", Some(error)),
                 Err(error) => ("refused", Some(error.to_string())),
@@ -830,7 +1187,11 @@ pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Res
             detail: result.1,
         });
     }
-    save(home, &directory, "result.json", &report).map_err(|error| {
+    let result = SavedResult {
+        report: &report,
+        installed,
+    };
+    save(home, &directory, "result.json", &result).map_err(|error| {
         refuse(format!(
             "Could not save the edit result ({error}). Inspect recovery {}.",
             report.recovery
@@ -839,17 +1200,158 @@ pub fn apply(home: &Path, review: Review, cancel: &CancellationToken) -> io::Res
     Ok(report)
 }
 
+fn read_manifest(home: &Path, id: Uuid) -> io::Result<Manifest> {
+    read_manifest_bounded(home, id, &mut (MAX_RECORD as u64))
+}
+
+fn read_manifest_bounded(home: &Path, id: Uuid, budget: &mut u64) -> io::Result<Manifest> {
+    let directory = state(home, id);
+    let file = private::open_read(home, &directory.join("review.json"))?;
+    let len = file.metadata()?.len();
+    if len > MAX_RECORD as u64 || len > *budget {
+        return Err(refuse("recovery record exceeds budget"));
+    }
+    *budget -= len;
+    let manifest: Manifest = serde_json::from_reader(file.take(len))?;
+    if !matches!(manifest.version, 1 | 2)
+        || (manifest.version == 1
+            && manifest
+                .review
+                .files
+                .iter()
+                .any(|file| !file.operation.is_replace()))
+    {
+        return Err(refuse("unsupported recovery record"));
+    }
+    Ok(manifest)
+}
+
+fn read_result(home: &Path, id: Uuid) -> io::Result<PriorResult> {
+    let file = private::open_read(home, &state(home, id).join("result.json"))?;
+    if file.metadata()?.len() > MAX_RESULT as u64 {
+        return Err(refuse("edit outcome exceeds recovery budget"));
+    }
+    let result: PriorResult = serde_json::from_reader(file.take(MAX_RESULT as u64))?;
+    if result.recovery != id || !(1..=MAX_EDITS).contains(&result.files.len()) {
+        return Err(refuse("edit outcome does not match its recovery record"));
+    }
+    Ok(result)
+}
+
+/// Prepare the inverse of a recorded edit. Only files confirmed as applied
+/// are eligible. All eligible files must still match before any can change.
+pub fn preview_revert(
+    home: &Path,
+    root: &Path,
+    id: &str,
+    max_write: usize,
+    cancel: &CancellationToken,
+) -> io::Result<Review> {
+    let id = Uuid::parse_str(id).map_err(|_| refuse("invalid edit recovery ID"))?;
+    let mut original = read_manifest(home, id)?.review;
+    if original.root != root.canonicalize()? {
+        return Err(refuse("select the workspace recorded for this edit"));
+    }
+    let base = original.current_base()?;
+    let result = read_result(home, id).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refuse("edit has no durable outcome; inspect its recovery record")
+        } else {
+            error
+        }
+    })?;
+    if result.files.len() != original.files.len() {
+        return Err(refuse("edit outcome does not match its recovery record"));
+    }
+    let mut files = Vec::new();
+    let mut budget = 0;
+    for (mut file, outcome) in original.files.into_iter().zip(result.files) {
+        if outcome.path != file.path() {
+            return Err(refuse("edit outcome does not match its reviewed paths"));
+        }
+        if outcome.status != "applied" {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(refuse("edit revert review cancelled"));
+        }
+        let cap = max_write.min(MAX_TEXT - budget);
+        let size = file.before.len().max(file.after.len());
+        if size > cap {
+            return Err(describe_path(
+                file.path(),
+                refuse("file exceeds the edit budget"),
+            ));
+        }
+        file.reverse(&base, result.installed.get(file.path()), cap)
+            .map_err(|error| describe_path(file.path(), error))?;
+        files.push(file);
+        budget += size;
+    }
+    if files.is_empty() {
+        return Err(refuse("edit has no confirmed applied files to revert"));
+    }
+    original.files = files;
+    original.reverts = Some(id);
+    Ok(original)
+}
+
+impl FileEdit {
+    fn reverse(&mut self, base: &Dir, installed: Option<&Stamp>, cap: usize) -> io::Result<()> {
+        let (parent, name) = self.current_parent(base)?;
+        let operation = match self.operation {
+            Operation::Remove => {
+                require_absent(&parent, name)?;
+                self.stamp = None;
+                Operation::Create
+            }
+            Operation::Create | Operation::Replace => {
+                let (current, stamp) = open_owned(&parent, name, self.parent.device)?;
+                let matches = match (self.operation, installed) {
+                    (_, Some(expected)) => *expected == stamp,
+                    // v1 replacement outcomes could omit the installed inode.
+                    (Operation::Replace, None) => {
+                        let prior = self.expected_stamp()?;
+                        (stamp.mode, stamp.uid, stamp.gid) == (prior.mode, prior.uid, prior.gid)
+                    }
+                    (Operation::Create, None) => {
+                        return Err(refuse("creation has no confirmed installed identity"))
+                    }
+                    (Operation::Remove, None) => unreachable!(),
+                };
+                if !matches || load_file(&current, &stamp, cap)? != self.after {
+                    return Err(refuse("file changed since this edit was applied"));
+                }
+                self.stamp = Some(stamp);
+                if self.operation == Operation::Create {
+                    Operation::Remove
+                } else {
+                    Operation::Replace
+                }
+            }
+        };
+        if operation == Operation::Replace {
+            let mut fragments = self.reversed_fragments()?;
+            self.first = fragments.remove(0);
+            self.additional = fragments;
+        } else {
+            let edit = Edit {
+                path: self.path().into(),
+                old_string: self.after.clone(),
+                new_string: self.before.clone(),
+            };
+            self.first = Fragment::whole_file(edit);
+        }
+        self.operation = operation;
+        std::mem::swap(&mut self.before, &mut self.after);
+        Ok(())
+    }
+}
+
 pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_json::Value> {
     let id = Uuid::parse_str(id).map_err(|_| refuse("invalid edit recovery ID"))?;
     let directory = state(home, id);
-    let file = private::open_read(home, &directory.join("review.json"))?;
-    if file.metadata()?.len() > MAX_RECORD as u64 {
-        return Err(refuse("recovery record exceeds budget"));
-    }
-    let manifest: Manifest = serde_json::from_reader(file.take(MAX_RECORD as u64))?;
-    if manifest.version != 1 {
-        return Err(refuse("unsupported recovery record"));
-    }
+    let manifest = read_manifest(home, id)?;
     if let Some(path) = export {
         let file = manifest
             .review
@@ -857,6 +1359,9 @@ pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_
             .iter()
             .find(|file| file.path() == path)
             .ok_or_else(|| refuse("path is absent from the reviewed edit"))?;
+        if file.operation == Operation::Create {
+            return Err(refuse("the reviewed creation had no original file"));
+        }
         return Ok(serde_json::Value::String(file.before.clone()));
     }
     let base = manifest.review.current_base();
@@ -879,17 +1384,32 @@ pub fn inspect(home: &Path, id: &str, export: Option<&str>) -> io::Result<serde_
         Ok::<_, io::Error>(observed)
     };
     let files: Vec<_> = manifest.review.files.iter().enumerate().map(|(index, file)| {
-        serde_json::json!({
+        let mut entry = serde_json::json!({
             "path": file.path(),
             "observed": snapshot(file, index).unwrap_or_else(|error| serde_json::json!({"current":"unavailable","detail":error.to_string()})),
-        })
+        });
+        if !file.operation.is_replace() {
+            entry["operation"] = serde_json::json!(file.operation);
+        }
+        entry
     }).collect();
-    let outcome = match private::open_read(home, &directory.join("result.json")) {
-        Ok(file) => serde_json::from_reader(file.take(32 * 1024))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Value::Null,
-        Err(error) => return Err(error),
-    };
-    Ok(serde_json::json!({"recovery": id, "recorded": outcome, "files": files}))
+    let mut outcome: serde_json::Value =
+        match private::open_read(home, &directory.join("result.json")) {
+            Ok(file) => serde_json::from_reader(file.take(MAX_RESULT as u64))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(error),
+        };
+    if let Some(record) = outcome.as_object_mut() {
+        record.remove("installed");
+    }
+    let mut report = serde_json::json!({"recovery": id, "recorded": outcome, "files": files});
+    if let Some(source) = manifest.review.reverts {
+        report["reverts"] = serde_json::json!(source);
+    }
+    if let Some(turn) = manifest.review.turn {
+        report["turn"] = serde_json::json!(turn);
+    }
+    Ok(report)
 }
 
 pub fn list_recovery(home: &Path) -> io::Result<serde_json::Value> {
@@ -1031,6 +1551,128 @@ mod tests {
         assert_eq!(
             inspect(&home, &report.recovery, Some("a.txt")).unwrap(),
             "apple\n"
+        );
+        let cancel = CancellationToken::new();
+        let reverse = preview_revert(&home, &root, &report.recovery, 4096, &cancel).unwrap();
+        let restored = apply(&home, reverse, &cancel).unwrap();
+        assert_eq!(restored.status, "applied");
+        assert_eq!(restored.files.len(), 1);
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"apple\n");
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"berry\n");
+    }
+
+    #[test]
+    fn partial_batch_can_reverse_its_confirmed_creation_after_a_later_refusal() {
+        let (_temp, root, home) = fixtures();
+        let cancel = CancellationToken::new();
+        let request = br#"{"edits":[
+            {"path":"new.rs","create":true,"new_string":"pub const READY: bool = true;\n"},
+            {"path":"b.txt","old_string":"berry","new_string":"plum"},
+            {"path":"a.txt","old_string":"apple","new_string":"pear"}]}"#;
+        let review = preview(
+            &root,
+            read_edits(request.as_slice()).unwrap(),
+            4096,
+            &cancel,
+        )
+        .unwrap();
+        let locked = File::open(root.join("b.txt")).unwrap();
+        locked.try_lock().unwrap();
+        let report = apply(&home, review, &cancel).unwrap();
+        assert_eq!(report.status, "incomplete");
+        assert_eq!(
+            report
+                .files
+                .iter()
+                .map(|file| file.status)
+                .collect::<Vec<_>>(),
+            ["applied", "refused", "not_attempted"]
+        );
+        assert_eq!(
+            std::fs::read(root.join("new.rs")).unwrap(),
+            b"pub const READY: bool = true;\n"
+        );
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"berry\n");
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"apple\n");
+        let undo = preview_revert(&home, &root, &report.recovery, 4096, &cancel).unwrap();
+        assert_eq!(undo.files.len(), 1);
+        let restored = apply(&home, undo, &cancel).unwrap();
+        assert_eq!(restored.status, "applied");
+        assert!(!root.join("new.rs").exists());
+        assert_eq!(
+            std::fs::read(root.join(temporary(Uuid::parse_str(&restored.recovery).unwrap(), 0)))
+                .unwrap(),
+            b"pub const READY: bool = true;\n"
+        );
+    }
+
+    #[test]
+    fn creation_rejects_ambiguous_requests_and_unverified_parents() {
+        let (_temp, root, home) = fixtures();
+        let cancel = CancellationToken::new();
+        std::os::unix::fs::symlink(".", root.join("alias")).unwrap();
+        for request in [
+            r#"{"edits":[{"path":"new","new_string":"x"}]}"#,
+            r#"{"edits":[{"path":"new","create":true,"old_string":"","new_string":"x"}]}"#,
+            r#"{"edits":[{"path":"new","create":true,"new_string":"x"},{"path":"new","create":true,"new_string":"y"}]}"#,
+            r#"{"edits":[{"path":"new","create":true,"new_string":"x"},{"path":"new","old_string":"x","new_string":"y"}]}"#,
+            r#"{"edits":[{"path":"new","remove":true,"new_string":""}]}"#,
+            r#"{"edits":[{"path":"a.txt","create":true,"new_string":""}]}"#,
+            r#"{"edits":[{"path":"missing/new","create":true,"new_string":""}]}"#,
+            r#"{"edits":[{"path":"alias/new","create":true,"new_string":""}]}"#,
+            r#"{"edits":[{"path":"../new","create":true,"new_string":""}]}"#,
+        ] {
+            assert!(
+                read_edits(request.as_bytes())
+                    .and_then(|edits| preview(&root, edits, 4096, &cancel))
+                    .is_err(),
+                "{request}"
+            );
+        }
+        assert!(!root.join("new").exists());
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn concurrent_confirmed_creations_have_one_winner_and_do_not_overwrite() {
+        let (_temp, root, home) = fixtures();
+        let cancel = CancellationToken::new();
+        let reviews = ["left", "right"].map(|contents| {
+            let request =
+                serde_json::json!({"edits":[{"path":"new","create":true,"new_string":contents}]});
+            preview(
+                &root,
+                read_edits(request.to_string().as_bytes()).unwrap(),
+                4096,
+                &cancel,
+            )
+            .unwrap()
+        });
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            reviews
+                .map(|review| {
+                    let (home, cancel, barrier) = (&home, &cancel, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        apply(home, review, cancel)
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        let winners: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| {
+                result
+                    .as_ref()
+                    .is_ok_and(|report| report.status == "applied")
+            })
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("new")).unwrap(),
+            ["left", "right"][winners[0].0]
         );
     }
 

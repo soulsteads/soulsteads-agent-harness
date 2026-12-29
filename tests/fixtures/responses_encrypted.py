@@ -219,13 +219,20 @@ class CompactionPeer(ResponsesPeer):
             assert wire["store"] is False and wire["model"] == MODEL
             if "include" not in wire:
                 server.compaction += 1
-                assert wire["stream"] is False and not wire.get("tools")
+                assert wire["stream"] is False and not wire.get("tools") and "reasoning" not in wire
+                assert OPAQUE not in json.dumps(wire)
                 self.respond(200, response(message(COMPACTION_RESULT)))
                 return
             request_count = server.working
             server.working += 1
             assert wire["include"] == ["reasoning.encrypted_content"]
             assert wire["max_output_tokens"] == 1024
+            assert wire.get("reasoning") == ({"effort": "medium"} if server.typed_effort else None)
+            if request_count == 5:
+                assert server.typed_effort and OPAQUE not in json.dumps(wire)
+                assert wire["input"][-1]["content"] == "Follow up on the four proofs"
+                self.send_sse(sse_frame("response.completed", response=response(message("Follow-up complete"))))
+                return
             expected = []
             for prior in range(request_count):
                 item, call = compact_items(prior)
@@ -252,16 +259,25 @@ def compact_items(index):
     )
 
 
-def compact_trial(binary):
+def compact_trial(binary, typed_effort=False):
     with TemporaryDirectory() as name:
         root = Path(name)
         workspace, home, config = (root / path for path in ("workspace", "home", "agent.toml"))
         workspace.mkdir()
         with HTTPServer(("127.0.0.1", 0), CompactionPeer) as peer:
             peer.working, peer.compaction, peer.errors = 0, 0, []
+            peer.typed_effort = typed_effort
             thread = Thread(target=peer.serve_forever, kwargs={"poll_interval": 0.05})
             thread.start()
             try:
+                reasoning = f"""
+[provider.reasoning]
+model = "{MODEL}"
+supported_levels = ["medium"]
+mode = "fixed"
+baseline = "medium"
+""" if typed_effort else ""
+                auto_compact = "" if typed_effort else "auto_compact_bytes = 4096"
                 config.write_text(f"""
 [agent]
 id = "fixture"
@@ -273,6 +289,7 @@ model = "{MODEL}"
 api_key_env = "FIXTURE_RESPONSES_KEY"
 stream = true
 responses_encrypted_replay = true
+{reasoning}
 [grants]
 workspace = {json.dumps(str(workspace))}
 tools = ["write_file"]
@@ -280,15 +297,18 @@ tools = ["write_file"]
 max_turns = 8
 max_tool_calls = 4
 deadline_secs = 10
-auto_compact_bytes = 4096
+{auto_compact}
 [limits.model_context]
 model = "{MODEL}"
-window_tokens = 5300
+window_tokens = {16000 if typed_effort else 5300}
 reserve_output_tokens = 1024
 """)
-                result = subprocess.run([binary, "--config", config, "--home", home, "run", "fixture"],
-                    env={"PATH": os.defpath, "HOME": name, "FIXTURE_RESPONSES_KEY": KEY},
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT)
+                def run(*args):
+                    return subprocess.run([binary, "--config", config, "--home", home, *args],
+                        env={"PATH": os.defpath, "HOME": name, "FIXTURE_RESPONSES_KEY": KEY},
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT)
+
+                result = run("run", "fixture")
                 journal, = list(home.glob("agents/*/sessions/*.jsonl"))
                 output = result.stdout + result.stderr + journal.read_bytes()
                 assert OPAQUE.encode() not in output and KEY.encode() not in output
@@ -308,6 +328,14 @@ reserve_output_tokens = 1024
                 assert attempts == [f"call_round_{index}" for index in range(4)]
                 assert len(results) == 4 and all(row["status"] == "ok" for row in results)
                 assert all((workspace / f"proof-{i}.txt").read_text() == str(i) * 3000 for i in range(4))
+                if typed_effort:
+                    follow_up = run("run", "--session", journal.stem, "Follow up on the four proofs")
+                    assert follow_up.returncode == 0, follow_up.stdout + follow_up.stderr
+                    compacted = run("context", "compact", "--session", journal.stem)
+                    assert compacted.returncode == 0, compacted.stdout + compacted.stderr
+                    assert peer.working == 6 and peer.compaction == 1 and not peer.errors
+                    output = compacted.stdout + compacted.stderr + journal.read_bytes()
+                    assert OPAQUE.encode() not in output and KEY.encode() not in output
             finally:
                 peer.shutdown()
                 thread.join()
@@ -318,6 +346,10 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--case")
     args = parser.parse_args()
+    if args.case == "typed-effort":
+        compact_trial(args.binary.resolve(), typed_effort=True)
+        print("Typed Responses effort and plain manual compaction passed")
+        raise SystemExit
     if args.case == "compaction":
         compact_trial(args.binary.resolve())
         print("Responses working continuation with compaction enabled passed")
@@ -337,4 +369,5 @@ if __name__ == "__main__":
                  "added_wrong_slot", "duplicate_added", "non_reasoning_progress_at_leading_slot", "terminal_only"):
         trial(args.binary.resolve(), case, True)
     compact_trial(args.binary.resolve())
-    print("29 installed Responses continuation checks passed")
+    compact_trial(args.binary.resolve(), typed_effort=True)
+    print("30 installed Responses continuation checks passed")

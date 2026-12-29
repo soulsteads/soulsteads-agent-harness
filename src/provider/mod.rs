@@ -1,5 +1,7 @@
 //! Provider seam for Chat Completions and the opt-in OpenAI Responses API.
 
+mod anthropic;
+mod gemini;
 mod openai;
 mod responses;
 
@@ -17,6 +19,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+fn with_read_timeout(
+    builder: reqwest::ClientBuilder,
+    seconds: Option<u64>,
+) -> Result<reqwest::ClientBuilder, HarnessError> {
+    let Some(seconds) = seconds else {
+        return Ok(builder);
+    };
+    let timeout = std::time::Duration::from_secs(seconds);
+    if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(HarnessError::Config(
+            "provider.read_timeout_secs must be a positive, representable duration".into(),
+        ));
+    }
+    Ok(builder.read_timeout(timeout))
+}
+
 pub(crate) fn from_config(
     cfg: &ProviderConfig,
     memory_enabled: bool,
@@ -27,6 +45,8 @@ pub(crate) fn from_config(
             memory_enabled,
         )?)),
         ProviderKind::Responses => Ok(Arc::new(responses::Responses::from_config(cfg)?)),
+        ProviderKind::Anthropic => Ok(Arc::new(anthropic::Anthropic::from_config(cfg)?)),
+        ProviderKind::Gemini => Ok(Arc::new(gemini::Gemini::from_config(cfg)?)),
     }
 }
 
@@ -130,6 +150,19 @@ pub struct ModelResponse {
     pub usage: Usage,
     /// Model identifier the server reported serving, if any.
     pub served_model: Option<String>,
+}
+
+impl ModelResponse {
+    /// A provider-confirmed output ceiling with no usable text or calls.
+    fn output_limit(usage: Usage, served_model: Option<String>) -> Self {
+        Self {
+            content: None,
+            tool_calls: Vec::new(),
+            finish_reason: Some("length".into()),
+            usage,
+            served_model,
+        }
+    }
 }
 
 /// What this provider configuration claims. These are DECLARED by the adapter,

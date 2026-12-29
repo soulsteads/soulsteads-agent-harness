@@ -2,6 +2,45 @@
 
 **[Agent Harness](../README.md)**  /  [All guides](guide.md)
 
+## Inspect current project work
+
+```sh
+soulsteads-harness work
+soulsteads-harness work --workspace /absolute/path/to/project --limit 10 --json
+```
+
+`work` scans local records for the selected agent and Harness home. It uses
+the configured workspace or conversation project by default. With a workspace
+grant, `--workspace` selects that directory or an existing subdirectory.
+Each displayed session has an exact recorded project match.
+
+The report shows IDs, status, the last recorded lifecycle action, and an
+inspection command. It omits prompts, titles, paths, arguments, tool results,
+and credentials. The JSON form has `version: 1`, `limited`, and an array
+of `work` items. `next_action` holds CLI arguments. Run the suggested
+command with the same Harness config and home. A deliberate
+`background question` or `background status --review` can display private
+details about that specific request.
+
+| Evidence | What was observed |
+| --- | --- |
+| `live_worker_and_journal` | A detached worker held a lease and its receipt matched the journal's open run. A question also matched a pending tool attempt. An approval wait came from the run's active review receipt. |
+| `live_writer_and_journal` | A journal writer held a lease around the snapshot of an open run. |
+| `stopped_worker_and_journal` | A detached task stopped and its corresponding journal still shows unresolved work. |
+| `stale_worker_receipt` | The worker receipt's state could not be corroborated by the corresponding journal and lease observations. Inspect the session. |
+| `journal` | The journal records an interruption, unknown effects, an incomplete tail, or a waiting or blocked goal. |
+
+These are local observations taken while work may be changing. The latest
+run in each journal determines which detached receipt is relevant.
+`limited: true` indicates bounded output or incomplete scan coverage.
+The default output limit is 20 and `--limit` accepts 1 through 100. The
+scan considers up to 128 recent session journals, up to 64 MiB of journal
+data, and up to 512 background directory entries. Archived sessions are
+outside the inventory. Inspection makes no provider requests and writes no
+session or worker records.
+
+## Export progress from an exact run
+
 Use this guide when a separate dashboard or program needs to display the
 progress of one particular run. The operator supplies the exact run
 declaration and routes the exported page. The consumer cannot start work,

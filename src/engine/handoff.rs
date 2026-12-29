@@ -47,7 +47,11 @@ pub fn review(
         }
         None
     };
-    let engine = crate::build_offline_engine(loaded, home, workspace)?;
+    let engine = crate::build_offline_engine(loaded, home, workspace.clone())?;
+    // Compare session identity and bind confirmations to the resolved project.
+    // Keep the spelling the operator supplied for the chat privacy check.
+    let supplied_project = project;
+    let project = workspace.as_deref().or(project);
     if engine.delegation.is_some()
         || engine.goal.is_some()
         || engine.workboard.is_some()
@@ -64,7 +68,8 @@ pub fn review(
             "select a local conversation profile without delegation, goals, A2A or MCP",
         ));
     }
-    let home = crate::skills::canonical_or_projected(&std::path::absolute(home)?);
+    let supplied_home = std::path::absolute(home)?;
+    let home = crate::skills::canonical_or_projected(&supplied_home);
     if home.to_str().is_none() || project.is_some_and(|path| path.to_str().is_none()) {
         return Err(refuse("the selected profile needs UTF-8 paths"));
     }
@@ -111,19 +116,11 @@ pub fn review(
             }
             engine.check_resume(&state, &empty_review_request(session.to_owned()))?;
             let handoff = Handoff::project(&records, include_chat)?;
-            let config = loaded.config_file.canonicalize()?;
-            let directory = config
-                .parent()
-                .ok_or_else(|| refuse("no profile directory"))?;
             if handoff.mentions(&home)
-                || handoff.mentions(directory)
+                || handoff.mentions(&supplied_home)
                 || project.is_some_and(|p| handoff.mentions(p))
-                || loaded
-                    .config
-                    .skills
-                    .paths(&loaded.config_dir)
-                    .iter()
-                    .any(|p| handoff.mentions(&crate::skills::canonical_or_projected(p)))
+                || supplied_project.is_some_and(|p| handoff.mentions(p))
+                || mentions_profile_paths(&handoff, loaded)?
             {
                 return Err(refuse("chat contains an original local path"));
             }
@@ -206,4 +203,35 @@ pub fn review(
         }
     }
     Ok(receipt)
+}
+
+fn mentions_profile_paths(
+    handoff: &Handoff,
+    loaded: &crate::config::Loaded,
+) -> Result<bool, HarnessError> {
+    // Resolve relative roots before matching text. In particular, a profile
+    // selected as ./agent.toml must never turn punctuation into a path.
+    let file = std::path::absolute(&loaded.config_file)?;
+    let resolved = file.canonicalize()?;
+    for path in [&file, &resolved] {
+        let dir = path
+            .parent()
+            .ok_or_else(|| refuse("no profile directory"))?;
+        if handoff.mentions(dir) {
+            return Ok(true);
+        }
+    }
+    let mut roots = loaded.config.skills.paths(&loaded.config_dir);
+    if let Some(root) = &loaded.config.grants.workspace {
+        roots.push(root.clone());
+    }
+    for root in roots {
+        let absolute = std::path::absolute(root)?;
+        if handoff.mentions(&absolute)
+            || handoff.mentions(&crate::skills::canonical_or_projected(&absolute))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

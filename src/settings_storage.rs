@@ -294,6 +294,7 @@ pub(crate) async fn execute(home: &Path, command: &Command) -> Result<String, Er
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::os::unix::fs::PermissionsExt;
 
     #[derive(Parser)]
     struct Cli {
@@ -310,7 +311,10 @@ mod tests {
 
     #[tokio::test]
     async fn storage_status_is_local_and_confirmations_require_the_reviewed_display() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(private::DIR_MODE))
+            .tempdir()
+            .unwrap();
         let home = temp.path().join("harness");
         let status = ["storage", "status", "--json"];
         assert_eq!(run(&home, &status).await.unwrap()["revision"], 0);
@@ -357,10 +361,10 @@ pub(crate) async fn summary(home: &Path) -> Result<String, Error> {
 
 // The child owns the cooked terminal while the shared CLI asks for a
 // connection and confirmation. Restore echo even when it is interrupted.
-struct TerminalMode(libc::termios);
+pub(crate) struct TerminalMode(libc::termios);
 
 impl TerminalMode {
-    fn save() -> std::io::Result<Self> {
+    pub(crate) fn save() -> std::io::Result<Self> {
         let mut mode = std::mem::MaybeUninit::uninit();
         // SAFETY: tcgetattr initializes the record on success for stdin's terminal.
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, mode.as_mut_ptr()) } == 0 {

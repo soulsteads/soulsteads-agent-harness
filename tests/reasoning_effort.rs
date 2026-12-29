@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::process::{Command, Output};
 
 const FIXED: &str = r#"
@@ -27,12 +27,20 @@ prompt = "Check acceptance criteria."
 "#;
 const CONTINUE: &str = r#"{"decision":"continue","reason":"Missing check","unmet_criteria":["the file still needs verification"],"next_action":"Read the test file again"}"#;
 const BLOCKED: &str = r#"{"decision":"blocked","reason":"Needs approval","blocker":"operator must authorize access"}"#;
+const RESPONSES_PROFILE: &str = r#"
+kind = "openai-responses"
+api_key_env = "HARNESS_TEST_RESPONSES_KEY"
+responses_encrypted_replay = true
+max_tokens = 128
+"#;
+const OPAQUE: &str = "opaque-responses-fixture";
 
 async fn run(s: &Setup<'_>) -> (Output, Vec<Value>) {
     let cfg = s.config_path();
     let home = s.home();
     let out = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+            .env("HARNESS_TEST_RESPONSES_KEY", "synthetic-loopback-key")
             .arg("--config")
             .arg(cfg)
             .arg("--home")
@@ -66,6 +74,28 @@ fn tool(id: &str) -> Step {
         "read_file",
         r#"{"path":"fixture.txt"}"#,
     )]))
+}
+
+fn responses_output(items: Vec<Value>) -> Value {
+    json!({"object":"response", "id":"resp_fixture", "status":"completed",
+           "model":"fake-model", "output":items})
+}
+
+fn responses_tool(index: usize) -> Value {
+    responses_output(vec![
+        json!({"type":"reasoning", "id":format!("rs_{index}"), "summary":[],
+               "encrypted_content":format!("{OPAQUE}-{index}")}),
+        json!({"type":"function_call", "id":format!("fc_{index}"),
+               "call_id":format!("call_{index}"), "status":"completed", "name":"read_file",
+               "arguments":r#"{"path":"fixture.txt"}"#}),
+    ])
+}
+
+fn responses_text(text: &str) -> Value {
+    responses_output(vec![
+        json!({"type":"message", "role":"assistant", "status":"completed",
+                                "content":[{"type":"output_text", "text":text}]}),
+    ])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -174,6 +204,103 @@ async fn adaptive_sets_one_replan_request_then_steps_back_without_switching_mode
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_effort_follows_multiple_tool_rounds_and_stays_out_of_checker() {
+    for stream in [false, true] {
+        let working = |body: Value| {
+            if stream {
+                ok(format!(
+                    "data: {}\n\n",
+                    json!({"type":"response.completed", "sequence_number":0, "response":body})
+                ))
+            } else {
+                ok(body.to_string())
+            }
+        };
+        let server = start(vec![
+            working(responses_tool(0)),
+            working(responses_tool(1)),
+            working(responses_text("Initial check")),
+            ok(responses_text(CONTINUE).to_string()),
+            working(responses_tool(2)),
+            working(responses_text("The fixture was checked")),
+            ok(responses_text(BLOCKED).to_string()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Setup::new(dir.path(), &server.url);
+        let profile = format!("{RESPONSES_PROFILE}\nstream = {stream}");
+        s.provider_extra = &profile;
+        s.extra_toml = ADAPTIVE;
+        std::fs::write(s.workspace().join("fixture.txt"), "trusted fixture bytes").unwrap();
+        let (out, events) = run(&s).await;
+        let end = events.last().unwrap();
+        assert_eq!(end["status"], "blocked", "{end}");
+        let requests = requests(&server);
+        assert_eq!(requests.len(), 7);
+        for (wire, effort) in requests.iter().zip([
+            Some("low"),
+            Some("low"),
+            Some("low"),
+            None,
+            Some("high"),
+            Some("low"),
+            None,
+        ]) {
+            assert_eq!(wire["model"], "fake-model");
+            assert_eq!(wire["max_output_tokens"], 128);
+            assert_eq!(wire["store"], false);
+            assert!(wire.get("reasoning_effort").is_none());
+            assert!(wire.get("previous_response_id").is_none());
+            if let Some(effort) = effort {
+                assert_eq!(wire["reasoning"], json!({"effort":effort}));
+                assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
+                assert_eq!(wire["stream"], stream);
+            } else {
+                assert!(!wire.to_string().contains(OPAQUE));
+                assert!(wire.get("tools").is_none() && wire.get("include").is_none());
+                assert!(wire.get("reasoning").is_none());
+                assert_eq!(wire["stream"], false);
+            }
+        }
+        for (wire, indexes) in [
+            (&requests[1], vec![0]),
+            (&requests[2], vec![0, 1]),
+            (&requests[4], vec![]),
+            (&requests[5], vec![2]),
+        ] {
+            let input = wire["input"].as_array().unwrap();
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .count(),
+                indexes.len()
+            );
+            for index in indexes {
+                let output = responses_tool(index);
+                let position = input
+                    .iter()
+                    .position(|item| item == &output["output"][0])
+                    .unwrap();
+                assert_eq!(input[position + 1], output["output"][1]);
+                assert_eq!(
+                    input[position + 2]["call_id"],
+                    output["output"][1]["call_id"]
+                );
+                assert_eq!(input[position + 2]["type"], "function_call_output");
+            }
+        }
+        assert_eq!(
+            events.iter().filter(|e| e["type"] == "tool_result").count(),
+            3
+        );
+        let log =
+            std::fs::read_to_string(s.session_path(end["session_id"].as_str().unwrap())).unwrap();
+        assert!(!log.contains(OPAQUE) && !String::from_utf8_lossy(&out.stdout).contains(OPAQUE));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_denial_and_exhausted_turns_are_not_escalation_signals() {
     let server = start(vec![
         tool("denied1"),
@@ -256,7 +383,12 @@ async fn unsupported_effort_and_static_conflict_are_explicit_before_the_wire() {
             FIXED.to_owned(),
             r#"kind = "openai-responses"
 api_key_env = "HARNESS_FIXTURE_UNUSED_API_KEY""#,
-            "requires openai-compat",
+            "requires provider.responses_encrypted_replay = true",
+        ),
+        (
+            FIXED.replace("fake-model", "other-model"),
+            RESPONSES_PROFILE,
+            "model must exactly match the configured provider model",
         ),
         (
             ADAPTIVE.replace(

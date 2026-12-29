@@ -83,7 +83,10 @@ async fn local_skill_picker_preserves_the_model_and_injects_once_in_one_session(
             prompt(&cx, &sid, text("first")).await?;
             prompt(&cx, &sid, text("second")).await?;
             let updates = rec.for_session(&sid);
-            let [s::SessionUpdate::ConfigOptionUpdate(reset), ..] = updates.as_slice() else {
+            let mut turns = updates.iter().skip_while(|notice| {
+                matches!(notice, s::SessionUpdate::AvailableCommandsUpdate(_))
+            });
+            let Some(s::SessionUpdate::ConfigOptionUpdate(reset)) = turns.next() else {
                 panic!("expected a reset before output: {updates:?}");
             };
             let after = serde_json::to_value(&reset.config_options).unwrap();
@@ -169,7 +172,11 @@ async fn local_skill_picker_requires_both_opt_ins_eligible_skills_and_effective_
         let mut setup = Setup::new(dir.path(), &server.url);
         setup.extra_toml = &config;
         let (mut peer, new) = attach(&setup, init).await;
-        assert_eq!(new["configOptions"].as_array().unwrap().len(), 1, "{new}");
+        assert!(new["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|option| option["id"] != ID));
         assert!(!new.to_string().contains("dispatch"));
         assert_eq!(
             select(&mut peer, &new["sessionId"], "dispatch").await["error"]["code"],
@@ -197,7 +204,11 @@ async fn local_skill_picker_custom_sdk_transport_is_not_stdio() {
             .send_request(s::NewSessionRequest::new(setup.workspace()))
             .block_task()
             .await?;
-        assert_eq!(new.config_options.unwrap().len(), 1);
+        assert!(new
+            .config_options
+            .unwrap()
+            .iter()
+            .all(|option| option.id.0.as_ref() != ID));
         Ok(())
     });
     let (stopped, checked) = tokio::join!(service, check);
@@ -247,6 +258,8 @@ async fn local_skill_picker_clears_invalid_submissions_and_refuses_changed_pins(
         json!([]),
         json!([{"type":"text","text":"  "}]),
         json!([{"type":"text","text":"/retry"}]),
+        json!([{"type":"text","text":"/usage"}]),
+        json!([{"type":"text","text":"/compact"}]),
         json!([{"type":"text","text":"first"},{"type":"text","text":"second"}]),
         json!([{"type":"resource","resource":{"uri":"untitled:excerpt","text":"ordinary text"}}]),
     ] {

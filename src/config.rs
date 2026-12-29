@@ -17,6 +17,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "run_command",
     "session_search",
     "session_read",
+    crate::background::QUESTION_TOOL,
     crate::tools::local_memory::NAME,
     "delegate",
     "delegate_group",
@@ -811,6 +812,9 @@ pub struct AcpConfig {
     /// Allow the local ACP client to queue corrections for its own active turns.
     #[serde(default)]
     pub steering: bool,
+    /// Allow a local stdio ACP client to answer explicitly granted operator questions.
+    #[serde(default)]
+    pub operator_questions: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
@@ -1304,7 +1308,7 @@ impl AgentDefinitionConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
-    /// "openai-compat" (default) or "openai-responses".
+    /// "openai-compat" (default), "openai-responses", "anthropic-messages", or "gemini-generate-content".
     #[serde(default)]
     pub kind: Option<String>,
     pub base_url: Option<String>,
@@ -1320,6 +1324,9 @@ pub struct ProviderConfig {
     pub reasoning: Option<crate::reasoning::ReasoningPolicy>,
     /// Seconds allowed to establish a connection.
     pub connect_timeout_secs: Option<u64>,
+    /// Maximal idle time, in seconds, waiting for provider headers or body data.
+    /// The engine's run deadline also applies.
+    pub read_timeout_secs: Option<u64>,
     /// Request SSE for the working model. Chat Completions emits text deltas.
     /// Responses releases its output after validating the completed event.
     /// Default false.
@@ -1338,6 +1345,8 @@ pub struct ProviderConfig {
 pub(crate) enum ProviderKind {
     ChatCompletions,
     Responses,
+    Anthropic,
+    Gemini,
 }
 
 impl ProviderKind {
@@ -1345,6 +1354,8 @@ impl ProviderKind {
         match self {
             Self::ChatCompletions => "openai-compat",
             Self::Responses => "openai-responses",
+            Self::Anthropic => "anthropic-messages",
+            Self::Gemini => "gemini-generate-content",
         }
     }
 }
@@ -1413,6 +1424,9 @@ pub struct Limits {
     /// With `max_context_bytes` set it must be smaller, so compaction happens
     /// before the request is refused. See README, "Automatic compaction".
     pub auto_compact_bytes: usize,
+    /// Ceiling for one tool-free checkpoint, including any reasoning tokens.
+    /// A lower provider or shared-worker cap still applies.
+    pub compaction_max_output_tokens: u32,
     /// Optional model-pinned context estimate for automatic checkpointing.
     pub model_context: Option<ModelContext>,
     /// Opt-in ceiling on provider-reported tokens (prompt + completion) for a
@@ -1487,6 +1501,7 @@ impl Default for Limits {
             // unless the operator opts in (recommended: 393216).
             max_context_bytes: 0,
             auto_compact_bytes: 0,
+            compaction_max_output_tokens: crate::journal::compaction::OUTPUT_TOKENS,
             model_context: None,
             max_session_tokens: 0,
             max_image_bytes: crate::image::DEFAULT_MAX_IMAGE_BYTES,
@@ -1618,6 +1633,26 @@ impl Config {
         }
         if let Some(goal) = &self.goal {
             goal.validate()?;
+            if let Some(checkpoints) = goal.checkpoints() {
+                if checkpoints.trigger_bytes < 4096
+                    || (self.limits.max_context_bytes > 0
+                        && checkpoints.trigger_bytes >= self.limits.max_context_bytes)
+                    || !(1..=crate::journal::compaction::MAX_OUTPUT_TOKENS)
+                        .contains(&checkpoints.max_output_tokens)
+                {
+                    return Err(HarnessError::Config(format!(
+                        "[goal.checkpoints] needs trigger_bytes of at least 4096 and below max_context_bytes when set, and max_output_tokens of 1..={}",
+                        crate::journal::compaction::MAX_OUTPUT_TOKENS
+                    )));
+                }
+                if goal.workboard().is_some_and(|board| board.delegate_group)
+                    || self.provider.responses_encrypted_replay == Some(true)
+                {
+                    return Err(HarnessError::Config(
+                        "[goal.checkpoints] is incompatible with team goals and encrypted Responses replay".into(),
+                    ));
+                }
+            }
             if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))
                 && (self.grants.workspace.is_none()
                     || self.grants.tools.is_empty()
@@ -1757,6 +1792,14 @@ impl Config {
         }
         if l.max_tool_calls == 0 || l.deadline_secs == 0 || l.max_acp_sessions == 0 {
             return Err(HarnessError::Config("limits must be non-zero".into()));
+        }
+        if !(1..=crate::journal::compaction::MAX_OUTPUT_TOKENS)
+            .contains(&l.compaction_max_output_tokens)
+        {
+            return Err(HarnessError::Config(format!(
+                "limits.compaction_max_output_tokens must be 1..={}",
+                crate::journal::compaction::MAX_OUTPUT_TOKENS
+            )));
         }
         if l.auto_compact_bytes != 0
             && (l.auto_compact_bytes < 4096
@@ -1986,6 +2029,74 @@ impl ProviderConfig {
                     }
                 }
                 Ok(ProviderKind::Responses)
+            }
+            Some("anthropic-messages") => {
+                if self
+                    .api_key_env
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty())
+                {
+                    return Err(HarnessError::Config(
+                        "anthropic-messages requires provider.api_key_env".into(),
+                    ));
+                }
+                for (enabled, name) in [
+                    (self.extra_body.is_some(), "extra_body"),
+                    (self.reasoning.is_some(), "reasoning"),
+                    (
+                        self.responses_encrypted_replay == Some(true),
+                        "responses_encrypted_replay",
+                    ),
+                    (self.vision == Some(true), "vision"),
+                ] {
+                    if enabled {
+                        return Err(HarnessError::Unsupported(format!(
+                            "anthropic-messages does not support provider.{name}"
+                        )));
+                    }
+                }
+                if self.max_tokens == Some(0)
+                    || self
+                        .temperature
+                        .is_some_and(|t| !t.is_finite() || !(0.0..=1.0).contains(&t))
+                {
+                    return Err(HarnessError::Config("anthropic-messages requires positive max_tokens and temperature from 0 to 1".into()));
+                }
+                Ok(ProviderKind::Anthropic)
+            }
+            Some("gemini-generate-content") => {
+                if self
+                    .api_key_env
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty())
+                {
+                    return Err(HarnessError::Config(
+                        "gemini-generate-content requires provider.api_key_env".into(),
+                    ));
+                }
+                for (enabled, name) in [
+                    (self.extra_body.is_some(), "extra_body"),
+                    (self.reasoning.is_some(), "reasoning"),
+                    (
+                        self.responses_encrypted_replay == Some(true),
+                        "responses_encrypted_replay",
+                    ),
+                    (self.vision == Some(true), "vision"),
+                ] {
+                    if enabled {
+                        return Err(HarnessError::Unsupported(format!(
+                            "gemini-generate-content does not support provider.{name}"
+                        )));
+                    }
+                }
+                if self.max_tokens == Some(0)
+                    || self
+                        .temperature
+                        .is_some_and(|t| !t.is_finite() || !(0.0..=1.0).contains(&t))
+                {
+                    return Err(HarnessError::Config("gemini-generate-content requires positive max_tokens and temperature from 0 to 1".into()));
+                }
+                Ok(ProviderKind::Gemini)
             }
             Some(kind) => Err(HarnessError::Unsupported(format!("provider.kind `{kind}`"))),
         }

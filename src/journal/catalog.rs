@@ -1,6 +1,14 @@
 //! Local conversation inventory. Never use project labels as tool authority.
 use super::*;
 
+mod search;
+pub use search::{ConversationMatch, ConversationMatches};
+
+const MAX_ENTRIES: usize = 4096;
+const MAX_PREVIEWS: usize = 128;
+const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
+type Candidate = (std::time::SystemTime, String, u64);
+
 pub enum Change<'a> {
     Rename(&'a str),
     Archive,
@@ -153,22 +161,7 @@ impl SessionStore {
         self.session_catalog(None, true, false, None)
     }
 
-    /// Local browsing is bounded even if a directory contains thousands of
-    /// old journals. Full resume and identity checks still run before work.
-    pub fn session_catalog(
-        &self,
-        project: Option<&Path>,
-        all_projects: bool,
-        archived: bool,
-        parent: Option<&str>,
-    ) -> Result<RecentSessions, HarnessError> {
-        if let Some(parent) = parent {
-            self.project_session(parent, project)?;
-        }
-        const MAX_ENTRIES: usize = 4096;
-        const MAX_SESSIONS: usize = 64;
-        const MAX_PREVIEWS: usize = 128;
-        let mut bytes_left = 64 * 1024 * 1024u64;
+    fn catalog_candidates(&self) -> Result<(Vec<Candidate>, bool), HarnessError> {
         let names = match crate::private::list_names_bounded(&self.home, &self.dir, MAX_ENTRIES + 1)
         {
             Ok(names) => names,
@@ -185,12 +178,15 @@ impl SessionStore {
                 continue;
             };
             let Ok(file) = crate::private::open_read(&self.home, &self.path(id)?) else {
+                limited = true;
                 continue;
             };
             let Ok(metadata) = file.metadata() else {
+                limited = true;
                 continue;
             };
             if crate::config::require_single_link(&metadata, "session journal").is_err() {
+                limited = true;
                 continue;
             }
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -198,8 +194,65 @@ impl SessionStore {
         }
         candidates.sort_unstable_by(|a, b| b.cmp(a));
         limited |= candidates.len() > MAX_PREVIEWS;
+        candidates.truncate(MAX_PREVIEWS);
+        Ok((candidates, limited))
+    }
+
+    /// Inspect one bounded journal snapshot at a time, including recoverable
+    /// torn tails when the complete records prove project membership.
+    pub(crate) fn visit_project_work(
+        &self,
+        project: &Path,
+        mut visit: impl FnMut(SessionDisplaySnapshot),
+    ) -> Result<bool, HarnessError> {
+        let (candidates, mut limited) = self.catalog_candidates()?;
+        let mut bytes_left = MAX_CATALOG_BYTES;
+        for (_, id, size) in candidates {
+            match self.archived(&id) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(_) => {
+                    limited = true;
+                    continue;
+                }
+            }
+            if size > bytes_left || size > DISPLAY_SNAPSHOT_MAX_BYTES {
+                limited = true;
+                continue;
+            }
+            match self.display_snapshot_with_budget(&id, &mut bytes_left) {
+                Ok(snapshot) if snapshot.state.unterminated_tail => limited = true,
+                Ok(snapshot)
+                    if snapshot.state.grants_recorded
+                        && snapshot.state.project() == Some(project) =>
+                {
+                    limited |= snapshot.state.torn_tail.is_some();
+                    visit(snapshot);
+                }
+                Ok(_) => {}
+                Err(_) => limited = true,
+            }
+        }
+        Ok(limited)
+    }
+
+    /// Local browsing is bounded even if a directory contains thousands of
+    /// old journals. Full resume and identity checks still run before work.
+    pub fn session_catalog(
+        &self,
+        project: Option<&Path>,
+        all_projects: bool,
+        archived: bool,
+        parent: Option<&str>,
+    ) -> Result<RecentSessions, HarnessError> {
+        if let Some(parent) = parent {
+            self.project_session(parent, project)?;
+        }
+        const MAX_SESSIONS: usize = 64;
+        let mut bytes_left = MAX_CATALOG_BYTES;
+        let (candidates, mut limited) = self.catalog_candidates()?;
         let mut sessions = Vec::new();
-        for (modified, id, size) in candidates.into_iter().take(MAX_PREVIEWS) {
+        for (modified, id, size) in candidates {
             if sessions.len() == MAX_SESSIONS {
                 limited = true;
                 break;

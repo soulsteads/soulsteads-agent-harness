@@ -193,6 +193,8 @@ struct RunInputs {
     remote_skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// An explicit no-compaction caller also suppresses goal checkpoints.
+    suppress_checkpoints: bool,
     /// Foreground follow-through may resume only this exact waiting goal.
     waiting_goal: Option<String>,
     worker: Option<crate::goal_worker::Pin>,
@@ -1668,7 +1670,15 @@ impl Engine {
         engine.policy.limits.auto_compact_bytes = 0;
         engine.policy.limits.model_context = None;
         engine
-            .run_owned(req, cancel, None, RunInputs::default())
+            .run_owned(
+                req,
+                cancel,
+                None,
+                RunInputs {
+                    suppress_checkpoints: true,
+                    ..RunInputs::default()
+                },
+            )
             .await
     }
 
@@ -1710,7 +1720,7 @@ impl Engine {
         "search_files",
     ];
 
-    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Recheck one exact waiting goal without preflight inference or approval overrides.
     /// Its disposition and identity are checked under the session writer lock.
     pub async fn follow_waiting_goal(
         &self,
@@ -1905,6 +1915,7 @@ impl Engine {
             local_skill_access,
             remote_skill,
             deadline,
+            suppress_checkpoints,
             fresh_goal,
             require_complete_advisory,
             workflow_turn,
@@ -2147,9 +2158,17 @@ impl Engine {
                         .into(),
                 ));
             }
+            // Only an explicitly reviewed worker has a live operator channel.
+            // Admission does not grant a tool. Dispatch still checks each
+            // attempt with the approver, including after a worker restart.
+            let review_enabled = worker.as_ref().is_some_and(|pin| pin.review_enabled());
             if !self.policy.granted_tools.iter().any(|name| {
                 self.registry.get(name).is_some_and(|tool| {
-                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                    match self.policy.effective_approval(name, tool.effect()) {
+                        ApprovalMode::Allow => true,
+                        ApprovalMode::Ask => review_enabled,
+                        ApprovalMode::Deny => false,
+                    }
                 })
             }) {
                 return Err(HarnessError::SessionInvalid(
@@ -3376,8 +3395,19 @@ impl Engine {
                         // every effect is recorded and no call is unanswered. Keep the
                         // already-held writer lock: the active helper journals directly
                         // instead of recursively reopening this run.
+                        // A durable goal has a separate, immutable opt-in.
+                        // Neither ordinary automatic compaction nor a later
+                        // model-window declaration may spend a goal request.
+                        let goal_checkpoints = self.goal.as_ref()
+                            .filter(|_| !suppress_checkpoints)
+                            .and_then(GoalVerifier::checkpoints);
+                        let trigger = if self.goal.is_some() {
+                            goal_checkpoints.map_or(0, |policy| policy.trigger_bytes)
+                        } else {
+                            limits.auto_compact_bytes
+                        };
                         let threshold = compaction::active_trigger(
-                            limits.auto_compact_bytes,
+                            trigger,
                             limits.max_context_bytes,
                             last_active_checkpoint_bytes,
                         );
@@ -3404,14 +3434,15 @@ impl Engine {
                         let threshold = compaction::active_combined_trigger(
                             threshold,
                             limits.max_context_bytes,
-                            model_input_budget,
+                            model_input_budget.filter(|_| self.goal.is_none()),
                             estimated_overhead,
                             last_active_checkpoint_estimate,
                         );
                         if threshold > 0
                             // A bound Responses continuation still needs the full tool history.
                             && !working_run.requires_tool_history()
-                            && self.goal.is_none()
+                            && (self.goal.is_none() || (goal_checkpoints.is_some()
+                                && ctx.goal_progress.as_ref().is_some_and(compaction::goal_has_capacity)))
                             // Only an owned child with an exact-model opt-in can use a
                             // shared checkpoint. A delegating root also carries a budget.
                             && ((self.delegation.is_none() && ctx.budget.is_none())
@@ -3441,8 +3472,17 @@ impl Engine {
                                     &cancel,
                                     deadline,
                                     checkpoint_budget,
+                                    ctx.goal_progress.as_mut(),
                                 )
                                 .await;
+                            // Never keep dispatching on uncertain durable
+                            // budget state after a failed journal write.
+                            if self.goal.is_some() && matches!(&compaction,
+                                Err(HarnessError::Io(_) | HarnessError::Journal(_)
+                                    | HarnessError::JournalCorrupt { .. }))
+                            {
+                                return Err(compaction.unwrap_err());
+                            }
                             // A rejected summary can still have consumed tokens. Use
                             // journaled usage before admitting any further capped
                             // request, while preserving uncapped failure handling.
@@ -4965,7 +5005,7 @@ impl Engine {
         let checked = match &batch {
             Some(batch) => batch
                 .precheck(&args)
-                .and_then(|()| crate::tools::ReadBatch::authorize(&self.policy)),
+                .and_then(|()| crate::tools::ReadBatch::authorize(&self.policy, &args)),
             None => tool.precheck(&args),
         };
         if let Err(e) = checked {
@@ -5067,7 +5107,7 @@ impl Engine {
                         call_id: call.id.clone(),
                         tool: call.name.clone(),
                         arguments: reviewed_edit.as_ref().map_or_else(|| args.clone(), |(_, review)| {
-                            serde_json::json!({"files": review.changes(), "note": "Review exact changes. Files are replaced individually and a local recovery record is kept."})
+                            serde_json::json!({"files": review.changes(), "note": "Review exact changes. Each file is changed individually and a local recovery record is kept."})
                         }),
                         effect,
                     };
@@ -5264,10 +5304,17 @@ impl Engine {
         // parent cancellation: its own guards share this token/deadline and
         // close the child journal before the parent records the joined result.
         let finished = if let Some((editor, review)) = reviewed_edit {
+            let origin = crate::workspace_edit::history::TurnOrigin::new(
+                self.store.agent_id(),
+                &ctx.session_id,
+                run_id,
+                attempt_id,
+            )?;
             let scope = cancel.child_token();
             let _cancel_on_drop = scope.clone().drop_guard();
             let stop = scope.clone();
-            let mut worker = tokio::task::spawn_blocking(move || editor.apply(review, &stop));
+            let mut worker =
+                tokio::task::spawn_blocking(move || editor.apply(review, origin, &stop));
             let (result, stopped) = match guarded(&mut worker, cancel, deadline).await {
                 Ok(result) => (result, None),
                 Err(reason) => {
@@ -5382,12 +5429,40 @@ impl Engine {
                 .execute_group(ctx, attempt_id, &args, cancel, deadline)
                 .await)
         } else {
-            guarded(tool.call(&args, cancel), cancel, deadline).await
+            let invocation = crate::tools::ToolInvocation {
+                session_id: &ctx.session_id,
+                run_id,
+                attempt_id,
+            };
+            let result = guarded(
+                tool.call_in_run(&args, cancel, invocation),
+                cancel,
+                deadline,
+            )
+            .await;
+            if call.name == crate::background::QUESTION_TOOL {
+                pre_check(cancel, deadline).map_or(result, Err)
+            } else {
+                result
+            }
         };
         let mut result = match finished {
             Ok(r) => r,
             Err(s) => {
                 let why = stop_reason(s);
+                // A question has no external effect to reconcile. Losing
+                // the wait discards any choice before it reaches the model.
+                if call.name == crate::background::QUESTION_TOOL {
+                    self.append_result(
+                        ctx,
+                        messages,
+                        &cr,
+                        "cancelled",
+                        &format!("Operator question stopped ({why}); no choice was delivered"),
+                        false,
+                    )?;
+                    return Ok(Some((stop_status(s), why)));
+                }
                 ctx.emit(Event::ToolInterrupted {
                     attempt_id: attempt_id.into(),
                     call_id: call.id.clone(),

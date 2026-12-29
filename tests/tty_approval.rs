@@ -320,6 +320,29 @@ fn spawn_terminal_optional_config(
     tui: bool,
     args: &[&std::ffi::OsStr],
 ) -> PtyChild {
+    spawn_terminal_configured(
+        pty,
+        cfg,
+        home,
+        terminal_stdin,
+        terminal_stderr,
+        tui,
+        args,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_terminal_configured(
+    pty: &Pty,
+    cfg: Option<&std::path::Path>,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+    terminal_stderr: bool,
+    tui: bool,
+    args: &[&std::ffi::OsStr],
+    configure: impl FnOnce(&mut Command),
+) -> PtyChild {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     if let Some(cfg) = cfg {
@@ -349,6 +372,7 @@ fn spawn_terminal_optional_config(
             0
         );
     }
+    configure(&mut c);
     // SAFETY: setsid/open/ioctl are async-signal-safe.
     unsafe {
         c.pre_exec(move || {
@@ -442,6 +466,100 @@ async fn tui_explains_the_workspace_status_after_a_tool_free_turn() {
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 5).0, Some(0));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_stashes_and_edits_without_executing_or_sending_draft_text() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![ok(text_body("Reviewed draft reply."))]).await;
+    let profile = Setup::new(dir.path(), &server.url);
+    let config = profile.config_path();
+    let home = profile.home();
+    let editor = dir.path().join("test draft editor");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\n[ \"$#\" = 1 ] || exit 9\nprintf 'DRAFT EDITOR READY\\n'\nread -r action\nprintf '/exit\\nReview this.\\n' > \"$1\"\n[ \"$action\" = save ]\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let open = |pty: &Pty| {
+        spawn_terminal_configured(
+            pty,
+            Some(&config),
+            &home,
+            true,
+            true,
+            true,
+            &[],
+            |command| {
+                command.env("SOULSTEADS_HARNESS_EDITOR", &editor);
+            },
+        )
+    };
+    let menu = |pty: &Pty| {
+        pty.type_bytes(b"\x1b[20~"); // F9
+        assert!(pty.wait_for_rendered("Stash and clear the composer", 5));
+    };
+
+    let pty = open_pty();
+    let child = open(&pty);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"Unsent original draft");
+    menu(&pty);
+    pty.type_bytes(b"s\r"); // Enter already in the input queue.
+    assert!(pty.wait_for_rendered("Draft stashed", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    let pty = open_pty();
+    let child = open(&pty);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    menu(&pty);
+    pty.type_bytes(b"r\r");
+    assert!(pty.wait_for_rendered("Draft restored", 5));
+    assert!(pty.wait_for_rendered("Unsent original draft", 5));
+    menu(&pty);
+    pty.type_bytes(b"s");
+    assert!(pty.wait_for_rendered("A draft is already stashed", 5));
+    assert!(pty.wait_for_rendered("Unsent original draft", 5));
+    menu(&pty);
+    pty.type_bytes(b"e");
+    assert!(pty.wait_for("DRAFT EDITOR READY", 5));
+    pty.type_bytes(b"cancel\r");
+    assert!(pty.wait_for_rendered("Composer kept.", 5));
+    assert!(pty.wait_for_rendered("Unsent original draft", 5));
+    pty.out.lock().unwrap().clear();
+    menu(&pty);
+    pty.type_bytes(b"e");
+    assert!(pty.wait_for("DRAFT EDITOR READY", 5));
+    pty.type_bytes(b"save\r\r");
+    assert!(pty.wait_for_rendered("Edited draft ready to review", 5));
+    assert!(pty.wait_for_rendered("Review this.", 5));
+    assert!(server.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Reviewed draft reply.", 5));
+
+    menu(&pty);
+    pty.type_bytes(b"dy");
+    assert!(pty.wait_for_rendered("Delete the stashed draft", 5));
+    pty.type_bytes(b"y");
+    assert!(pty.wait_for_rendered("Stashed draft deleted", 5));
+    menu(&pty);
+    pty.type_bytes(b"r");
+    assert!(pty.wait_for_rendered("There is no stashed draft", 5));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(
+        request["messages"].as_array().unwrap().last().unwrap()["content"],
+        "/exit\nReview this.\n"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2541,4 +2659,55 @@ async fn tui_separates_hermes_projects_even_without_project_instructions() {
     assert_eq!(finish(child, 10).0, Some(3));
     assert_eq!(std::fs::read(&journal).unwrap(), original);
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[path = "tty/questions.rs"]
+mod questions;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_searches_saved_project_replies_locally_and_reopens_the_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![
+        ok(text_body("Cobalt [note] on Tuesday")),
+        ok(text_body("Separate reply")),
+        ok(text_body("Continued selected chat")),
+    ])
+    .await;
+    let setup = Setup::new(dir.path(), &server.url);
+    let cfg = setup.config_path();
+    let home = setup.home();
+    let (_, first) = seed_tui_session(&cfg, &home, b"Project Alpha\n/exit\n");
+    let (_, second) = seed_tui_session(&cfg, &home, b"Project Beta\n/exit\n");
+    let originals = [
+        std::fs::read(&first).unwrap(),
+        std::fs::read(&second).unwrap(),
+    ];
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &cfg, &home, true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 8));
+    pty.type_bytes(b"/history absent\r");
+    assert!(pty.wait_for_rendered("No project matches", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.resize(42, 14);
+    assert!(pty.wait_for_rendered("Ctrl-F find", 5));
+    pty.type_bytes(b"/history [NoTe]\r");
+    assert!(pty.wait_for_rendered("Project matches", 5));
+    assert!(pty.wait_for_rendered("Cobalt [note]", 5));
+    assert!(!pty.rendered_text().contains("Separate reply"));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.resize(108, 30);
+    assert!(pty.wait_for_rendered("Project Alpha", 5));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&first).unwrap(), originals[0]);
+    assert_eq!(std::fs::read(&second).unwrap(), originals[1]);
+    pty.type_bytes(b"Continue\r");
+    assert!(pty.wait_for_rendered("Continued selected chat", 8));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].contains("Project Alpha"));
+    assert!(!requests[2].contains("Project Beta") && !requests[2].contains("/history"));
 }

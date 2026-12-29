@@ -344,7 +344,7 @@ background service, connect MCP servers, switch models, allow command tools or
 override tool approvals. A poll checks current Workboard evidence under the
 ordinary session lock; polls
 that still find waiting work do not call the model. Only newly actionable
-work can start a model turn, without automatic compaction. The shorter of
+work can start a model turn. No summary runs before admission. The shorter of
 the foreground time limit and the saved goal deadline applies, and prior
 requests and tools remain charged to the same goal.
 
@@ -374,8 +374,8 @@ install a service, launch a background process, or install a scheduler. Use
 the same `--home` and configuration for worker control and the original
 session. Keep them outside the granted tool workspace. The initial worker
 permits scoped local file tools only, with their existing approvals; no
-commands, MCP, peer sends, checker hooks, provider-body overrides, or
-compaction. An ask approval is never automatically granted.
+commands, MCP, peer sends, checker hooks, or provider-body overrides.
+An ask approval is never automatically granted.
 
 - **status** reads just the private enrollment; no model or Workboard calls.
 - **pause** stops new admissions and waits offline; an admitted turn can finish.
@@ -385,6 +385,55 @@ compaction. An ask approval is never automatically granted.
 - **cancel** permanently revokes the enrollment and cooperatively interrupts
   the active worker. It does not pretend to mark the authoritative goal Done
   or reconcile a tool's effect. Explicit manual recovery is still available.
+
+### Bound context during a goal
+
+Long-running goals can opt in to tool-free in-run checkpoints in the goal
+profile before the goal is first recorded:
+
+```toml
+[goal.checkpoints]
+trigger_bytes = 16384
+max_output_tokens = 4096
+```
+
+The trigger is at least 4096 bytes and, if `limits.max_context_bytes` is set,
+below that limit. The output allowance must be 1–8192 tokens and remains subject
+to any lower provider limit. Each summary consumes a request under the original
+deadline and token ceiling. A policy change requires a new goal and enrollment.
+Only an active single worker can spend these requests, after a complete tool
+round. Preflight and manual compaction remain disabled. See
+[goal checkpoint limits and recovery](OPERATIONS.md#bound-context-for-a-durable-goal).
+
+### Review a worker's file requests
+
+To review individually scoped `ask` operations from another private terminal,
+start the explicitly enrolled worker with `goal-worker run SESSION --review`.
+A profile whose only usable file tools require review requires
+`--review` to run. Without this flag, the worker denies each `ask` request.
+The reviewed worker still has only the enrolled file-tool grants.
+
+```sh
+soulsteads-harness --config agent.toml --home "$state" goal-worker run SESSION --review
+soulsteads-harness --config agent.toml --home "$state" goal-worker review SESSION
+soulsteads-harness --config agent.toml --home "$state" goal-worker approve SESSION REQUEST
+# Or: soulsteads-harness --config agent.toml --home "$state" goal-worker deny SESSION REQUEST
+```
+
+If `review` reports `no pending review` during startup, the worker has no
+published request yet. Checking again leaves worker admission undisturbed.
+Use `goal-worker status SESSION` to inspect enrollment separately.
+
+Use the `request` from the current private review output after inspecting the
+complete tool operation and arguments. A decision is submitted once for that
+exact goal, run and attempt. Oversized or unsafe previews are denied. The worker records the actual
+decision through the ordinary journal before an effect. A submitted decision
+needs confirmation from the journal and the actual file.
+A different request, changed offer, replaced workspace, changed policy or
+stopped worker cannot use the decision. Pause and drain do not cancel an
+already admitted review. Cancel interrupts it. If the worker stops during a
+request, inspect the journal and actual effects before explicit recovery. Keep
+the review output private because it can include proposed file contents.
 
 The engine still checks the original goal, provider, instructions, grants,
 cumulative budgets, and current Workboard evidence before an admitted turn.
@@ -417,6 +466,27 @@ worker after the fixture write is recorded and before the held transport
 response. A fresh process verifies the current independent review without
 replaying the file write or taking another model turn. The fixture uses
 loopback, a temporary workspace/database and no installed service.
+
+To exercise a longer reviewed job against a trusted, running Chat Completions
+server, use the local server's URL and exact served model. The fixture sends
+synthetic content, uses no model credential, and checks `GET /v1/models`
+for readiness. Only the private Workboard receives its temporary viewer key.
+
+```sh
+python3 -B tests/fixtures/real_goal_worker.py \
+  --harness /path/to/soulsteads-harness \
+  --workboard /path/to/soulsteads-workboard \
+  --base-url http://127.0.0.1:8000/v1 --model MODEL_ID \
+  --reviewed-checkpoints
+```
+
+The fixture approves only the six expected linked file reads, in order,
+and one exact write of the random final code. It requires at least one
+completed and reused checkpoint. Each observed request, including the
+last one held locally after the write, must have a durable reservation.
+After the worker is killed, a second Workboard identity checks the file
+and approves the submission. A fresh worker must verify it with zero new
+model requests and leave the artifact and its modification time unchanged.
 
 ### Inspect a restored worker home without dispatching
 

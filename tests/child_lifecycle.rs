@@ -66,11 +66,21 @@ impl Provider for Script {
         if req.tools.iter().any(|t| t.name == "child_start") {
             let n = self.parents.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
+                let mut start = json!({"task":"derive child result from raw input"});
+                if self.mode == "named" {
+                    start["role"] = json!("artifact-writer");
+                    let tool = req
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name == "child_start")
+                        .unwrap();
+                    assert_eq!(
+                        tool.parameters["properties"]["role"]["enum"],
+                        json!(["artifact-writer"])
+                    );
+                }
                 return Ok(reply(vec![
-                    (
-                        "child_start",
-                        json!({"task":"derive child result from raw input"}),
-                    ),
+                    ("child_start", start),
                     (
                         "write_file",
                         json!({"path":"independent.txt","content":"parent independent work"}),
@@ -92,6 +102,9 @@ impl Provider for Script {
                     return Ok(reply(vec![]));
                 }
                 let mut calls = vec![("child_status", json!({"handle":h}))];
+                if self.mode == "named" {
+                    calls.push(("child_wait", json!({"handle":h,"wait_ms":1})));
+                }
                 if self.mode == "cancel" {
                     calls.push(("child_cancel", json!({"handle":h})));
                 }
@@ -112,6 +125,18 @@ impl Provider for Script {
             Ok(reply(vec![]))
         } else {
             let n = self.children.fetch_add(1, Ordering::SeqCst);
+            if self.mode == "named" {
+                assert_eq!(
+                    req.tools
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["write_file"]
+                );
+                assert!(req.messages.iter().any(|message| matches!(
+                    message, Message::System { content } if content == "Named artifact writer"
+                )));
+            }
             self.entered.notify_one();
             tokio::time::sleep(std::time::Duration::from_millis(
                 if self.mode == "drop" || (self.mode == "cancel" && n > 0) {
@@ -146,6 +171,10 @@ max_tool_calls=12
 deadline_secs=30
 max_output_tokens=512
 artifacts=["result.txt"]
+
+[delegation.roles.artifact-writer]
+instructions="Named artifact writer"
+tools=["write_file"]
 "#,
         d.join("children").display()
     );
@@ -359,4 +388,60 @@ async fn restart_before_lifecycle_marker_refuses_dispatch_and_preserves_charges(
         before,
         p.parents.load(Ordering::SeqCst) + p.children.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test]
+async fn named_handle_counts_live_child_activity_and_keeps_its_terminal_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = setup(dir.path(), "named");
+    let run = engine.run(req(), CancellationToken::new()).await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    let records = engine.store.records(&run.session_id).unwrap();
+    let records = &records;
+    let tool = |name: &'static str| {
+        records.iter().filter_map(move |record| match record {
+            Record::ToolResult {
+                attempt_id,
+                content,
+                status,
+                ..
+            } if status == "ok" && r_is_tool(records, attempt_id, name) => {
+                Some(serde_json::from_str::<Value>(content).unwrap())
+            }
+            _ => None,
+        })
+    };
+    let start = tool("child_start").next().unwrap();
+    let status = tool("child_status").next().unwrap();
+    let waits: Vec<_> = tool("child_wait").collect();
+    assert_eq!(waits.len(), 2);
+    assert_eq!(start["role"], "artifact-writer");
+    assert_eq!(status["terminal"], false);
+    assert_eq!(waits[0]["terminal"], false);
+    for key in ["model_replies", "tool_attempts", "tool_results"] {
+        let counts: Vec<_> = [&start, &status, &waits[0], &waits[1]]
+            .iter()
+            .map(|value| value["activity"][key].as_u64().unwrap())
+            .collect();
+        assert!(counts.is_sorted());
+    }
+    assert_eq!(waits[1]["terminal"], true);
+    assert_eq!(waits[1]["result"]["role"], "artifact-writer");
+    assert_eq!(
+        waits[1]["activity"],
+        json!({"model_replies":2,"tool_attempts":1,"tool_results":1})
+    );
+    let evidence = children::inspect(
+        &engine.store,
+        &run.session_id,
+        engine.delegation.as_ref().unwrap(),
+        None,
+        None,
+        false,
+        8192,
+        None,
+    )
+    .unwrap();
+    assert_eq!(evidence["children"][0]["role"], "artifact-writer");
+    assert_eq!(evidence["children"][0]["joined"], true);
 }

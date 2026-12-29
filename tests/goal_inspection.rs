@@ -44,6 +44,7 @@ impl Fixture {
             writer_origin: None,
             artifact_paths: vec![],
             independent_reviewer: None,
+            checkpoints: None,
         };
         let settings = format!(
             "[agent]\nid = \"fixture\"\ninstructions = \"Synthetic goal inspection\"\n\

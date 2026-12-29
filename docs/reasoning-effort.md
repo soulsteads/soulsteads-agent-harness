@@ -5,10 +5,9 @@ choose a fixed level or a bounded adaptive escalation. This setting changes
 requests to the configured model; it is not automatic model selection or an
 increase to the run's authorization and resource limits.
 
-Reasoning effort is opt-in and applies to the configured **OpenAI-compatible
-Chat Completions** working model. Leave out `[provider.reasoning]` to preserve
-the existing request shape. This option does not change the endpoint, model,
-session identity, tool grants, or authorization prompts.
+Reasoning effort is opt-in for the configured Chat Completions or
+Responses working model. Leave out `[provider.reasoning]` to keep the existing
+request shape.
 
 ## Fixed effort
 
@@ -26,12 +25,26 @@ baseline = "medium"
 ```
 
 Fixed mode requests that level on each working-model request, including tool
-follow-ups. The opted-in model uses `max_completion_tokens` for capped requests,
-including checker and compaction calls. Those calls still omit the
-`reasoning_effort` field. An unsupported/missing level, mismatched model, or static
+follow-ups. Chat Completions sends `reasoning_effort` and uses
+`max_completion_tokens` for capped requests. Checker and compaction calls
+omit `reasoning_effort`. An unsupported or missing level, mismatched model, or static
 `extra_body.reasoning_effort`, `reasoning`, `max_tokens`,
 `max_completion_tokens`, or `n` conflicts fail before a request. Remove
 conflicting extras; use `provider.max_tokens` and existing limits for bounds.
+
+## Responses
+
+Set `kind = "openai-responses"` and `responses_encrypted_replay = true` under
+`[provider]`. Use a model ID the endpoint returns exactly. The adapter sends
+the declared level as `reasoning.effort` on working requests and caps
+generation with `max_output_tokens`. The same-run
+[encrypted continuation limits](OPERATIONS.md#opt-in-responses-encrypted-tool-continuation)
+apply across tool follow-ups.
+
+Completion checks and compaction send plain JSON requests without reasoning
+parameters or retained opaque history. If you enable those workflows,
+qualify that the endpoint returns the supported plain result for those
+requests, including with the endpoint's default effort.
 
 ## Adaptive effort
 
@@ -69,6 +82,5 @@ requested, not what the backend used. The loopback CLI regression captures
 the outgoing REST payload for fixed, adaptive, and omitted modes. Before
 declaring good support for a real deployment, repeat with its authorized
 account and exact model/adapter, confirm the provider accepts the requested
-fields across a tool follow-up, and separately check the provider's usage
-reporting. The Responses adapter rejects typed effort pending reasoning item
-replay support; it never silently downgrades.
+fields across tool follow-ups, and separately check the provider's usage
+reporting.

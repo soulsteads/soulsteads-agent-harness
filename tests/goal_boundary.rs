@@ -4343,3 +4343,6 @@ async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
     assert_eq!(model.requests.lock().unwrap().len(), 1);
     assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
 }
+
+#[path = "goal_boundary/worker_reviews.rs"]
+mod worker_reviews;

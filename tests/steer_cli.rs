@@ -415,6 +415,10 @@ max_tool_calls = 12
 deadline_secs = 30
 max_output_tokens = 512
 artifacts = ["result.txt"]
+
+[delegation.roles.label-writer]
+instructions = "Prepare the label in the confined workspace."
+tools = ["list_dir", "write_file"]
 "#,
         children.display()
     );
@@ -468,7 +472,11 @@ async fn steer_owned_child_at_checkpoints_and_read_terminal_outcomes() {
     let (url, requests) = serve_driver(move |n, raw| {
         let req: Value = serde_json::from_str(raw).unwrap();
         if n == 1 {
-            return child_start();
+            return calls_body(&[(
+                "start",
+                "child_start",
+                r#"{"task":"Prepare a fixture artifact.","role":"label-writer"}"#,
+            )]);
         }
         let sid = sid_of(&e.home).unwrap();
         let parent = owned_records(&e, &sid);
@@ -476,6 +484,7 @@ async fn steer_owned_child_at_checkpoints_and_read_terminal_outcomes() {
             .iter()
             .find(|v| v["kind"] == "child_started")
             .unwrap();
+        assert_eq!(owned["role"], "label-writer");
         let handle = owned["task_id"].as_str().unwrap();
         if req["tools"]
             .as_array()

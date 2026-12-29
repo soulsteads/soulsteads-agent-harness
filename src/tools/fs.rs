@@ -269,6 +269,7 @@ impl ReadFile {
                 start,
                 end,
                 ws.max_read,
+                MAX_READ_SCAN_BYTES,
                 end == start.saturating_add(MAX_READ_LINES - 1) && args.get("end_line").is_none(),
                 cancel,
             );
@@ -283,7 +284,15 @@ impl ReadFile {
         let mut text = String::from_utf8_lossy(&buf).into_owned();
         if ws.max_read >= MIN_READ_PAGE_BYTES && (truncated || text.len() > ws.max_read) {
             f.seek(SeekFrom::Start(0)).map_err(map_io)?;
-            return read_window(f, 1, MAX_READ_LINES, ws.max_read, true, cancel);
+            return read_window(
+                f,
+                1,
+                MAX_READ_LINES,
+                ws.max_read,
+                MAX_READ_SCAN_BYTES,
+                true,
+                cancel,
+            );
         }
         if truncated {
             text.push_str("\n[truncated at read limit]");
@@ -359,15 +368,45 @@ fn read_byte_page(
     })
 }
 
+pub(super) fn read_batch_window(
+    workspace: &Workspace,
+    path: &Path,
+    start: u64,
+    end: u64,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    use std::os::unix::fs::MetadataExt;
+
+    const MAX_WINDOW_BYTES: usize = 1536;
+    const MAX_WINDOW_SCAN_BYTES: usize = 1024 * 1024;
+    if cancel.is_cancelled() {
+        return Err(ToolError::Interrupted("read batch cancelled".into()));
+    }
+    let file = open_regular_beneath(workspace.base(), path)?;
+    if file.metadata().map_err(map_io)?.nlink() != 1 {
+        return Err(ToolError::Denied("hard-linked batch file refused".into()));
+    }
+    read_window(
+        file,
+        start,
+        end,
+        workspace.max_read.min(MAX_WINDOW_BYTES),
+        MAX_WINDOW_SCAN_BYTES,
+        false,
+        cancel,
+    )
+}
+
 fn read_window(
     mut file: fs::File,
     start: u64,
     end: u64,
     max_read: usize,
+    max_scan_bytes: usize,
     implicit_end: bool,
     cancel: &CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
-    let mut scan_left = MAX_READ_SCAN_BYTES;
+    let mut scan_left = max_scan_bytes;
     let mut selected_left = max_read;
     let page_limit = (max_read >= MIN_READ_PAGE_BYTES).then(|| max_read - READ_PAGE_HEADER_BYTES);
     let mut chunk = [0; 8192];
