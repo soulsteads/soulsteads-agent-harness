@@ -78,7 +78,7 @@ Installez la dernière version stable publiée de l’interface en ligne de comm
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
-Ajoutez après `bash` `-s -- --version vX.Y.Z` pour sélectionner une version publiée exacte ou `-s -- --source` pour compiler la branche main officielle. Un exécutable existant différent n’est pas écrasé.
+Relancez l’installateur pour mettre à jour la CLI dans `~/.soulsteads/bin` ; vos réglages et sessions sont conservés. La dernière version stable est sélectionnée par défaut. Ajoutez `-s -- --version vX.Y.Z` après `bash` pour conserver une version précise. Les compilations depuis les sources (`-s -- --source`) et les emplacements personnalisés n’écrasent pas les exécutables différents.
 
 Vous pouvez aussi l’installer avec Homebrew :
 

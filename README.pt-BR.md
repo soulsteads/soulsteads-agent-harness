@@ -78,7 +78,7 @@ Instale a versão estável mais recente da CLI publicada no Linux ou macOS. Não
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
-Acrescente após `bash` `-s -- --version vX.Y.Z` para selecionar uma versão publicada exata ou `-s -- --source` para compilar a partir da branch main oficial. Um executável existente diferente não é sobrescrito.
+Execute o instalador novamente para atualizar a CLI no local padrão `~/.soulsteads/bin`; suas configurações e sessões são preservadas. A versão estável mais recente é escolhida por padrão. Acrescente `-s -- --version vX.Y.Z` após `bash` para manter uma versão específica. Compilações a partir do código-fonte (`-s -- --source`) e destinos personalizados não sobrescrevem executáveis diferentes.
 
 Ou instale via Homebrew:
 

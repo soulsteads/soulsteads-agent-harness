@@ -150,20 +150,36 @@ jobs:
           [[ $reported =~ ^soulsteads-harness\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]
           version=${BASH_REMATCH[1]}
           grep -F "Installed harness v$version: $binary" <<< "$install_output"
-          grep -Fx "No service was started. Next: https://github.com/soulsteads/soulsteads-agent-harness/blob/v$version/docs/START-HERE.md#set-up-your-workspace" <<< "$install_output"
+          grep -Fx "No service was started. Setup guide: https://github.com/soulsteads/soulsteads-agent-harness/blob/v$version/docs/START-HERE.md#set-up-your-workspace" <<< "$install_output"
+          grep -Fx "Next command: $(printf '%q --help' "$binary")" <<< "$install_output"
           python3 -B tests/quickstart_smoke.py "$binary"
           if [[ $(uname -s):$(uname -m) == Linux:x86_64 ]]; then
             exact="$scratch/exact"
             mkdir -m 700 "$exact"
             HOME="$exact" /bin/bash -s -- --version v0.2.0 < install.sh
             test "$("$exact/.soulsteads/bin/soulsteads-harness" --version)" = 'soulsteads-harness 0.2.0'
-            before=$(shasum -a 256 "$binary")
+            before=$(shasum -a 256 < "$binary")
+            mkdir -p "$HOME/.soulsteads/harness"
+            printf 'existing settings and session sentinel\n' > "$HOME/.soulsteads/harness/upgrade-sentinel"
+            cp "$HOME/.soulsteads/harness/upgrade-sentinel" "$scratch/sentinel"
             if [[ $version != 0.2.0 ]]; then
-              if /bin/bash -s -- --version v0.2.0 < install.sh; then
-                printf '%s\n' 'Unexpected installation over a different executable.' >&2
+              /bin/bash -s -- --version v0.2.0 < install.sh
+              cmp "$binary" "$exact/.soulsteads/bin/soulsteads-harness"
+              test "$("$binary" --version)" = 'soulsteads-harness 0.2.0'
+              /bin/bash < install.sh
+              test "$before" = "$(shasum -a 256 < "$binary")"
+              test "$("$binary" --version)" = "soulsteads-harness $version"
+              custom_before=$(shasum -a 256 < "$exact/.soulsteads/bin/soulsteads-harness")
+              if SOULSTEADS_BIN_DIR="$exact/.soulsteads/bin" /bin/bash < install.sh; then
+                printf '%s\n' 'Unexpected automatic replacement in a custom directory.' >&2
                 exit 1
               fi
-              test "$before" = "$(shasum -a 256 "$binary")"
+              test "$custom_before" = "$(shasum -a 256 < "$exact/.soulsteads/bin/soulsteads-harness")"
             fi
+            inode=$(stat -c '%d:%i' "$binary")
+            /bin/bash < install.sh
+            test "$(stat -c '%d:%i' "$binary")" = "$inode"
+            test "$before" = "$(shasum -a 256 < "$binary")"
+            cmp "$scratch/sentinel" "$HOME/.soulsteads/harness/upgrade-sentinel"
             /bin/bash -s -- --source --dry-run < install.sh
           fi

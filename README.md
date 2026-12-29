@@ -70,7 +70,7 @@ Install the latest stable published CLI on Linux or macOS. No clone or source bu
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
-Append `-s -- --version vX.Y.Z` to `bash` for an exact published release, or `-s -- --source` to build official main. A different installed executable is not overwritten.
+Run the same installer to update the CLI in `~/.soulsteads/bin`. It leaves your model settings and sessions untouched. The default follows the latest stable release; append `-s -- --version vX.Y.Z` to select or stay on an exact release, including a newer prerelease. Source builds (`-s -- --source`) and custom install locations still refuse a differing executable.
 
 To install an explicitly selected prerelease before all platforms are published, use `--version vX.Y.Z` with `jq` installed. The selected archive must be available and checksum-verified; the default stable installer still requires a complete release.
 

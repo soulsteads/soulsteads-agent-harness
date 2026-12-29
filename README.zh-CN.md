@@ -78,7 +78,7 @@ Harness 是 [Soulsteads 团队智能体基础设施](https://github.com/soulstea
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/install.sh | bash
 ```
 
-若要选择明确的已发布版本，请在 `bash` 后添加 `-s -- --version vX.Y.Z`；若要从官方 main 分支构建，请添加 `-s -- --source`。安装程序不会覆盖内容不同的现有可执行文件。
+重新运行安装程序即可更新标准位置 `~/.soulsteads/bin` 中的 CLI，保留设置和会话。默认选择最新稳定版；若要保留指定版本，请在 `bash` 后添加 `-s -- --version vX.Y.Z`。从源码构建（`-s -- --source`）或安装到自定义目录时，仍不会覆盖内容不同的现有可执行文件。
 
 也可以使用 Homebrew 安装：
 
