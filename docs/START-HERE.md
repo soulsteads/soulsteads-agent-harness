@@ -29,7 +29,7 @@ The default resolves the latest stable release, verifies the selected archive
 against its official checksum manifest, and installs to
 `$HOME/.soulsteads/bin/soulsteads-harness`. Run it as your normal user, not
 with sudo. If it prints an `export PATH` command, run that in your terminal.
-An identical installed executable can be reused; a different executable is not overwritten.
+Rerun the installer to update the normal CLI location; identical verified bytes are reused without replacing the executable. Model settings and saved sessions are untouched. The default follows the latest stable release, so pin a newer prerelease explicitly if you want to keep it. Source builds and custom install locations still refuse a differing executable.
 
 For an exact published numeric version, including a deliberately selected
 numeric-tag prerelease, replace the final `bash` with `bash -s -- --version vX.Y.Z`.
