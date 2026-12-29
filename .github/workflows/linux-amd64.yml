@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   macos:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -122,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","macos-15-intel"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     timeout-minutes: 7
     permissions:
       contents: read

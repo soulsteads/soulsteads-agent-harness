@@ -1,10 +1,6 @@
 name: macOS arm64 package smoke
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -29,7 +25,7 @@ jobs:
           key: harness-release-aarch64-apple-darwin
           cache-bin: 'false'
           cache-workspace-crates: 'false'
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
       - name: Build, package, and smoke-test native arm64 CLI
         run: |
           set -euo pipefail
