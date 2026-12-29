@@ -31,16 +31,16 @@ against its official checksum manifest, and installs to
 with sudo. If it prints an `export PATH` command, run that in your terminal.
 Rerun the installer to update the normal CLI location; identical verified bytes are reused without replacing the executable. Model settings and saved sessions are untouched. The default follows the latest stable release, so pin a newer prerelease explicitly if you want to keep it. Source builds and custom install locations still refuse a differing executable.
 
-For an exact published numeric version, including a deliberately selected
-numeric-tag prerelease, replace the final `bash` with `bash -s -- --version vX.Y.Z`.
-To build official main instead, use `bash -s -- --source` with the
+From a local checkout, run `bash install.sh --version vX.Y.Z` for an exact
+published release or numeric prerelease. To build official main, run
+`bash install.sh --source` with the
 [documented source build prerequisites](#install-from-source). This checks out
 the selected exact main revision, verifies the product's Platform source,
 runs its locked build, and installs only the staged CLI. If overriding
 `TMPDIR`, select a private physical scratch directory outside a Cargo workspace.
 
-Add `--dry-run` after `bash -s --` (or after the selector) to resolve the official
-version/digest or source revision without installing. An unavailable version or
+Use `bash install.sh --dry-run` from the checkout to preview the selection
+without installing. An unavailable version or
 unsupported platform is refused; no source fallback is implicit.
 
 ```sh
