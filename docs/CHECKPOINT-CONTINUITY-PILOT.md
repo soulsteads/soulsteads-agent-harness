@@ -17,7 +17,7 @@ build, model, limits and outcomes together when interpreting the results.
 
 Neither arm contacts an external model or runs generated code.
 
-Recorded with main `d1751abfb3c301ec539f807ad28710ab11b0c326`, a staged
+Recorded with main `d1751abfb3c3`, a staged
 Linux x86-64 debug CLI, and Qwen2.5-1.5B-Instruct Q4_K_M in llama.cpp b13411:
 
 | Result | Full history | Two checkpoints after interruption |
@@ -73,14 +73,14 @@ python3 -B tests/fixtures/real_checkpoint_continuity.py \
   /path/to/soulsteads-harness http://127.0.0.1:18092/v1
 ```
 
-- GGUF revision: `91cad51170dc346986eccefdc2dd33a9da36ead9`; SHA-256:
-  `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`.
+- GGUF revision: `91cad51170dc`; SHA-256:
+  `6a1a2eb6d156…`.
 - llama.cpp Ubuntu archive SHA-256:
-  `8e847516eed1f63fdb10921594470212d9c62cedcbeda764b3d0e4914c559dd9`.
+  `8e847516eed1…`.
 - Staged CLI SHA-256:
-  `df7a982aae58a45a8d2f163f78ffba0b8695fecf9a7cdcaf6b1a2c5c3e20e8c7`.
+  `df7a982aae58…`.
 - Fixture SHA-256:
-  `838fb1f988f6c3cb9eb7140736cf52ac841d7c91afb1e3cf9311e631a5107df2`.
+  `838fb1f988f6…`.
 
 ## Follow-up: read-only recovery
 
@@ -105,7 +105,7 @@ source bytes remained readable without model inference in both arms. Even
 with the smaller *first* prompt, the checkpoint arm used more recovery input
 over the whole turn. This is another negative pilot, not proof that narrower
 tools or checkpoints improve effectiveness. The updated fixture hash is
-`213d6b8beaadd3076720b9373de5db91ef271f84244b75c029691c4b951f1fe0`.
+`213d6b8beaad…`.
 
 ## Stronger model: one positive read-only run
 
@@ -135,16 +135,18 @@ seconds). These times are observations on one host, not controlled latency
 or cost claims. No length-stop was observed in the measured requests.
 
 The model was the official [Qwen3-4B GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF)
-revision `bc640142c66e1fdd12af0bd68f40445458f3869b`, file SHA-256
-`7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`.
+revision `bc640142c66e`, file SHA-256
+`7485fe6f11af…`.
 Use the same archived llama.cpp and staged CLI as above. The observed
 server run used six threads, the `--read-only-recovery` arm setting, and
 `--reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}'`.
 The fixture was unchanged apart from extending the three time bounds for
 CPU-only inference: provider timeout 145→285, run deadline 160→310, CLI
 subprocess wait 170→320 seconds. That derived fixture SHA-256 was
-`5ee363b1b154ac7446fb0b28cf1051fdf2a3de85e6daac7ba5ae2c9c4b622591`.
+`5ee363b1b154…`.
 
 This proves recovery for one controlled fixture on this model, not a
 general gain or readiness to enable durable-goal compaction. Use separate
 held-out tasks and measure total cost against accuracy before promotion.
+
+[Full verification digests](../verification-digests.tsv) are indexed by the prefixes shown here.

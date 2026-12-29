@@ -3,7 +3,7 @@
 ## 0.4.0
 
 Changes since the [v0.3.0 release](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0)
-through the reviewed [source comparison](https://github.com/soulsteads/soulsteads-agent-harness/compare/v0.3.0...537d7138cd098c327b108d131c4b8af7adf972d7).
+through the reviewed [source comparison](https://github.com/soulsteads/soulsteads-agent-harness/compare/v0.3.0...537d7138cd09).
 
 ### Define and coordinate work
 

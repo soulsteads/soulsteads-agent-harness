@@ -14,8 +14,8 @@ Create a JSON catalog at an operator-controlled path. Keep the helper and catalo
 
 ```json
 {
-  "tomllib": "https://raw.githubusercontent.com/python/cpython/8183fa5e3f78ca6ab862de7fb8b14f3d929421e0/Doc/library/tomllib.rst",
-  "graphlib": "https://raw.githubusercontent.com/python/cpython/8183fa5e3f78ca6ab862de7fb8b14f3d929421e0/Doc/library/graphlib.rst"
+  "tomllib": "https://raw.githubusercontent.com/python/cpython/8183fa5e3f78/Doc/library/tomllib.rst",
+  "graphlib": "https://raw.githubusercontent.com/python/cpython/8183fa5e3f78/Doc/library/graphlib.rst"
 }
 ```
 

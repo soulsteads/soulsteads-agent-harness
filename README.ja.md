@@ -6,7 +6,7 @@
 
 英語版 README が正本です。相違がある場合は英語版を確認してください。この翻訳は製品 UI の多言語対応を意味するものではありません。
 
-<!-- English source: README.md at fb21ebd5fedff4bb2824f17a302a12a426e7bdd8 (blob 973fc01e64c9ba9bc5f31e8041afd6e2d2ce04dc). -->
+<!-- English source: README.md at fb21ebd5fedf (blob 973fc01e64c9). -->
 
 ![Agent Harness — 確認可能なセッションを実行する。](assets/masthead.svg)
 

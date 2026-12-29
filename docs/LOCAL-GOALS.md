@@ -21,7 +21,7 @@ its own passing test or change the expected digest through a tool.
    ```toml
    [goal]
    artifact = "greeting.json"
-   sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+   sha256 = "REPLACE_WITH_VERIFIED_SHA256"
    ```
 
 3. Start a run with your task. Save its session ID from the events. After a

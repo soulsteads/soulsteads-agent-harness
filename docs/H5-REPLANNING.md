@@ -79,7 +79,7 @@ qualification cases. Keep the three-case pilot as an oracle regression.
 ## First pilot result
 
 **Recorded build:** Harness source
-`d1751abfb3c301ec539f807ad28710ab11b0c326`, local Qwen 1.5B GGUF.
+`d1751abfb3c3`, local Qwen 1.5B GGUF.
 
 | Metric | Simple continuation | Targeted replanning |
 | --- | ---: | ---: |
@@ -95,6 +95,8 @@ but cache reuse makes elapsed times unsuitable as a speed comparison.
 
 Artifact pins for this run (SHA-256):
 
-- Harness binary: `4897252ad87be64af677a8897afc497533c82a45e1c4c0a8871bba912bbac728`
-- Qwen GGUF: `6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e`
-- llama-server b13411: `8dc3db711811faea25a880f30e41da3999694bfe89fd47ae4bd9e91ca02eb058`
+- Harness binary: `4897252ad87b…`
+- Qwen GGUF: `6a1a2eb6d156…`
+- llama-server b13411: `8dc3db711811…`
+
+[Full verification digests](../verification-digests.tsv) are indexed by the prefixes shown here.

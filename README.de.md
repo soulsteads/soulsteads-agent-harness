@@ -6,7 +6,7 @@
 
 Die englische README ist die maßgebliche Fassung. Bei Abweichungen gilt das Original. Diese Übersetzung bedeutet nicht, dass die Produktoberfläche lokalisiert ist.
 
-<!-- English source: README.md at fb21ebd5fedff4bb2824f17a302a12a426e7bdd8 (blob 973fc01e64c9ba9bc5f31e8041afd6e2d2ce04dc). -->
+<!-- English source: README.md at fb21ebd5fedf (blob 973fc01e64c9). -->
 
 ![Agent Harness – Sitzungen ausführen, die sich überprüfen lassen.](assets/masthead.svg)
 

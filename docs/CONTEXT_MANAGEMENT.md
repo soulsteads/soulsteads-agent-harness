@@ -76,8 +76,10 @@ python3 -B tests/fixtures/context_estimate_calibration.py \
 ```
 
 The sample used llama.cpp b13411 and [Qwen's published GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)
-at revision `9217f5db79a29953eb74d5343926648285ec7e67`
-(SHA-256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`).
+at revision `9217f5db79a2`
+(SHA-256 `74a4da8c9fdb…`).
 The fixture's preview requests are local; the three working requests use
 only the supplied loopback server. No token savings or model quality gain
 is asserted.
+
+[Full verification digests](../verification-digests.tsv) are indexed by the prefixes shown here.

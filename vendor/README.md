@@ -1,7 +1,7 @@
 # Pinned Platform source and generated components
 
-[Platform source commit](https://github.com/soulsteads/soulsteads-platform/tree/2fee52a7b713067aeeb46e6f8d31295a3107545a)
-(`2fee52a7b713067aeeb46e6f8d31295a3107545a`).
+[Platform source commit](https://github.com/soulsteads/soulsteads-platform/tree/2fee52a7b713)
+(`2fee52a7b713`).
 
 The fixed public gitlink is the reviewed source for the following generated
 components. Only the ordinary generated files are consumed by product
@@ -52,7 +52,7 @@ directly and never downloads Platform at runtime.
 ## Developer build helper
 
 The `soulsteads-build/` snapshot uses a separate reviewed Platform component
-pin, `cc6410ff3541553e01b439a13b464e6fe24d865a`. It contains only the shared
+pin, `cc6410ff3541`. It contains only the shared
 Bash build contract, Python artifact installer and component manifest. The
 existing runtime Platform Gitlink and bundle remain unchanged. The source
 verifier checks the fixed companion checksum and all three snapshot files.

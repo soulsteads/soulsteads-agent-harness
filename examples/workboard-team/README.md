@@ -121,7 +121,7 @@ Include one evidence entry per child, with the issue key as `reference` and the
 following exact `summary` format, using the actual values from Workboard:
 
 ```text
-submission 00000000-0000-0000-0000-000000000000 sha256 0000000000000000000000000000000000000000000000000000000000000000
+submission 00000000-0000-0000-0000-000000000000 sha256 REPLACE_WITH_ARTIFACT_SHA256
 ```
 
 For each parent review, use its current submission ID and issue revision.

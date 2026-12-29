@@ -6,7 +6,7 @@
 
 Английский README является каноническим источником; при расхождениях обращайтесь к оригиналу. Этот перевод не подразумевает локализацию интерфейса продукта.
 
-<!-- English source: README.md at fb21ebd5fedff4bb2824f17a302a12a426e7bdd8 (blob 973fc01e64c9ba9bc5f31e8041afd6e2d2ce04dc). -->
+<!-- English source: README.md at fb21ebd5fedf (blob 973fc01e64c9). -->
 
 ![Agent Harness — Запускайте сессии, которые можно проверить.](assets/masthead.svg)
 

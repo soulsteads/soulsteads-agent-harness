@@ -6,7 +6,7 @@
 
 O README em inglês é a referência canônica; em caso de divergência, consulte o original. Esta tradução não implica que a interface do produto esteja localizada.
 
-<!-- English source: README.md at fb21ebd5fedff4bb2824f17a302a12a426e7bdd8 (blob 973fc01e64c9ba9bc5f31e8041afd6e2d2ce04dc). -->
+<!-- English source: README.md at fb21ebd5fedf (blob 973fc01e64c9). -->
 
 ![Agent Harness: execute uma sessão que você possa inspecionar.](assets/masthead.svg)
 

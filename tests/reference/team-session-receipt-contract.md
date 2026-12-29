@@ -4,7 +4,7 @@ A managed assistant should retain the identity of an admitted task and its nativ
 
 ## Existing published and source behavior
 
-Source audited at `b3b12b67696069a66247c0c8cb556d9a767a2ad2` and official [Harness v0.3.0](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0) tag commit `83362bfecdc0f75c77616d772f115a5956c30812`. The native source files below and existing delegation tests are byte-identical between these snapshots. The current documentation has been reorganized separately.
+Source audited at `b3b12b676960` and official [Harness v0.3.0](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.3.0) tag commit `83362bfecdc0`. The native source files below and existing delegation tests are byte-identical between these snapshots. The current documentation has been reorganized separately.
 
 | Existing native mechanism | Scope and limits |
 | --- | --- |

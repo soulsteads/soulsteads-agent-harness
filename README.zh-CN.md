@@ -6,7 +6,7 @@
 
 本译文以英文 README 为准；如有差异，请参阅英文原文。产品界面语言支持情况不因本译文而改变。
 
-<!-- English source: README.md at fb21ebd5fedff4bb2824f17a302a12a426e7bdd8 (blob 973fc01e64c9ba9bc5f31e8041afd6e2d2ce04dc). -->
+<!-- English source: README.md at fb21ebd5fedf (blob 973fc01e64c9). -->
 
 ![Agent Harness — 运行可供检查的会话。](assets/masthead.svg)
 

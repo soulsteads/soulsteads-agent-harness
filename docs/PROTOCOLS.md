@@ -387,7 +387,7 @@ schemas for deferred tools.
 
 This narrow opt-in follows the frozen experimental draft
 `io.modelcontextprotocol/files` at commit
-`8a859b8f268926fe4beb84d78565e7cc6f9fa617`; it is not a stable MCP File
+`8a859b8f2689`; it is not a stable MCP File
 Transfer implementation. It is available only on an operator-configured **stdio**
 `[[mcp_servers]]` entry with an explicit table such as:
 

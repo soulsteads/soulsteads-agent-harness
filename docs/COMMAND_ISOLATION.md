@@ -41,10 +41,10 @@ following actual runtime and binary SHA-256 values:
 
 | Installed candidate | Runtime result | Binary SHA-256 |
 | --- | --- | --- |
-| [Linux x86-64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320772) | Landlock ABI 8; owned subprocess cleanup passed | `1b6f9b9d006550527e1b72c2191c52512147366bc0c0defc2e10dcf3be57da98` |
-| [Linux ARM64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320850) | Landlock ABI 8; owned subprocess cleanup passed | `8500b07b73b70664f27e94aeb6192835b3b6b711d6258e078fd10196c91d3da9` |
-| [macOS Intel](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320861) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `f97389fe52c610a0f99cd5958eb34fc72facfbae5141ba73cfe1c68e64d0ca90` |
-| [macOS Apple Silicon](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320460) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `b711187729eb30ff83b32195511ebe1eecfd4a48f5873cc3f75f5b08e63ea9da` |
+| [Linux x86-64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320772) | Landlock ABI 8; owned subprocess cleanup passed | `1b6f9b9d0065…` |
+| [Linux ARM64](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320850) | Landlock ABI 8; owned subprocess cleanup passed | `8500b07b73b7…` |
+| [macOS Intel](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320861) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `f97389fe52c6…` |
+| [macOS Apple Silicon](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50695531837/job/156432320460) | Explicit unavailable Landlock mode refused before provider contact; owned subprocess cleanup passed in the supported unconfined mode | `b711187729eb…` |
 
 The separate [release verification job](https://github.com/soulsteads/soulsteads-agent-harness/actions/runs/50701198256/job/156450252896)
 passed the exact published tag, asset names and hashes. These are
@@ -85,3 +85,5 @@ This fixture does not certify the optional trusted launcher, command jobs,
 external tools, crash recovery, or isolation against untrusted workloads.
 For a host provisioned with delegated IDs, run the separate
 [trusted launcher fixture](../tests/fixtures/trusted_launch.py).
+
+[Full verification digests](../verification-digests.tsv) are indexed by the prefixes shown here.
