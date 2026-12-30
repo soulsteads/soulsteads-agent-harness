@@ -4148,6 +4148,9 @@ mod delete;
 #[path = "acp/controls.rs"]
 mod controls;
 
+#[path = "acp/planning.rs"]
+mod planning;
+
 #[path = "acp/questions.rs"]
 mod questions;
 

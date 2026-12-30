@@ -803,6 +803,9 @@ pub struct AcpConfig {
     /// Trust a local stdio editor to choose a user-invocable skill for one prompt.
     #[serde(default)]
     pub local_skill_picker: bool,
+    /// Start trusted stdio editor attachments in Plan until they explicitly select Build.
+    #[serde(default)]
+    pub planning_mode: bool,
     /// Whether an ACP client may supply MCP servers on `session/new` /
     /// `session/load`. Default `deny`: ACP v1 says agents MUST support stdio MCP
     /// servers, but accepting them lets the client make this process run

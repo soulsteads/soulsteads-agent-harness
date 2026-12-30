@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 mod commands;
 mod controls;
+mod planning;
 mod question;
 mod skill_picker;
 mod steering;
@@ -135,10 +136,11 @@ impl Session {
         workspace: PathBuf,
         client_mcp: Vec<McpServerConfig>,
         fresh_goal: Option<crate::engine::FreshGoalSession>,
+        planning_mode: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
-            selection: Mutex::new(controls::Selection::default()),
+            selection: Mutex::new(controls::Selection::attachment(planning_mode)),
             picker: OnceLock::new(),
             client_mcp,
             active: Mutex::new(None),
@@ -277,6 +279,17 @@ fn inventory_digest(scope: &Sha256, anchor: &str) -> [u8; INVENTORY_DIGEST_BYTES
 /// "the operator must act" (interrupted effect, pinned provider/model/
 /// instructions/grants changed, locked, corrupt) are never auto-resolved.
 pub fn map_harness(e: &HarnessError) -> acp::Error {
+    if let HarnessError::GrantsChanged { session, config } = e {
+        if planning::describes_planning(session, config) {
+            let message = "Planning permissions or inputs changed. Restore the original profile, \
+                           workspace and skills, or review the changes and start a new session.";
+            return rpc(
+                acp::Error::invalid_request(),
+                message,
+                json!({"code": e.code(), "detail": message}),
+            );
+        }
+    }
     let data = json!({"code": e.code(), "detail": e.to_string()});
     match e {
         HarnessError::SessionInvalid(reason)
@@ -1001,6 +1014,7 @@ impl Shared {
         mcp: &[s::McpServer],
         system_prompt: bool,
     ) -> Result<(PathBuf, Vec<McpServerConfig>), acp::Error> {
+        self.check_planning_profile(mcp)?;
         if !additional.is_empty() {
             return Err(invalid_params(
                 "additionalDirectories is not supported; the workspace is bound to cwd within the operator's config",
@@ -1158,7 +1172,7 @@ impl Shared {
         approver: Option<Arc<dyn Approver>>,
         mcp: Option<Arc<crate::mcp::McpHost>>,
     ) -> Result<crate::Engine, acp::Error> {
-        build_engine_with(
+        let mut engine = build_engine_with(
             &self.loaded,
             &self.home,
             sink,
@@ -1169,7 +1183,11 @@ impl Shared {
                 mcp,
             },
         )
-        .map_err(|e| map_harness(&e))
+        .map_err(|e| map_harness(&e))?;
+        if self.loaded.config.acp.planning_mode {
+            planning::pin(&mut engine, &self.loaded.config.acp);
+        }
+        Ok(engine)
     }
 
     fn new_session(&self, req: &s::NewSessionRequest) -> Result<s::NewSessionResponse, acp::Error> {
@@ -1183,7 +1201,15 @@ impl Shared {
         // Reserve the slot (check + insert in one critical section) under a
         // placeholder key, then swap in the real id.
         let placeholder = format!("pending-{}", uuid::Uuid::new_v4());
-        self.reserve(&placeholder, Session::new(ws.clone(), client.clone(), None))?;
+        self.reserve(
+            &placeholder,
+            Session::new(
+                ws.clone(),
+                client.clone(),
+                None,
+                self.loaded.config.acp.planning_mode,
+            ),
+        )?;
         // Serialize creation and claiming so a second connection cannot
         // attach the just-published journal before its creator claims it.
         let mut attachments = self
@@ -1196,7 +1222,7 @@ impl Shared {
                 let (id, goal) = engine
                     .create_acp_session(&ws)
                     .map_err(|e| map_harness(&e))?;
-                let session = Session::new(ws, client, goal);
+                let session = Session::new(ws, client, goal, self.loaded.config.acp.planning_mode);
                 self.attach_picker(&session, &engine);
                 Ok((id, session))
             });
@@ -1358,7 +1384,12 @@ impl Shared {
         }
         let parent = self.sessions.lock().unwrap().get(sid).cloned();
         let engine = self.engine_for(&workspace, &client, Arc::new(NullSink), None, None)?;
-        let child = Session::new(workspace, client, None);
+        let child = Session::new(
+            workspace,
+            client,
+            None,
+            self.loaded.config.acp.planning_mode,
+        );
         let placeholder = format!("pending-{}", uuid::Uuid::new_v4());
         self.reserve(&placeholder, child.clone())?;
         let fork = (|| {
@@ -1374,8 +1405,10 @@ impl Shared {
                     "cannot fork a closing session or one with work in flight",
                 ));
             }
-            if let Some(parent) = &parent {
-                *child.selection.lock().unwrap() = parent.selection.lock().unwrap().clone();
+            if !self.loaded.config.acp.planning_mode {
+                if let Some(parent) = &parent {
+                    *child.selection.lock().unwrap() = parent.selection.lock().unwrap().clone();
+                }
             }
             engine
                 .fork_acp_session(sid, &child.workspace)
@@ -1455,9 +1488,14 @@ impl Shared {
                 ));
             }
         }
-        let session = Session::new(workspace, client_mcp, None);
+        let session = Session::new(
+            workspace,
+            client_mcp,
+            None,
+            self.loaded.config.acp.planning_mode,
+        );
         let reserved = self.reserve(sid, session.clone())?;
-        if !reserved {
+        if !reserved && !self.loaded.config.acp.planning_mode {
             if let Some(attached) = self.sessions.lock().unwrap().get(sid) {
                 *session.selection.lock().unwrap() = attached.selection.lock().unwrap().clone();
             }
@@ -1537,9 +1575,16 @@ impl Shared {
         }
         let new_attachment = owners.insert(sid.clone(), remote.id).is_none();
         *pending = Some(sid.clone());
-        let session = Session::new(workspace, client_mcp, None);
-        if let Some(attached) = sessions.get(&sid) {
-            *session.selection.lock().unwrap() = attached.selection.lock().unwrap().clone();
+        let session = Session::new(
+            workspace,
+            client_mcp,
+            None,
+            self.loaded.config.acp.planning_mode,
+        );
+        if !self.loaded.config.acp.planning_mode {
+            if let Some(attached) = sessions.get(&sid) {
+                *session.selection.lock().unwrap() = attached.selection.lock().unwrap().clone();
+            }
         }
         Ok((
             LoadReservation {
@@ -1741,6 +1786,11 @@ impl Shared {
             let selected = self.take_skill(&session, &sid, cx)?;
             input = self.prompt_input(req, selected)?;
             selection = session.selection.lock().unwrap().clone();
+            if selection.protected_plan() && !matches!(&input, PromptInput::Task(..)) {
+                return Err(invalid_params(
+                    "Only ordinary prompts are available in Plan",
+                ));
+            }
             acp_cancellation = self.remote.as_ref().map(|remote| AcpCancellation {
                 disconnected: remote.wire.cancel.clone(),
                 explicit: remote.wire.start_turn(&sid),

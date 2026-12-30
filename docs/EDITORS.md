@@ -95,6 +95,24 @@ Enter a read-only prompt and press Enter in normal mode to submit it. Later
 messages in that chat continue the same session. Tool calls and results appear
 in the chat. Quit the editor when finished to close its agent connection.
 
+### Plan before editing
+
+For a protected read-only starting mode in a trusted local editor, add
+`planning_mode = true` to the agent's `[acp]` table. Use the `clientCapabilities` line above and open a **new**
+chat. Keep the old config for earlier conversations.
+
+1. In **Plan**, ask the agent to inspect a file and suggest a change.
+   Only configured workspace reads are available.
+2. In insert mode, type `/acp`, complete `/acp_session_options` and choose
+   **Mode** → **Build (configured permissions)**. Ask for the edit. The
+   agent still needs the tool grant and any required approval. Keep
+   CodeCompanion in its default **ask** approval mode for manual review.
+3. Choose **Plan (workspace reads only)** again to review the result.
+   Switching to Plan clears any queued skill. Reopening the session starts
+   in Plan.
+
+See [the protected Plan attachment policy](PROTOCOLS.md#start-every-trusted-editor-attachment-in-plan).
+
 ### Choose a skill for one prompt
 
 Only enable this in an agent config used by a **trusted local editor**.

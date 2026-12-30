@@ -1,5 +1,7 @@
 //! Editor selections are turn-local limits on an operator-configured engine.
-use super::{invalid_params, map_harness, notify, s, skill_picker, Conn, Session, Shared};
+use super::{
+    invalid_params, map_harness, notify, planning, s, skill_picker, Conn, Session, Shared,
+};
 use crate::reasoning::{ReasoningEffort, ReasoningMode, ReasoningPolicy};
 use crate::{tools, Engine};
 use agent_client_protocol as acp;
@@ -51,6 +53,46 @@ pub(super) struct Selection {
     model: Option<String>,
     mode: Mode,
     effort: Option<ReasoningEffort>,
+    // The protected opt-in profile starts read-only on every attachment.
+    // A saved editor preference from a prior attachment must never select Build.
+    protected_build: Option<String>,
+}
+
+impl Selection {
+    pub(super) fn attachment(protected: bool) -> Self {
+        if protected {
+            Self {
+                mode: Mode::Plan,
+                protected_build: Some(uuid::Uuid::new_v4().to_string()),
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(super) fn protected_plan(&self) -> bool {
+        self.protected_build.is_some() && self.mode == Mode::Plan
+    }
+
+    fn mode_id(&self, mode: Mode) -> &str {
+        if mode == Mode::Build {
+            self.protected_build.as_deref().unwrap_or(mode.id())
+        } else {
+            mode.id()
+        }
+    }
+
+    fn mode_name(&self, mode: Mode) -> &'static str {
+        if self.protected_build.is_some() {
+            match mode {
+                Mode::Plan => "Plan (workspace reads only)",
+                Mode::Build => "Build (configured permissions)",
+            }
+        } else {
+            mode.name()
+        }
+    }
 }
 
 fn effort_label(effort: ReasoningEffort) -> (&'static str, &'static str) {
@@ -127,7 +169,9 @@ impl Shared {
     }
 
     pub(super) fn session_modes(&self, session: &Session) -> Option<s::SessionModeState> {
-        self.supports_plan(session).then(|| {
+        // Protected opt-in clients negotiated uncategorized config options.
+        // Do not advertise a generic modes state that may trigger auto defaults.
+        (self.supports_plan(session) && !self.loaded.config.acp.planning_mode).then(|| {
             s::SessionModeState::new(
                 session.selection.lock().unwrap().mode.id(),
                 Mode::ALL
@@ -143,24 +187,40 @@ impl Shared {
     pub(super) fn session_options(&self, session: &Session) -> Option<Vec<s::SessionConfigOption>> {
         let selection = session.selection.lock().unwrap();
         let mut options: Vec<_> = self.model_option(&selection).into_iter().collect();
-        if selection.mode == Mode::Build {
+        let protected = selection.protected_build.is_some();
+        if !protected && selection.mode == Mode::Build {
             options.extend(session.picker.get().map(|picker| picker.option()));
         }
         if self.supports_plan(session) {
+            let order = if protected {
+                [Mode::Plan, Mode::Build]
+            } else {
+                Mode::ALL
+            };
             let mut option = s::SessionConfigOption::select(
                 "mode",
-                "Session mode",
-                selection.mode.id(),
-                Mode::ALL
+                if protected { "Mode" } else { "Session mode" },
+                selection.mode_id(selection.mode).to_owned(),
+                order
                     .into_iter()
                     .map(|mode| {
-                        s::SessionConfigSelectOption::new(mode.id(), mode.name())
-                            .description(mode.description())
+                        s::SessionConfigSelectOption::new(
+                            selection.mode_id(mode).to_owned(),
+                            selection.mode_name(mode),
+                        )
+                        .description(mode.description())
                     })
                     .collect::<Vec<_>>(),
             );
-            option.category = Some(s::SessionConfigOptionCategory::Mode);
+            // A category-based editor preference may select a stored display name.
+            // In the protected profile only an explicit fresh Build ID is valid.
+            if !protected {
+                option.category = Some(s::SessionConfigOptionCategory::Mode);
+            }
             options.push(option);
+        }
+        if protected && selection.mode == Mode::Build {
+            options.extend(session.picker.get().map(|picker| picker.option()));
         }
         options.extend(self.effort_option(&selection));
         (!options.is_empty()).then_some(options)
@@ -201,11 +261,19 @@ impl Shared {
                 "Session mode is unavailable for this profile",
             ));
         }
+        let mut selection = session.selection.lock().unwrap();
         let mode = Mode::ALL
             .into_iter()
-            .find(|mode| mode.id() == value)
-            .ok_or_else(|| invalid_params("Unknown ACP session mode"))?;
-        session.selection.lock().unwrap().mode = mode;
+            .find(|mode| selection.mode_id(*mode) == value)
+            .ok_or_else(|| {
+                invalid_params(if selection.protected_build.is_some() {
+                    "Select a mode from this attachment's current options"
+                } else {
+                    "Unknown ACP session mode"
+                })
+            })?;
+        selection.mode = mode;
+        drop(selection);
         if mode == Mode::Plan {
             if let Some(picker) = session.picker.get() {
                 picker.clear();
@@ -221,6 +289,26 @@ impl Shared {
     ) -> Result<s::SetSessionModeResponse, acp::Error> {
         self.change_selection(&req.session_id, |session| {
             self.change_mode(session, &req.mode_id.0)?;
+            if self.loaded.config.acp.planning_mode {
+                notify(
+                    cx,
+                    None,
+                    s::SessionNotification::new(
+                        req.session_id.clone(),
+                        self.command_update_for(session),
+                    ),
+                )?;
+                notify(
+                    cx,
+                    None,
+                    s::SessionNotification::new(
+                        req.session_id.clone(),
+                        s::SessionUpdate::CurrentModeUpdate(s::CurrentModeUpdate::new(
+                            req.mode_id.clone(),
+                        )),
+                    ),
+                )?;
+            }
             notify(
                 cx,
                 self.remote.as_ref().map(|remote| remote.wire.as_ref()),
@@ -275,7 +363,19 @@ impl Shared {
                         )
                     };
                 }
-                ("mode", Some(value)) => self.change_mode(session, value)?,
+                ("mode", Some(value)) => {
+                    self.change_mode(session, value)?;
+                    if self.loaded.config.acp.planning_mode {
+                        notify(
+                            cx,
+                            None,
+                            s::SessionNotification::new(
+                                req.session_id.clone(),
+                                self.command_update_for(session),
+                            ),
+                        )?;
+                    }
+                }
                 (skill_picker::ID, _) if session.selection.lock().unwrap().mode == Mode::Build => {
                     let picker = session
                         .picker
@@ -320,7 +420,9 @@ impl Shared {
                 crate::provider::from_config(&provider, self.loaded.config.memory.is_some())
                     .map_err(|e| map_harness(&e))?;
         }
-        if selection.mode == Mode::Plan {
+        if selection.protected_plan() {
+            planning::restrict(engine)?;
+        } else if selection.mode == Mode::Plan {
             // Preserve the durable identity and approval floors. The working
             // tool schema and execution checks both use this filtered authority.
             engine.policy.granted_tools.retain(|name| {

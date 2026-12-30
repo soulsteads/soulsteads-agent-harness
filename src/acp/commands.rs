@@ -60,15 +60,28 @@ impl Shared {
         s::SessionUpdate::AvailableCommandsUpdate(s::AvailableCommandsUpdate::new(commands))
     }
 
+    pub(super) fn command_update_for(&self, session: &Session) -> s::SessionUpdate {
+        if session.selection.lock().unwrap().protected_plan() {
+            s::SessionUpdate::AvailableCommandsUpdate(s::AvailableCommandsUpdate::new(vec![]))
+        } else {
+            self.command_update()
+        }
+    }
+
     pub(super) fn advertise_commands(
         &self,
         cx: &Conn,
         sid: s::SessionId,
     ) -> Result<(), acp::Error> {
+        let session = self.sessions.lock().unwrap().get(sid.0.as_ref()).cloned();
+        let update = session.as_ref().map_or_else(
+            || self.command_update(),
+            |session| self.command_update_for(session),
+        );
         notify(
             cx,
             self.remote.as_ref().map(|remote| remote.wire.as_ref()),
-            s::SessionNotification::new(sid, self.command_update()),
+            s::SessionNotification::new(sid, update),
         )
     }
 

@@ -195,6 +195,36 @@ subsequent turns. Profile default restores the configured fixed or adaptive
 behavior. Selecting a different model clears the override. An alternate
 model receives no typed reasoning setting from the first model's profile.
 
+### Start every trusted editor attachment in Plan
+
+For a stricter read-only starting policy, set `[acp] planning_mode = true`
+for a **trusted local stdio editor** and start a new session. This option is
+off by default; ordinary mode selection described above is unchanged. The
+first ACP v1 initialize must include `"clientCapabilities": {"session": {"configOptions": {}}}`.
+Unsupported connections cannot attach. See [Neovim setup](EDITORS.md#plan-before-editing).
+
+- New, loaded, resumed and forked attachments always begin in **Plan**.
+  Only already granted `read_file`, `list_dir` and `search_files` with their
+  configured approvals are offered or executable. Plan hides the local skill
+  catalog, clears the one-prompt picker and refuses slash commands. Operator
+  instructions, prior history and attachments remain available to the model;
+  provider requests and private journal storage continue normally.
+- **Build** restores the existing configured tools and approval rules for this
+  attachment only. Select it explicitly with the fresh value in the current
+  `mode` config options, via `session/set_config_option` or `session/set_mode`.
+  The selector has no category so a saved editor default cannot select Build.
+  Model or reasoning changes and cancellation preserve the current mode.
+  Use a read-only profile if even the trusted editor must never authorize edits.
+- Protected planning profiles refuse MCP servers, plugins, goals, enabled
+  delegation and enabled `before_stop` checks. Keep the original profile on
+  reconnect: it pins the planning requirement, configured approval rules and
+  relevant editor permissions alongside the original tool grants. Changed
+  profile inputs require restoring the original profile or starting a new
+  session after review. Ordinary CLI resume also refuses that protected session;
+  the existing explicit operator recovery that replaces recorded grants is a
+  separate permission-changing operation. This is a workspace/tool restriction,
+  not a replacement for ordinary session metadata or lifecycle controls.
+
 ### Choose a local skill for one prompt
 
 The [editor picker](EDITORS.md#choose-a-skill-for-one-prompt) is off by
