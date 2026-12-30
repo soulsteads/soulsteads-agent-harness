@@ -86,9 +86,13 @@ agent library for the latest report and pending approvals.
   `request_timeout_secs` controls how long Skillstore waits for a registry
   request, defaulting to 10 seconds (1–60). For a busy registry, increase
   the request timeout and leave enough time for several calls in one pass.
-  Harness always stops the helper when the overall timeout expires.
+  On timeout or runtime cancellation, Harness stops the direct helper and
+  waits up to two additional seconds to confirm it has exited. It reports an
+  incomplete pass if that cannot be confirmed. Harness does not supervise
+  separately launched descendants; use a trusted CLI that manages them.
   Setting `skills.approval = "deny"` disables sync. Use a separate ordinary
-  profile for sync outside trusted launch and goal runs.
+  profile for sync outside trusted launch, goal runs, and protected ACP Plan
+  profiles (`acp.planning_mode = true`), where sync configuration is refused.
 
 Treat the CLI like any executable running as your user. Use an absolute
 path to a trusted installation. Keep the executable, token, configuration,

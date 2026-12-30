@@ -115,6 +115,11 @@ impl Settings {
         {
             return Err(problem("agent.id must start with a letter or digit"));
         }
+        if config.acp.planning_mode {
+            return Err(problem(
+                "acp.planning_mode is incompatible with skill sync; use a separate ordinary profile",
+            ));
+        }
         if config.trusted_launch.is_some() || config.goal.is_some() {
             return Err(problem(
                 "use a separate ordinary profile for sync outside trusted launch or goal runs",
@@ -313,10 +318,14 @@ impl Settings {
                 cmd.env(key, value);
             }
         }
+        // Preserve the no-launch behavior of an already cancelled operator run.
+        if cancel.is_cancelled() {
+            return Err(problem("cancelled"));
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| problem("could not start the Skillstore CLI"))?;
         let work = async {
-            let mut child = cmd
-                .spawn()
-                .map_err(|_| problem("could not start the Skillstore CLI"))?;
             let mut input = child.stdin.take().unwrap();
             let mut output = child.stdout.take().unwrap().take(MAX_REPLY + 1);
             let mut bytes = Vec::new();
@@ -361,12 +370,25 @@ impl Settings {
             report["skipped"] = json!(result["skipped"].as_u64().ok_or_else(invalid)?);
             Ok(report)
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(problem("cancelled")),
             result = tokio::time::timeout(Duration::from_secs(self.timeout_secs), work) =>
-                result.map_err(|_| problem("Skillstore CLI timed out"))?,
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(problem("Skillstore CLI timed out")),
+                },
+        };
+        // The pipe future is gone, but this invocation still owns its direct
+        // child. Confirm termination before returning, with a short separate
+        // cleanup bound. kill_on_drop remains a fallback on task drop.
+        if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+            let settled = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+            if !matches!(settled, Ok(Ok(()))) && !matches!(child.try_wait(), Ok(Some(_))) {
+                return Err(problem("could not confirm the Skillstore CLI stopped"));
+            }
         }
+        result
     }
 }
 

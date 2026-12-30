@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     process::Output,
+    time::Duration,
 };
 
 struct Fixture {
@@ -259,6 +260,45 @@ async fn registry_timeout_is_separate_from_the_whole_pass() {
 }
 
 #[tokio::test]
+async fn protected_plan_refuses_sync_before_any_helper_effect() {
+    let mut f = Fixture::new("http://127.0.0.1:8765/v1");
+    f.config.push_str("[acp]\nplanning_mode = true\n");
+    for args in [&["acp"][..], &["skill-sync", "--check"], &["skill-sync"]] {
+        let result = f.run(args).await;
+        assert_eq!(f.calls(), 0, "protected ACP Plan must not launch sync");
+        assert!(
+            !result.status.success(),
+            "{args:?} accepted protected Plan with skill sync"
+        );
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            diagnostic.contains("planning_mode"),
+            "missing protected Plan diagnostic"
+        );
+    }
+    assert!(!f.dir.join("agent/skills").exists());
+    assert!(!f.dir.join("agent/skillstore-sync").exists());
+}
+
+fn assert_direct_child_settled(f: &Fixture) {
+    let pid = fs::read_to_string(f.dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    // Signal 0 only queries the disposable fixture's own process identity.
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    );
+}
+
+#[tokio::test]
 async fn timeout_drops_child() {
     let mut f = Fixture::new("http://127.0.0.1:8765/v1");
     f.config.push_str("timeout_secs = 1\n");
@@ -267,6 +307,41 @@ async fn timeout_drops_child() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("timed out"));
     assert_eq!(f.calls(), 1);
+    assert_direct_child_settled(&f);
+}
+
+#[tokio::test]
+async fn runtime_cancel_settles_the_direct_helper_and_precancel_never_launches() {
+    use soulsteads_harness::{config::Config, skill_sync};
+    use tokio_util::sync::CancellationToken;
+    let f = Fixture::new("http://127.0.0.1:8765/v1");
+    f.helper("echo $$ > \"$base/pid\"; exec sleep 30");
+    let path = f.dir.join("agent.toml");
+    fs::write(&path, &f.config).unwrap();
+    let loaded = Config::load(&path).unwrap();
+
+    let already_cancelled = CancellationToken::new();
+    already_cancelled.cancel();
+    assert!(skill_sync::on_start(&loaded, &already_cancelled)
+        .await
+        .is_err());
+    assert_eq!(f.calls(), 0);
+
+    let cancel = CancellationToken::new();
+    let (result, ()) = tokio::join!(skill_sync::on_start(&loaded, &cancel), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pid = f.dir.join("pid");
+            while !fs::read_to_string(&pid).is_ok_and(|s| s.trim().parse::<i32>().is_ok()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disposable helper did not start");
+        cancel.cancel();
+    });
+    assert!(result.is_err());
+    assert_eq!(f.calls(), 1);
+    assert_direct_child_settled(&f);
 }
 
 #[tokio::test]
