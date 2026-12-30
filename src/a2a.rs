@@ -6,7 +6,7 @@
 //! model are in `docs/PROTOCOLS.md` and the README.
 //!
 //! Not implemented: push notifications, the HTTP+JSON/REST and
-//! gRPC bindings, the authenticated extended card, TLS, non-loopback binds.
+//! gRPC bindings, the authenticated extended card.
 
 // `RpcErr` carries a whole protocol error (code, reason, metadata) and is only
 // ever built on a failure path of a request handler; boxing it would add
@@ -257,11 +257,9 @@ fn version_ok(headers: &HeaderMap, query: Option<&str>) -> bool {
 }
 
 /// DNS-rebinding defence in depth (the bearer token is the actual control):
-/// the `Host` header must name a loopback address consistent with the bound
-/// listener: `localhost` or the bound IP literal (`[::1]` bracketed), with the
-/// bound port (a missing port counts as 80). Anything else, or no Host at all,
-/// is refused before authentication, body reads or any other work.
-fn host_allowed(addr: SocketAddr, headers: &HeaderMap) -> bool {
+/// Require the advertised authority, allowing localhost on loopback.
+fn host_allowed(st: &State, headers: &HeaderMap) -> bool {
+    let addr = st.addr;
     // Exactly one Host header (a duplicate is refused, whatever the values).
     let mut all = headers.get_all(header::HOST).iter();
     let (Some(h), None) = (all.next(), all.next()) else {
@@ -292,27 +290,31 @@ fn host_allowed(addr: SocketAddr, headers: &HeaderMap) -> bool {
     };
     let port_ok = match port {
         Some(p) => p == addr.port().to_string(),
-        None => addr.port() == 80,
+        None => addr.port() == if st.cfg.tls_cert.is_some() { 443 } else { 80 },
     };
+    if let Some(public) = &st.cfg.public_host {
+        return port_ok && public.eq_ignore_ascii_case(&name);
+    }
     let bound = match addr.ip() {
         std::net::IpAddr::V4(ip) => ip.to_string(),
         std::net::IpAddr::V6(ip) => format!("[{ip}]"),
     };
-    port_ok && (name.eq_ignore_ascii_case("localhost") || name == bound)
+    port_ok
+        && ((addr.ip().is_loopback() && name.eq_ignore_ascii_case("localhost")) || name == bound)
 }
 
 fn host_refused() -> Response {
     rerr(
         E_SERVER,
         "HOST_NOT_ALLOWED",
-        "the Host header must be localhost or the loopback address this server is bound to",
+        "the Host header must match the listener authority",
     )
     .http(400)
     .response(&Value::Null)
 }
 
 async fn not_found(AxState(st): AxState<Arc<State>>, headers: HeaderMap) -> Response {
-    if !host_allowed(st.addr, &headers) {
+    if !host_allowed(&st, &headers) {
         return host_refused();
     }
     Response::builder()
@@ -322,7 +324,7 @@ async fn not_found(AxState(st): AxState<Arc<State>>, headers: HeaderMap) -> Resp
 }
 
 async fn method_not_allowed(AxState(st): AxState<Arc<State>>, headers: HeaderMap) -> Response {
-    if !host_allowed(st.addr, &headers) {
+    if !host_allowed(&st, &headers) {
         return host_refused();
     }
     Response::builder()
@@ -333,7 +335,7 @@ async fn method_not_allowed(AxState(st): AxState<Arc<State>>, headers: HeaderMap
 
 async fn rpc(AxState(st): AxState<Arc<State>>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
-    if !host_allowed(st.addr, &parts.headers) {
+    if !host_allowed(&st, &parts.headers) {
         return host_refused();
     }
     // 1. authentication, before the body is even read: no engine work, and no
@@ -1930,12 +1932,17 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
 }
 
 pub struct A2aServer {
+    origin: String,
     addr: SocketAddr,
     root: CancellationToken,
     join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl A2aServer {
+    pub fn card_url(&self) -> String {
+        format!("{}/.well-known/agent-card.json", self.origin)
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
@@ -1960,8 +1967,8 @@ fn clean_line(s: &str, max: usize) -> String {
 }
 
 /// The public agent card, generated from the real configuration. It carries no
-/// secrets, no filesystem paths and no hostnames other than the bound address.
-fn build_card(loaded: &Loaded, addr: SocketAddr, skills: &[(String, String)]) -> Value {
+/// secrets, no filesystem paths and no hostnames other than the advertised address.
+fn build_card(loaded: &Loaded, origin: &str, skills: &[(String, String)]) -> Value {
     let a = &loaded.config.a2a;
     let mut sk = vec![json!({
         "id": "run-task",
@@ -1985,7 +1992,7 @@ fn build_card(loaded: &Loaded, addr: SocketAddr, skills: &[(String, String)]) ->
         "name": loaded.config.agent.id,
         "description": a.description.clone().map(|d| clean_line(&d, 512)).unwrap_or_else(|| "Soulsteads native harness agent: runs text tasks under operator-configured model, tool and approval policy.".into()),
         "supportedInterfaces": [{
-            "url": format!("http://{addr}/a2a"),
+            "url": format!("{origin}/a2a"),
             "protocolBinding": "JSONRPC",
             "protocolVersion": PROTOCOL_VERSION,
         }],
@@ -2003,7 +2010,7 @@ fn build_card(loaded: &Loaded, addr: SocketAddr, skills: &[(String, String)]) ->
 }
 
 async fn card(AxState(st): AxState<Arc<State>>, headers: HeaderMap) -> Response {
-    if !host_allowed(st.addr, &headers) {
+    if !host_allowed(&st, &headers) {
         return host_refused();
     }
     Response::builder()
@@ -2015,12 +2022,79 @@ async fn card(AxState(st): AxState<Arc<State>>, headers: HeaderMap) -> Response 
         .unwrap()
 }
 
+/// Keep slow handshakes out of the accept loop and bound open connections.
+async fn serve_tls(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    app: Router,
+    stop: CancellationToken,
+) {
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((socket, _)) = accepted else { break };
+        if connections.len() >= 128 {
+            continue;
+        }
+        let (tls, app, stop) = (tls.clone(), app.clone(), stop.clone());
+        connections.spawn(async move {
+            let Ok(Ok(stream)) = tokio::time::timeout(DEADLINE, tls.accept(socket)).await else {
+                return;
+            };
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(DEADLINE)
+                .max_headers(64)
+                .max_buf_size(32 * 1024)
+                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = stop.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(DEADLINE, conn).await;
+                }
+                _ = &mut conn => {}
+            }
+        });
+    }
+    drop(listener);
+    stop.cancel();
+    while connections.join_next().await.is_some() {}
+}
+
 pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessError> {
     let cfg = loaded.config.a2a.clone();
     if !cfg.enabled {
         return Err(HarnessError::A2aDisabled);
     }
     let bind = cfg.bind_addr()?;
+    let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => {
+            let workspace = loaded
+                .config
+                .grants
+                .workspace
+                .as_ref()
+                .map(|p| p.canonicalize())
+                .transpose()?;
+            Some(crate::tls::acceptor(
+                workspace.as_deref(),
+                &loaded.config_dir.join(cert),
+                &loaded.config_dir.join(key),
+                false,
+            )?)
+        }
+        _ => None,
+    };
     // Fail closed before binding: engine must build (model, endpoint, grants).
     let mut engine = build_engine(&loaded, &home, Arc::new(NullSink))?;
     let var = cfg.token_env.clone().unwrap_or_default();
@@ -2046,7 +2120,13 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         .await
         .map_err(|e| HarnessError::Io(format!("a2a bind {bind}: {e}")))?;
     let addr = listener.local_addr()?;
-    let card_json = build_card(&loaded, addr, &skills).to_string();
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let authority = cfg.public_host.as_ref().map_or_else(
+        || addr.to_string(),
+        |host| format!("{host}:{}", addr.port()),
+    );
+    let origin = format!("{scheme}://{authority}");
+    let card_json = build_card(&loaded, &origin, &skills).to_string();
     let card_etag: String = Sha256::digest(card_json.as_bytes())
         .iter()
         .take(8)
@@ -2098,12 +2178,17 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         .with_state(st.clone());
     let r2 = root.clone();
     let join = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { r2.cancelled().await })
-            .await;
+        if let Some(tls) = tls {
+            serve_tls(listener, tls, app, r2).await;
+        } else {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { r2.cancelled().await })
+                .await;
+        }
     });
     let _ = (HeaderMap::new(), st.root.is_cancelled());
     Ok(A2aServer {
+        origin,
         addr,
         root,
         join: Mutex::new(Some(join)),

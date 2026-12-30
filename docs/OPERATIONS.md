@@ -15,7 +15,7 @@ the selected configuration, workspace, session and tool authority explicit.
 | Leave one task running and respond to approval requests later | [Background tasks](BACKGROUND.md) |
 | Understand checkpointing, model limits and usage | [Context, checkpoints and usage](#context-checkpoints-and-usage) |
 | Review model usage and tool outcomes across sessions | [Review local usage statistics](#review-local-usage-statistics) |
-| Connect an authenticated ACP client | [Serve ACP over WebSocket](#serve-acp-over-websocket) |
+| Connect an authenticated ACP client | [Serve ACP over WebSocket or HTTP](#serve-acp-over-websocket) |
 | Inspect a goal without starting work | [Inspect a durable goal](#inspect-a-durable-goal) |
 | Watch recorded status or an approval wait | [Reconnect to one run's recorded status](#reconnect-to-one-runs-recorded-status) · [Observe approval waits without taking control](#observe-approval-waits-without-taking-control) |
 | Cancel an interactive turn | [Stop an interactive turn](#stop-an-interactive-turn) |
@@ -942,13 +942,16 @@ soulsteads-harness --config acp-agent.toml --home "$PWD/acp-private/state" \
   acp --listen 127.0.0.1:7413 --token-file "$PWD/acp-private/bearer"
 ```
 
-Connect a native ACP WebSocket client to `ws://127.0.0.1:7413/acp` with the
-bearer from that file. The client should use the output of
-`realpath /absolute/path/to/project` as its session `cwd`. For a remote
+The listener prints two URLs on stderr. Connect a native ACP client to
+`ws://127.0.0.1:7413/acp` for WebSocket or `http://127.0.0.1:7413/acp` for
+[Streamable HTTP](PROTOCOLS.md#acp-over-streamable-http) with HTTP/2 prior
+knowledge. Use the bearer from that file for either transport. Set the
+client’s session `cwd` to the output of
+`realpath /absolute/path/to/project`. For a remote
 connection, provide a TLS certificate chain and its private key with
 `--tls-cert` and `--tls-key`, and set `--listen` to the operator-selected
-interface. Connect via `wss://HOST:7413/acp` using a hostname or IP in the
-server certificate and a CA trusted by the client.
+interface. Connect via `wss://HOST:7413/acp` or `https://HOST:7413/acp`
+using a hostname or IP in the server certificate and a CA trusted by the client.
 
 Use a private state directory dedicated to this listener's trust boundary.
 The config, token, private key and state must be outside the workspace. The
@@ -961,7 +964,7 @@ a different trust boundary.
 
 Workspace filesystem tools and explicitly configured operator MCP tools use
 their ordinary grants and approval policies. A read-only config such as the
-example can run with stdio or WebSocket. The listener refuses foreground
+example can run on all three ACP transports. The listener refuses foreground
 `run_command`, background command jobs, delegation and `[trusted_launch]`
 profiles at startup. The [trusted launch](#trusted-linux-command-launch)
 profile remains available through CLI run and session inspection.

@@ -168,7 +168,8 @@ Configure your client to launch
 `soulsteads-harness --config agent.toml --home STATE_DIR acp`.
 The default transport is ACP v1 stdio. Standard output carries protocol frames.
 [A Neovim example](EDITORS.md) shows the adapter configuration. The Harness
-also offers an explicit [ACP WebSocket listener](#acp-over-websocket).
+also offers a listener for [WebSocket](#acp-over-websocket) and
+[Streamable HTTP](#acp-over-streamable-http).
 
 ### Choose an editor mode or reasoning effort
 
@@ -239,7 +240,7 @@ manual skill. It may see eligible names hidden from model discovery.
 - The picker requires effective `allow` for `skill_activate` and at least
   one admitted, user-invocable local package. It lists up to 512 such
   names in discovery order. It is unavailable for goal configurations,
-  WebSocket connections and custom SDK transports.
+  remote ACP connections and custom SDK transports.
 - Use `session/set_config_option` with the session ID, `configId`
   `local-skill-once` and an opaque `value` from the advertised select.
   Send `none` or an empty string to clear it. A rejected skill ID clears a
@@ -302,7 +303,7 @@ not attach contents. Images have [separate requirements](#chat-completions-defau
 | `session/list` | Read-only inventory in session ID order, 50 entries per page. Continue with `nextCursor` in the same agent, canonical home and canonical cwd filter. Unreadable, corrupt, torn or live-writer journals are omitted. Inventory neither repairs state nor claims that a session will load. |
 | `session/load` | Attach and replay historical updates. |
 | `session/resume` | Attach with the same admission and slots, without historical updates. |
-| `session/fork` (unstable) | Attach a new child session with the source's admitted history and exact workspace, model identity and grants. Forks require a clean source and a free slot. On WebSocket the source must already belong to that connection. |
+| `session/fork` (unstable) | Attach a new child session with the source's admitted history and exact workspace, model identity and grants. Forks require a clean source and a free slot. On remote ACP the source must already belong to that connection. |
 | `session/set_config_option` and `session/set_mode` | Change advertised editor controls between turns. Plan narrows the tools available in the current turn. |
 | `session/set_title` (unstable) | Save a plain single-line title of up to 240 bytes for an attached idle session. The title appears in `session/list` and the terminal session picker. |
 | `session/close` | Cancel and settle an active turn on this connection, then detach and release its slot. The saved journal remains available for an explicit load or resume. |
@@ -330,7 +331,7 @@ journal, so older journal readers can still open the conversation.
 Check `agentCapabilities.sessionCapabilities.delete` before offering removal.
 Call `session/delete` on the attachment before closing it. A closed session
 must first be attached again. A busy, locked or unresolved session stays in
-place. WebSocket, custom transports and configured goals omit this capability.
+place. Remote ACP, custom transports and configured goals omit this capability.
 Archiving preserves the files and permits explicit load or resume by ID under
 the original admission rules. It does not erase stored data.
 
@@ -383,26 +384,57 @@ listener caps concurrent connections, outstanding requests and queued output.
 
 Send the exact canonical directory configured in `grants.workspace` as
 `cwd` in session requests. An omitted `session/list` filter still uses that
-directory. Send an empty `mcpServers` list. One live socket can attach a
-given session at a time. On disconnect, Harness cancels the owned turn and
+directory. Send an empty `mcpServers` list. One live connection can attach a
+given session at a time across both remote transports. On disconnect, Harness cancels the owned turn and
 drains local cleanup before releasing the attachment. Reconnect, initialize
 again and explicitly send `session/load` to see journal updates, or
 `session/resume` to attach without history. Start a fresh prompt only as a
-deliberate action. A disconnected socket's pending callbacks, requests and
+deliberate action. A disconnected client's pending callbacks, requests and
 updates have no delivery replay. Check the journal and any external effects
 before deciding whether to continue. An interrupted Workboard goal can only
 continue through explicit `/retry`. An accepted `session/cancel` or
 permission cancellation stays in force after reconnect. See
 [listener setup](OPERATIONS.md#serve-acp-over-websocket).
 
-This is an ACP v1 custom transport aligned with the WebSocket portion of the
-[remote transport proposal](https://agentclientprotocol.com/rfds/streamable-http-websocket-transport).
-The published [ACP v1 transport spec](https://agentclientprotocol.com/protocol/v1/transports)
-defines stdio. For URL mode, use a native WebSocket client that can attach the
-authorization header and send ACP v1. The browser WebSocket API, stdio-only
-editors and the current Messaging ACP subprocess adapter have no direct
-listener support. Streamable HTTP and SSE are outside this listener's wire
-contract.
+### ACP over Streamable HTTP
+
+Both remote transports follow the ACP v1
+[remote transport proposal](https://agentclientprotocol.com/rfds/streamable-http-websocket-transport),
+which is still a draft. The [published transport spec](https://agentclientprotocol.com/protocol/v1/transports)
+defines stdio. Use a native client capable of sending the bearer header.
+Stdio-only editors can keep using `acp` without `--listen`.
+
+Use the [same listener](OPERATIONS.md#serve-acp-over-websocket) and path
+`/acp`. Negotiate HTTP/2 via TLS ALPN, or use HTTP/2 prior knowledge on
+plaintext loopback. HTTP/1.1 is reserved for WebSocket upgrades. Send one
+`Authorization: Bearer TOKEN` header on **every** request. Omit Origin and
+query strings. The WebSocket message size, ID and workspace rules apply.
+
+1. POST one JSON-RPC object with `Content-Type: application/json` and no
+   routing headers. For example, send
+   `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`.
+   The inline HTTP 200 response includes `result.connectionId`. Copy its
+   `Acp-Connection-Id` response header onto every following request.
+2. Within ten seconds open a GET with `Accept: text/event-stream` and keep
+   it open. POST `session/new` with the canonical workspace and empty
+   `mcpServers`. Accepted POSTs after initialization return HTTP 202. Read
+   the JSON-RPC response from the connection event stream.
+3. Open another GET with both headers and `Acp-Session-Id` set to the
+   returned session ID. Include that session header on all related POSTs,
+   including `session/prompt`, `session/cancel` and permission replies.
+   Each SSE data event contains one JSON-RPC object. Read updates, permission
+   requests and prompt results on this session stream. Keep reading the
+   connection stream too. When a turn is cancelled, the SDK can withdraw
+   a pending permission there with `$/cancel_request` and its request ID.
+4. To reload history, open the session stream for the saved ID **before**
+   posting `session/load` with that ID in both the header and parameters.
+   Replay arrives on the session stream and the final response arrives on
+   the connection stream.
+5. `session/close` ends one session stream after its reply. DELETE with
+   the connection header alone returns 202 and ends the whole connection.
+   Dropping a live stream also cancels the connection and its active turns.
+   Follow the [reconnect procedure](#reconnect-to-an-existing-session)
+   after an interruption. There is no SSE event replay by event ID.
 
 ### Inspect usage and compact a session
 
@@ -436,7 +468,7 @@ Harness announces `retry` via `session/update` with
 `session/new`, `session/load` or `session/resume` when foreground Workboard
 review is configured. The announcement describes what the backend supports.
 Eligibility is checked at invocation time against the session journal and
-the current Workboard state. Losing a WebSocket while a goal waits for
+the current Workboard state. Losing a remote connection while a goal waits for
 review stops its local turn. When an exact receipt is already recorded and
 effects are known, reconnect and use this command to reattach to the same
 goal under its original deadline and cumulative allowance.
@@ -457,7 +489,7 @@ On a trusted local stdio connection, enable `[acp] operator_questions = true`
 and add `ask_operator` to `grants.tools`. Keep the session workspace separate
 from the profile and Harness home. The tool is available in ordinary Plan and
 Build turns, including after resume with the same grants. Goal profiles,
-WebSocket, and custom transports omit the tool.
+remote ACP, and custom transports omit the tool.
 
 The first ACP v1 `initialize` request must advertise
 `clientCapabilities.elicitation.form = {}`. Harness acknowledges support in
@@ -756,7 +788,8 @@ about a synthetic PR. Review the example paths and replace its endpoint
 and model placeholders before use.
 
 Grant `a2a_send` and configure a named peer under `[a2a_peers.NAME]` with a
-literal loopback address and a bearer `token_env` reference. A send needs
+literal loopback `address` or [HTTPS URL](#a2a-over-https) and a bearer
+`token_env` reference. A send needs
 operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
 It does not inherit the coordinator's conversation or tools. A successful
 response contains a task ID, a peer-reported state, a peer-context hash for
@@ -908,14 +941,57 @@ resubmit the message. The task continues under its existing run deadline.
 For an immediate successful admission receipt, set `returnImmediately: true`.
 
 The A2A v1 JSON-RPC server is off by default. It needs
-`[a2a] enabled = true`, a loopback bind and an explicit `token_env`
+`[a2a] enabled = true`, a bind address and an explicit `token_env`
 holding a bearer of at least 32 visible ASCII characters. Run `a2a serve`
-with that config. The Agent Card is public on the loopback listener.
+with that config. The Agent Card is public to anyone who can reach the listener.
 Task requests require the bearer. This is a text-only subset with bounded
 send, task read/list, subscription and cancellation. A task is one run in
 a server-owned context. Lost working runs can be reported as failed after
-restart. They do not resume automatically. TLS, public listening, push
-notifications, extended cards and other protocol bindings are unsupported.
+restart. They do not resume automatically. Push notifications, extended
+cards and other protocol bindings are unsupported.
+
+#### A2A over HTTPS
+
+Plain HTTP stays on loopback. To receive tasks over a private network,
+add this table to the receiving agent's config. Replace the example address,
+hostname and certificate paths. Restrict network access to trusted peers.
+Every token holder acts as the same operator.
+
+```toml
+[a2a]
+enabled = true
+bind = "192.0.2.10:8470"
+public_host = "reviewer.example.org"
+tls_cert = "tls/chain.pem"
+tls_key = "tls/key.pem"
+token_env = "REVIEWER_A2A_TOKEN"
+```
+
+The certificate must cover the advertised host. Set `public_host` for
+a wildcard bind or to advertise a DNS name. Otherwise the bound IP is used.
+Supply just the hostname or IP without a port. The listener checks Host
+against that name and the bound port. Both PEM paths resolve relative to
+the config file and must stay outside the workspace. The private key must
+be owned by the listener account, mode 0400 or 0600, with one link.
+
+Set the same high-entropy bearer in each process's named environment
+variable. Start the receiver with `soulsteads-harness --config reviewer.toml a2a serve`.
+The startup record links to `https://reviewer.example.org:8470/.well-known/agent-card.json`.
+Check that its first supported interface has the following URL, then
+configure the sending agent with its own grants and this peer entry.
+
+```toml
+[a2a_peers.reviewer]
+url = "https://reviewer.example.org:8470/a2a"
+token_env = "REVIEWER_A2A_TOKEN"
+```
+
+Choose exactly one of `address` and `url`. HTTPS verifies the server name
+and certificate chain. To use a private CA, set `ca_pem` to a multiline
+PEM certificate bundle in the peer table (up to 256 KiB). This replaces
+the default roots for that peer. Keep the key on the receiver. Requests
+bypass proxies and disable redirects and automatic retries. Changing the
+URL or CA changes the peer identity used to check saved task receipts.
 
 #### Workboard-backed delivery
 

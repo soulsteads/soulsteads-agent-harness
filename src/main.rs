@@ -593,12 +593,12 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
-    /// Serve ACP over stdio, or opt in to the WebSocket listener.
+    /// Serve ACP over stdio, or WebSocket and Streamable HTTP on /acp.
     Acp {
-        /// Bind an ACP WebSocket listener. Requires an explicit --home and --token-file.
+        /// Bind an ACP WebSocket and HTTP listener. Requires an explicit --home and --token-file.
         #[arg(long, requires = "token_file")]
         listen: Option<std::net::SocketAddr>,
-        /// Owner-only file containing the WebSocket bearer token.
+        /// Owner-only file containing the remote ACP bearer token.
         #[arg(long, requires = "listen")]
         token_file: Option<PathBuf>,
         /// PEM certificate chain. Required on non-loopback listeners.
@@ -611,7 +611,7 @@ enum Cmd {
     /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
     /// Requires the opt-in adapter described in docs/EDITORS.md.
     Neovim,
-    /// Serve an A2A agent or read a known task from a configured loopback peer.
+    /// Serve an A2A agent or read a known task from a configured peer.
     A2a {
         #[command(subcommand)]
         cmd: A2aCmd,
@@ -929,7 +929,7 @@ struct Selection {
 
 #[derive(Subcommand)]
 enum A2aCmd {
-    /// Start the A2A listener (loopback only) and serve until SIGINT/SIGTERM.
+    /// Start the A2A listener (TLS required off loopback) and serve until SIGINT/SIGTERM.
     /// Prints one JSON line `{"type":"a2a_listening",...}` on stdout when ready.
     Serve,
     /// Work on a fork during an approved A2A review, then continue the original
@@ -2149,7 +2149,7 @@ async fn main() -> ExitCode {
             let result = match (listen, token_file) {
                 (None, None) => soulsteads_harness::acp::serve_stdio(loaded, home).await,
                 (Some(bind), Some(token_file)) if cli.home.is_some() => {
-                    soulsteads_harness::acp::serve_websocket(
+                    soulsteads_harness::acp::serve_remote(
                         loaded,
                         home,
                         bind,
@@ -2319,7 +2319,7 @@ async fn main() -> ExitCode {
             println!(
                 "{}",
                 json!({"type": "a2a_listening", "addr": addr.to_string(),
-                       "card": format!("http://{addr}/.well-known/agent-card.json"),
+                       "card": server.card_url(),
                        "binding": "JSONRPC", "protocol_version": soulsteads_harness::a2a::PROTOCOL_VERSION})
             );
             let mut term =
@@ -3288,7 +3288,7 @@ async fn main() -> ExitCode {
                 "limits": {"max_turns": e.policy.limits.max_turns, "max_tool_calls": e.policy.limits.max_tool_calls, "deadline_secs": e.policy.limits.deadline_secs},
                 "approval": e.policy.approval.iter().map(|(k, v)| (k.clone(), v.as_str())).collect::<std::collections::BTreeMap<_, _>>(),
 
-                "protocols": {"acp": true, "acp_note": "ACP v1 agent over stdio via `acp` subcommand; see docs/PROTOCOLS.md", "mcp": {"client": true, "server": false, "servers_configured": e.grants.tools.iter().filter(|t| t.starts_with("mcp_server:")).collect::<Vec<_>>(), "matrix": soulsteads_harness::mcp::client_matrix()}, "a2a": {"server": "A2A server (declared subset): JSON-RPC binding, spec 1.0; `a2a serve`, off unless [a2a] enabled = true", "enabled": loaded.config.a2a.enabled, "client": loaded.config.grants_a2a_send(), "read_client": {"get": loaded.config.grants_a2a_get(), "wait": loaded.config.grants_a2a_wait()}, "push_notifications": false, "other_bindings": false}, "agent_skills": {"supported": true, "spec": "agentskills.io specification (see docs/PROTOCOLS.md)", "roots_configured": loaded.config.skills.roots.len(), "skills_found": e.skills.as_ref().map_or(0, |s| s.skills.len()), "skipped_packages": e.skills.as_ref().map_or(0, |s| s.diagnostics.len()), "script_execution": false, "allowed_tools_is_a_grant": false, "remote_install": false}},
+                "protocols": {"acp": true, "acp_note": "ACP v1 over stdio or WebSocket and Streamable HTTP via acp --listen; see docs/PROTOCOLS.md", "mcp": {"client": true, "server": false, "servers_configured": e.grants.tools.iter().filter(|t| t.starts_with("mcp_server:")).collect::<Vec<_>>(), "matrix": soulsteads_harness::mcp::client_matrix()}, "a2a": {"server": "A2A server (declared subset): JSON-RPC binding, spec 1.0; `a2a serve`, off unless [a2a] enabled = true", "enabled": loaded.config.a2a.enabled, "client": loaded.config.grants_a2a_send(), "read_client": {"get": loaded.config.grants_a2a_get(), "wait": loaded.config.grants_a2a_wait()}, "push_notifications": false, "other_bindings": false}, "agent_skills": {"supported": true, "spec": "agentskills.io specification (see docs/PROTOCOLS.md)", "roots_configured": loaded.config.skills.roots.len(), "skills_found": e.skills.as_ref().map_or(0, |s| s.skills.len()), "skipped_packages": e.skills.as_ref().map_or(0, |s| s.diagnostics.len()), "script_execution": false, "allowed_tools_is_a_grant": false, "remote_install": false}},
                 "followups": {
                     "jobs": e.jobs.is_some(),
                     "job_notification_injection": e.jobs.is_some(),
