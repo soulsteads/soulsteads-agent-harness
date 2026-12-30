@@ -38,7 +38,7 @@ sha2 = "0.10"
 subtle = "2"
 sse-stream = "=0.2.6" # match rmcp event type for the lease-gated transport
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "io-util", "io-std", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "io-util", "io-std", "net", "process"] }
 tokio-util = "0.7"
 toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }

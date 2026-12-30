@@ -8,6 +8,99 @@ installation is required. A skill adds untrusted instructions and read-only
 access to its package. All other tool grants and approvals still come from
 the Harness config.
 
+## Back up and update a library with Skillstore
+
+This is optional. Use a current source build of Harness and either the
+Python or the Rust Skillstore CLI with `auto-sync` support. In Skillstore,
+open **Agent skills → Set up an agent** and select **Soulsteads Agent
+Harness**. Use the same ID in both places. Create a dedicated agent token
+on the registry host and put it in a private file owned by the Harness
+user with mode 0600 or 0400. Never put the token itself in TOML.
+
+Merge these keys into the trusted agent configuration. Keep the existing
+provider and grants. Create the profile directory first and use a separate
+one for each agent. Set `root_index` to the zero-based position of the
+directory to sync, which must end in `/skills`. Other libraries are read
+normally. Choose a dedicated root so a native plugin and Harness do not
+compete for the same journal.
+
+```toml
+[agent]
+id = "atlas"
+
+[skills]
+roots = ["/srv/atlas/skills"]
+
+[skills.sync]
+root_index = 0
+registry = "https://skills.example.org"
+executable = "/usr/local/bin/soulsteads-skillstore"
+token_file = "/etc/skillstore/atlas.token"
+backup = true
+catalog_updates = true
+groups = ["docs"]
+on_start = true
+required = false
+timeout_secs = 25
+request_timeout_secs = 10
+```
+
+```sh
+soulsteads-harness --config agent.toml skill-sync --check
+soulsteads-harness --config agent.toml skill-sync
+```
+
+The first command checks paths, permissions and policy locally. The second
+performs one pass and prints counts. Neither needs a model. Inspect the
+agent library for the latest report and pending approvals.
+
+- Enable only the directions you want. All three default to off. Backup
+  captures eligible existing, new and changed portable packages, including
+  supporting files. Check the entire library for sensitive material first.
+  Backups are private and never delete local packages.
+- To limit all sync actions on this agent, add `include = ["handbook", "write-docs"]`
+  or `exclude = ["private-drafts"]` under `[skills.sync]`. Choose one list
+  with 1–128 distinct skill names, or omit both for all eligible names.
+  The helper receives the names locally. The registry report includes only
+  the filter type and counts. Removing a name from sync leaves its files
+  and earlier revisions in place.
+- Catalog updates apply only to clean installations managed by the same
+  registry. To install a first release use Skillstore's
+  `--harness soulsteads-harness --scope profile --root /srv/atlas` target.
+  A registered installation session, local edits or a rollback can block updates.
+- Enter up to 16 group IDs configured by the registry operator. The
+  publisher must also enable backup. The publisher submits new revisions for
+  review. Recipients allow approved first installs and subsequent updates
+  for those exact groups. Use `groups = []` to disable group delivery.
+  Approvals confer no Harness tool grants.
+- When configured, `on_start` defaults to true. A fresh run, chat or
+  background task syncs before building the runtime. ACP and A2A sync once
+  on local server launch. Incoming requests, CLI session resumes,
+  inspection, previews and workflows do not launch sync. Restart a long-lived
+  runtime to discover new packages. A change to pinned skills still requires
+  the usual grants review on resume.
+- Use `on_start = false` for manual passes only. A failed or blocked pass
+  warns by default. `required = true` stops startup on a sync error,
+  blocked action or unconfirmed report. A pending review may still wait.
+  `timeout_secs` limits the entire pass to 25 seconds by default (1–300).
+  `request_timeout_secs` controls how long Skillstore waits for a registry
+  request, defaulting to 10 seconds (1–60). For a busy registry, increase
+  the request timeout and leave enough time for several calls in one pass.
+  Harness always stops the helper when the overall timeout expires.
+  Setting `skills.approval = "deny"` disables sync. Use a separate ordinary
+  profile for sync outside trusted launch and goal runs.
+
+Treat the CLI like any executable running as your user. Use an absolute
+path to a trusted installation. Keep the executable, token, configuration,
+skill roots and sibling `skillstore-sync` journal out of tool workspaces
+and command write grants. Commands with unrestricted access and external
+MCP servers are still trusted. Use HTTPS except for local loopback. The
+CLI reads the credential directly, and Harness passes only the file path.
+Do not reuse a journal for a different registry, owner or runtime. If a
+remote revision changes outside this profile, inspect it in Skillstore
+before reconciling. The CLI does not replace private local work with a
+remote backup.
+
 ## Select a library
 
 For OpenClaw, list the selected agent's workspace skills before shared

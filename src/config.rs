@@ -740,6 +740,9 @@ impl AsRef<Path> for SkillRoot {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillsConfig {
+    /// Explicit operator opt-in. No subprocess or registry access by default.
+    #[serde(default)]
+    pub sync: Option<crate::skill_sync::Settings>,
     /// Explicit skill roots for THIS agent (relative to the config file's
     /// directory). Native formats also support bounded category directories.
     #[serde(default)]
@@ -785,6 +788,7 @@ impl SkillsConfig {
 impl Default for SkillsConfig {
     fn default() -> Self {
         Self {
+            sync: None,
             roots: vec![],
             format: Default::default(),
             available: Default::default(),
@@ -1563,7 +1567,7 @@ impl Config {
         f.read_to_string(&mut text).map_err(cant)?;
         let mut config: Config =
             toml::from_str(&text).map_err(|e| HarnessError::Config(e.to_string()))?;
-        if config.grants_commands() {
+        if config.grants_commands() || config.skills.sync.is_some() {
             require_single_link(&meta, &format!("the config file {}", path.display()))
                 .map_err(HarnessError::Config)?;
         }
@@ -1599,13 +1603,17 @@ impl Config {
             }
         }
         config.validate()?;
-        Ok(Loaded {
+        let loaded = Loaded {
             config,
             config_dir: dir,
             config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
             source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
-        })
+        };
+        if let Some(sync) = &loaded.config.skills.sync {
+            sync.check_paths(&loaded)?;
+        }
+        Ok(loaded)
     }
 
     pub fn validate(&self) -> Result<(), HarnessError> {
@@ -1624,6 +1632,9 @@ impl Config {
             definition.validate("agent.definition")?;
         }
         self.provider.kind()?;
+        if let Some(sync) = &self.skills.sync {
+            sync.validate(self)?;
+        }
         if let Some(context) = &self.agent.context {
             context.validate(self)?;
         }

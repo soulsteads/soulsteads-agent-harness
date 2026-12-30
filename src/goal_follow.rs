@@ -131,6 +131,7 @@ pub(super) async fn run(
                 Arc::new(JsonlSink),
                 None,
                 &cancel,
+                Some(&session),
             )
             .await?;
             let outcome = engine

@@ -293,6 +293,7 @@ async fn run(
             worker.clone(),
             Some(worker.clone()),
             &cancel,
+            input.session.as_deref(),
         )
         .await?;
         let result = async {

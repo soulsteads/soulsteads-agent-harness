@@ -46,6 +46,7 @@ pub mod sandbox;
 #[cfg(not(target_os = "linux"))]
 #[path = "sandbox_unavailable.rs"]
 pub mod sandbox;
+pub mod skill_sync;
 pub mod skills;
 pub mod tasks;
 pub mod tls;

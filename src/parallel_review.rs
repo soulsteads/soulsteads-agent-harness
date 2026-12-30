@@ -57,6 +57,7 @@ impl Options {
             Arc::new(NullSink),
             None,
             cancel,
+            Some(session),
         )
         .await?;
         let outcome = engine

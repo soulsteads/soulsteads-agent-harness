@@ -833,6 +833,12 @@ enum Cmd {
     Doctor(soulsteads_harness::operator_doctor::Args),
     /// Print declared provider capabilities and effective policy.
     Capabilities,
+    /// Back up local skills and fetch approved updates for this agent.
+    SkillSync {
+        /// Check the configured files and policy without starting Skillstore.
+        #[arg(long)]
+        check: bool,
+    },
     /// Queue an operator follow-up for a RUNNING session (durable inbox,
     /// delivered at the run's next safe checkpoint). Text, or `-` for stdin.
     Steer {
@@ -1697,6 +1703,15 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
+        Cmd::SkillSync { check } => {
+            match soulsteads_harness::skill_sync::manual(&loaded, check).await {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => fail(&error, true),
+            }
+        }
         Cmd::Background { cmd } => match background_cli::exec(&mut loaded, &home, cmd).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&error, true),
@@ -2023,11 +2038,20 @@ async fn main() -> ExitCode {
                 }
                 c2.cancel();
             });
-            let (engine, host) =
-                match prepare(&mut loaded, &home, &sel, sink, approver, &cancel).await {
-                    Ok(x) => x,
-                    Err(e) => return fail(&e, jsonl),
-                };
+            let (engine, host) = match prepare(
+                &mut loaded,
+                &home,
+                &sel,
+                sink,
+                approver,
+                &cancel,
+                session.as_deref(),
+            )
+            .await
+            {
+                Ok(x) => x,
+                Err(e) => return fail(&e, jsonl),
+            };
             let result = if wait_for_review {
                 engine
                     .resume_goal_review(session.expect("clap requires --session"), cancel)
@@ -3660,8 +3684,15 @@ async fn prepare(
     sink: Arc<dyn EventSink>,
     approver: Option<Arc<dyn Approver>>,
     cancel: &CancellationToken,
+    session: Option<&str>,
 ) -> Result<(Engine, Option<Arc<soulsteads_harness::mcp::McpHost>>), HarnessError> {
     let workspace = apply_selection(loaded, home, sel)?;
+    if session.is_none() && loaded.config.skills.sync.is_some() {
+        loaded.config.provider.resolve_model()?;
+        loaded.config.provider.resolve_base_url()?;
+        loaded.config.provider.resolve_api_key()?;
+        soulsteads_harness::skill_sync::on_start(loaded, cancel).await?;
+    }
     let host = if loaded.config.mcp_servers.is_empty() {
         None
     } else {
@@ -4606,6 +4637,7 @@ async fn chat(
             sink,
             Some(approver.clone()),
             &setup_cancel,
+            session.as_deref(),
         );
         let prepared = if let Some(ui) = &view {
             ui.notice("Starting the runtime on request…".into());

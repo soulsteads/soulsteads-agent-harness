@@ -270,6 +270,7 @@ async fn run(
                     review_enabled
                         .then(|| reviewer.clone() as Arc<dyn soulsteads_harness::policy::Approver>),
                     &cancel,
+                    Some(&session),
                 )
                 .await?;
                 let pin = match gate.pin(&policy, review_enabled) {

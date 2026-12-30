@@ -2022,7 +2022,15 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
     }
     let bind = cfg.bind_addr()?;
     // Fail closed before binding: engine must build (model, endpoint, grants).
-    let engine = build_engine(&loaded, &home, Arc::new(NullSink))?;
+    let mut engine = build_engine(&loaded, &home, Arc::new(NullSink))?;
+    let var = cfg.token_env.clone().unwrap_or_default();
+    let token = std::env::var(&var).map_err(|_| HarnessError::MissingCredential(var.clone()))?;
+    validate_token(&var, &token)?;
+    if loaded.config.skills.sync.is_some() {
+        crate::skill_sync::on_start(&loaded, &CancellationToken::new()).await?;
+        // The published agent card must reflect the new local catalog.
+        engine = build_engine(&loaded, &home, Arc::new(NullSink))?;
+    }
     let skills: Vec<(String, String)> = engine
         .skills
         .as_ref()
@@ -2045,9 +2053,6 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         .map(|b| format!("{b:02x}"))
         .collect();
     let root = CancellationToken::new();
-    let var = cfg.token_env.clone().unwrap_or_default();
-    let token = std::env::var(&var).map_err(|_| HarnessError::MissingCredential(var.clone()))?;
-    validate_token(&var, &token)?;
     let store = SessionStore::new(&home, &loaded.config.agent.id);
     let markers = home
         .join("agents")

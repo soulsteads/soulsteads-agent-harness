@@ -166,6 +166,7 @@ pub async fn serve_websocket(
         EngineOptions::default(),
     )?;
 
+    crate::skill_sync::on_start(&loaded, &CancellationToken::new()).await?;
     let listener = TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
     let scheme = if tls.is_some() { "wss" } else { "ws" };

@@ -2150,6 +2150,7 @@ where
 /// reading any frame) if the engine cannot be built from the config.
 pub async fn serve_stdio(loaded: Loaded, home: PathBuf) -> Result<(), HarnessError> {
     build_engine_with(&loaded, &home, Arc::new(NullSink), EngineOptions::default())?;
+    crate::skill_sync::on_start(&loaded, &CancellationToken::new()).await?;
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let incoming = bounded_lines(stdin, MAX_FRAME_BYTES);
     let outgoing = line_sink(tokio::io::stdout());

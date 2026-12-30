@@ -54,6 +54,8 @@ In the terminal UI, expand individual turns to see which tools ran and whether t
 
 Harness is the agent runtime in [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). It runs sessions using a tool-capable OpenAI-compatible model endpoint you provide; Workboard is an optional shared goal and task layer. [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) keeps an agent’s instructions and skills; [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging) brings a supported agent into chat. Neither is required.
 
+Source builds can [read native OpenClaw and Hermes skills and sync a dedicated skill library with Skillstore](docs/NATIVE-SKILLS.md). Each agent can back up local skills, receive selected skills after review and update clean, managed catalog installs on startup.
+
 ## Get started
 
 ### Install Harness
