@@ -153,6 +153,8 @@ async fn work_reports_live_detached_states_without_disclosing_or_changing_work()
     assert_eq!(row["task_id"], id);
     assert_eq!(row["evidence"], "live_worker_and_journal");
     assert_eq!(row["last_recorded_action"], "run_started");
+    assert_eq!(row["active_tools"], json!([]));
+    assert!(row["last_prompt_tokens"].is_null());
     assert_eq!(row["next_action"], json!(["background", "status", id]));
     let sid = row["session_id"].as_str().unwrap();
     let status = cli(&s, &["status", id], true).await;
@@ -176,6 +178,11 @@ async fn work_reports_live_detached_states_without_disclosing_or_changing_work()
         assert_eq!(row["evidence"], "live_worker_and_journal");
         assert_eq!(row["status"], expected, "{report}");
         assert_eq!(row["last_recorded_action"], last_action);
+        if expected == "needs_input" {
+            assert_eq!(row["active_tools"], json!([QUESTION_TOOL]));
+        } else {
+            assert_eq!(row["active_tools"], json!([]));
+        }
         assert_eq!(row["session_id"], sid);
         let action: Vec<_> = std::iter::once("background")
             .chain(inspect.iter().copied())
@@ -303,6 +310,42 @@ async fn work_limits_exact_project_journal_rows_and_preserves_torn_bytes() {
     assert!(!report.to_string().contains("PRIVATE-TAIL"));
     assert_eq!(std::fs::read(&journal).unwrap(), torn);
     assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn work_names_built_in_skill_attempts_but_not_unknown_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = fixture(tmp.path(), "http://127.0.0.1:1/v1");
+    let sid = uuid::Uuid::new_v4().to_string();
+    let run = uuid::Uuid::new_v4().to_string();
+    let mut rows = vec![rec("run_admitted", json!({"run_id":run}))];
+    for name in ["skill_activate", "skill_read", "PRIVATE-TOOL-NAME"] {
+        let id = uuid::Uuid::new_v4().to_string();
+        rows.push(rec(
+            "assistant_message",
+            json!({"run_id":run,"content":null,
+            "tool_calls":[{"id":id,"name":name,"arguments":"{}"}],"attempt_ids":[id]}),
+        ));
+        rows.push(rec(
+            "tool_attempt",
+            json!({"run_id":run,"attempt_id":id,
+            "call_id":id,"name":name,"arguments":"{}","effect":"read"}),
+        ));
+    }
+    let journal = s.seed(&sid, &rows);
+    let before = std::fs::read(&journal).unwrap();
+    let store = SessionStore::new(&s.home(), s.agent);
+    let guard = store.lock(&sid).unwrap();
+    let report = work(&s, &[]).await;
+    assert_eq!(report["work"][0]["status"], "active_run", "{report}");
+    assert_eq!(
+        report["work"][0]["active_tools"],
+        json!(["skill_activate", "skill_read", "other"])
+    );
+    assert!(!report.to_string().contains("PRIVATE-TOOL-NAME"));
+    drop(guard);
+    assert_eq!(work(&s, &[]).await["work"][0]["active_tools"], json!([]));
+    assert_eq!(std::fs::read(journal).unwrap(), before);
 }
 
 #[tokio::test]

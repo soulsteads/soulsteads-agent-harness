@@ -17,7 +17,14 @@ Each displayed session has an exact recorded project match.
 The report shows IDs, status, the last recorded lifecycle action, and an
 inspection command. It omits prompts, titles, paths, arguments, tool results,
 and credentials. The JSON form has `version: 1`, `limited`, and an array
-of `work` items. `next_action` holds CLI arguments. Run the suggested
+of `work` items. When a writer was observed around the snapshot,
+`active_tools` lists the open run’s outstanding attempts. Names outside the
+configured grants or known built-in labels appear as `other`.
+`last_prompt_tokens` is the latest recorded input count for that run's
+working model, or null when unknown. This sample cannot predict the
+next request. Older releases may omit both fields.
+
+`next_action` holds CLI arguments. Run the suggested
 command with the same Harness config and home. A deliberate
 `background question` or `background status --review` can display private
 details about that specific request.

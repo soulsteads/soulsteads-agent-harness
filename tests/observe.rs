@@ -928,6 +928,12 @@ async fn approval_observation_resume_reports_owner_cancellation_without_executio
     assert_eq!(events[0]["kind"], "approval_decision");
     assert_eq!(events[0]["attempt_id"], request.attempt_id);
     assert_eq!(events[0]["recorded_status"], "cancelled");
+    let stats = page(&setup, &["stats", "--json"]);
+    assert_eq!(stats["approval_waits"]["requests"], 1);
+    assert_eq!(stats["approval_waits"]["measured"], 1);
+    assert!(stats["approval_waits"]["total_ms"].is_number());
+    assert!(!stats.to_string().contains(&request.attempt_id));
+    assert!(!stats.to_string().contains("PRIVATE_CANCEL"));
     assert_eq!(events[2]["kind"], "run_finished");
     assert_eq!(events[2]["recorded_status"], "cancelled");
     assert!(!setup.workspace().join("PRIVATE_CANCEL_PATH").exists());

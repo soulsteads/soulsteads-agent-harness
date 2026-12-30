@@ -5,7 +5,7 @@ mod gemini;
 mod openai;
 mod responses;
 
-pub(crate) use openai::endpoint_hash;
+pub(crate) use openai::{chat_host_is_loopback, endpoint_hash};
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
 pub use crate::error::RouterErrorCategory;
@@ -33,6 +33,29 @@ fn with_read_timeout(
         ));
     }
     Ok(builder.read_timeout(timeout))
+}
+
+// Construct the exact HTTP credential used by the adapter. Offline diagnostics
+// use the same check without building a client or starting a request.
+pub(crate) fn credential_header(
+    kind: ProviderKind,
+    secret: &str,
+) -> Result<reqwest::header::HeaderValue, HarnessError> {
+    use reqwest::header::HeaderValue;
+    let mut value = match kind {
+        ProviderKind::ChatCompletions | ProviderKind::Responses => {
+            HeaderValue::from_str(&format!("Bearer {secret}"))
+        }
+        ProviderKind::Anthropic | ProviderKind::Gemini => HeaderValue::from_str(secret),
+    }
+    .map_err(|_| {
+        HarnessError::Config(format!(
+            "{} credential is not a valid header value",
+            kind.as_str()
+        ))
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 pub(crate) fn from_config(

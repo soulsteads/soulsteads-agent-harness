@@ -232,7 +232,10 @@ impl Responses {
         let response = self
             .client
             .post(self.url.clone())
-            .bearer_auth(&self.key)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                super::credential_header(crate::config::ProviderKind::Responses, &self.key)?,
+            )
             .json(&body)
             .send()
             .await

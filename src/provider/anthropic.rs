@@ -76,10 +76,7 @@ impl Anthropic {
         let secret = cfg.resolve_api_key()?.ok_or_else(|| {
             HarnessError::Config("anthropic-messages requires provider.api_key_env".into())
         })?;
-        let mut key = reqwest::header::HeaderValue::from_str(&secret).map_err(|_| {
-            HarnessError::Config("anthropic-messages credential is not a valid header value".into())
-        })?;
-        key.set_sensitive(true);
+        let key = super::credential_header(ProviderKind::Anthropic, &secret)?;
         crate::tls::ensure_provider();
         let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))

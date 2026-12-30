@@ -14,6 +14,15 @@
 #![allow(clippy::result_large_err)]
 
 mod client;
+
+pub(crate) fn peer_token_available(peer: &crate::config::A2aPeerConfig) -> bool {
+    client::bearer(peer).is_ok()
+}
+
+pub(crate) fn server_token_available(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|token| validate_token(var, &token).is_ok())
+}
+
 mod receipts;
 mod reconcile;
 pub(crate) use client::reconcile_configured_task;

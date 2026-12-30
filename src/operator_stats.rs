@@ -84,6 +84,16 @@ fn show(report: &stats::Report) {
         "Provider-reported tokens  {} input · {} output",
         report.usage.prompt_tokens, report.usage.completion_tokens
     );
+    let waits = &report.approval_waits;
+    if waits.requests > 0 {
+        let total = waits
+            .total_ms
+            .map_or_else(|| "unknown".into(), |ms| format!("{ms} ms"));
+        println!(
+            "Approval waits  {} measured of {} recorded requests · observed total {total}",
+            waits.measured, waits.requests
+        );
+    }
     let tools = &report.tool_counts;
     println!("Tool attempts  {} total · {} successful · {} errors · {} cancelled · {} uncertain · {} without a result · {} other",
         tools.attempts, tools.ok, tools.error, tools.cancelled, tools.uncertain,

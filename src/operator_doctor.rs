@@ -44,6 +44,9 @@ pub struct Args {
     /// Print a versioned JSON report.
     #[arg(long)]
     json: bool,
+    /// Check provider, MCP and A2A placement and environment offline.
+    #[arg(long, conflicts_with = "live")]
+    connections: bool,
     /// Send bounded synthetic provider checks. Without a value, check text.
     #[arg(long, value_enum, value_delimiter = ',', num_args = 0..=1, default_missing_value = "text")]
     live: Vec<Probe>,
@@ -117,6 +120,8 @@ struct Report {
     findings: Vec<Finding>,
     tools: Vec<ToolGrant>,
     probes: Vec<ProbeResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connections: Vec<Connection>,
 }
 
 impl Report {
@@ -129,6 +134,7 @@ impl Report {
             findings: Vec::new(),
             tools: Vec::new(),
             probes: Vec::new(),
+            connections: Vec::new(),
         }
     }
 
@@ -178,6 +184,17 @@ impl Report {
                 enabled(provider.configured_reasoning),
             );
             println!("  Unsupported {}", provider.unsupported.join(", "));
+        }
+        for connection in &self.connections {
+            println!(
+                "{} #{} · {} · {} · {} · environment {}",
+                connection.role,
+                connection.index,
+                connection.transport,
+                connection.scope,
+                connection.security,
+                connection.environment,
+            );
         }
         for item in &self.findings {
             println!("{} · {} — {}", item.check, item.status, item.detail);
@@ -253,8 +270,12 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
             cfg.kind.as_deref(),
             Some("openai-responses" | "anthropic-messages" | "gemini-generate-content")
         );
-    let has_credential = credential.as_ref().is_ok_and(Option::is_some);
     let credential = credential.ok().flatten();
+    let has_credential = credential.is_some();
+    let invalid_credential = args.connections
+        && adapter
+            .zip(credential.as_deref())
+            .is_some_and(|(kind, value)| provider::credential_header(kind, value).is_err());
     let origin = endpoint.as_deref().and_then(visible_origin);
     let safe_model = model
         .as_deref()
@@ -286,7 +307,9 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
                 .as_deref()
                 .is_some_and(|value| host.contains(value.trim()))
         }),
-        credential: if has_credential {
+        credential: if invalid_credential {
+            "missing_or_invalid"
+        } else if has_credential {
             "available"
         } else if credential_required {
             "missing"
@@ -300,6 +323,16 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
         request_extras_configured: cfg.extra_body.is_some(),
         unsupported,
     });
+    if args.connections {
+        inspect_connections(
+            config,
+            origin.as_deref(),
+            adapter,
+            credential_required,
+            has_credential && !invalid_credential,
+            report,
+        );
+    }
     drop(credential);
 
     if model.is_none() {
@@ -334,7 +367,14 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
             "Checked the configured destination locally.",
         );
     }
-    if credential_required && !has_credential {
+    if invalid_credential {
+        report.finding(
+            "credential",
+            "blocked",
+            "credential_invalid",
+            "Set a credential that the selected provider can use in an HTTP header.",
+        );
+    } else if credential_required && !has_credential {
         report.finding(
             "credential",
             "blocked",
@@ -440,6 +480,251 @@ async fn inspect(loaded: &Loaded, home: &Path, args: &Args, report: &mut Report)
             report.ready &= result.status == "passed";
             report.probes.push(result);
         }
+    }
+}
+
+// Ordinals let the operator locate an entry without publishing aliases, URLs or paths.
+#[derive(Serialize)]
+struct Connection {
+    role: &'static str,
+    index: usize,
+    transport: &'static str,
+    scope: &'static str,
+    security: &'static str,
+    environment: &'static str,
+}
+
+fn http_placement(
+    raw: Option<&str>,
+    pinned: bool,
+    is_loopback: fn(&reqwest::Url) -> bool,
+) -> (&'static str, &'static str) {
+    let Some(url) = raw.and_then(|u| reqwest::Url::parse(u).ok()) else {
+        return ("unknown", "unknown");
+    };
+    let scope = if is_loopback(&url) {
+        "loopback"
+    } else {
+        "network"
+    };
+    let security = match url.scheme() {
+        "https" if pinned => "custom_ca",
+        "https" => "tls",
+        _ => "plaintext",
+    };
+    (scope, security)
+}
+
+fn a2a_peer_placement(peer: &crate::config::A2aPeerConfig) -> (&'static str, &'static str) {
+    if peer.validate().is_err() {
+        return ("unknown", "unknown");
+    }
+    match (&peer.address, &peer.url) {
+        (Some(_), None) => ("loopback", "plaintext"),
+        (None, Some(url)) => http_placement(
+            Some(url),
+            peer.ca_pem.is_some(),
+            crate::config::host_is_loopback,
+        ),
+        _ => ("unknown", "unknown"),
+    }
+}
+
+fn a2a_listener_placement(config: &crate::config::A2aConfig) -> (&'static str, &'static str) {
+    // These are configuration facts, not observations of an active socket.
+    let Ok(addr) = config.bind_addr() else {
+        return ("unknown", "unknown");
+    };
+    let scope = if addr.ip().is_loopback() {
+        "loopback"
+    } else {
+        "network"
+    };
+    let security = if config.tls_cert.is_some() && config.tls_key.is_some() {
+        "tls"
+    } else {
+        "plaintext"
+    };
+    (scope, security)
+}
+
+#[cfg(test)]
+mod a2a_placement_tests {
+    use super::*;
+    use crate::config::{A2aConfig, A2aPeerConfig};
+
+    #[test]
+    fn configured_peers_report_transport_without_network_observation() {
+        let mut peer = A2aPeerConfig {
+            address: Some("127.0.0.1:1".parse().unwrap()),
+            url: None,
+            ca_pem: None,
+            token_env: "SYNTHETIC_A2A_TOKEN".into(),
+        };
+        assert_eq!(a2a_peer_placement(&peer), ("loopback", "plaintext"));
+        peer.address = None;
+        peer.url = Some("https://peer.example.invalid/a2a".into());
+        assert_eq!(a2a_peer_placement(&peer), ("network", "tls"));
+        peer.url = Some("https://127.0.0.1/a2a".into());
+        assert_eq!(a2a_peer_placement(&peer), ("loopback", "tls"));
+        peer.ca_pem = Some("not a certificate".into());
+        assert_eq!(a2a_peer_placement(&peer), ("unknown", "unknown"));
+        peer.ca_pem = None;
+        peer.address = Some("127.0.0.1:1".parse().unwrap());
+        assert_eq!(a2a_peer_placement(&peer), ("unknown", "unknown"));
+    }
+
+    #[test]
+    fn configured_listeners_do_not_open_sockets_or_certificate_files() {
+        let mut config = A2aConfig::default();
+        assert_eq!(a2a_listener_placement(&config), ("loopback", "plaintext"));
+        config.tls_cert = Some("unread-synthetic-cert.pem".into());
+        assert_eq!(a2a_listener_placement(&config), ("unknown", "unknown"));
+        config.tls_key = Some("unread-synthetic-key.pem".into());
+        assert_eq!(a2a_listener_placement(&config), ("loopback", "tls"));
+        config.bind = "192.0.2.10:1".into();
+        assert_eq!(a2a_listener_placement(&config), ("network", "tls"));
+        config.tls_cert = None;
+        config.tls_key = None;
+        assert_eq!(a2a_listener_placement(&config), ("unknown", "unknown"));
+    }
+}
+
+fn environment(required: bool, available: bool) -> &'static str {
+    match (required, available) {
+        (_, true) => "available",
+        (true, false) => "missing_or_invalid",
+        (false, false) => "not_required",
+    }
+}
+
+fn inspect_connections(
+    config: &Config,
+    origin: Option<&str>,
+    adapter: Option<ProviderKind>,
+    credential_required: bool,
+    has_credential: bool,
+    report: &mut Report,
+) {
+    use crate::config::McpTransport;
+    let provider_loopback: fn(&reqwest::Url) -> bool = match (adapter, credential_required) {
+        (Some(ProviderKind::ChatCompletions), true) => provider::chat_host_is_loopback,
+        (Some(ProviderKind::ChatCompletions), false) => |url| {
+            // Keep recognizing localhost. for unauthenticated Chat Completions.
+            provider::chat_host_is_loopback(url) || crate::config::host_is_loopback(url)
+        },
+        _ => crate::config::host_is_loopback,
+    };
+    let (scope, security) = http_placement(origin, false, provider_loopback);
+    report.connections.push(Connection {
+        role: "provider",
+        index: 1,
+        transport: "http",
+        scope,
+        security,
+        environment: environment(credential_required, has_credential),
+    });
+    if scope == "network" && security == "plaintext" {
+        report.finding(
+            "connections",
+            "blocked",
+            "network_plaintext",
+            "Use HTTPS for a network model endpoint or select a loopback provider.",
+        );
+    }
+    for (i, server) in config.mcp_servers.iter().enumerate() {
+        let (transport, scope, security, env) = match server.transport {
+            McpTransport::Stdio => {
+                let required = !server.env_pass.is_empty();
+                let available =
+                    required && server.env_pass.iter().all(|v| std::env::var(v).is_ok());
+                (
+                    "stdio",
+                    "process",
+                    "local",
+                    environment(required, available),
+                )
+            }
+            McpTransport::Http => {
+                let (scope, security) = http_placement(
+                    server.url.as_deref(),
+                    server.ca_file.is_some(),
+                    crate::config::host_is_loopback,
+                );
+                let env = if server.oauth_slot.is_some() {
+                    "oauth_unchecked"
+                } else {
+                    match crate::mcp::configured_header(server) {
+                        Ok(None) => "not_required",
+                        Ok(Some(_)) => "available",
+                        Err(_) => "missing_or_invalid",
+                    }
+                };
+                ("streamable-http", scope, security, env)
+            }
+        };
+        report.connections.push(Connection {
+            role: "mcp",
+            index: i + 1,
+            transport,
+            scope,
+            security,
+            environment: env,
+        });
+    }
+    for (i, peer) in config.a2a_peers.values().enumerate() {
+        let (scope, security) = a2a_peer_placement(peer);
+        report.connections.push(Connection {
+            role: "a2a_peer",
+            index: i + 1,
+            transport: "http",
+            scope,
+            security,
+            environment: environment(true, crate::a2a::peer_token_available(peer)),
+        });
+    }
+    if config.a2a.enabled {
+        let (scope, security) = a2a_listener_placement(&config.a2a);
+        report.connections.push(Connection {
+            role: "a2a_listener",
+            index: 1,
+            transport: "http",
+            scope,
+            security,
+            environment: environment(
+                true,
+                config
+                    .a2a
+                    .token_env
+                    .as_deref()
+                    .is_some_and(crate::a2a::server_token_available),
+            ),
+        });
+    }
+    if report
+        .connections
+        .iter()
+        .any(|c| matches!(c.role, "a2a_peer" | "a2a_listener") && c.scope == "unknown")
+    {
+        report.finding(
+            "connections",
+            "blocked",
+            "a2a_transport_invalid",
+            "Check the configured A2A transport settings.",
+        );
+    }
+    if report
+        .connections
+        .iter()
+        .skip(1)
+        .any(|c| c.environment == "missing_or_invalid")
+    {
+        report.finding(
+            "connections",
+            "blocked",
+            "integration_environment_unavailable",
+            "Check the indicated MCP or A2A environment settings on the machine running Harness.",
+        );
     }
 }
 

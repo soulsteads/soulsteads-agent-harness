@@ -66,6 +66,8 @@ struct Item {
     status: Status,
     evidence: Evidence,
     last_recorded_action: Option<Action>,
+    active_tools: Vec<String>,
+    last_prompt_tokens: Option<u64>,
     #[serde(skip)]
     observed_ms: u128,
     next_action: Vec<String>,
@@ -135,11 +137,16 @@ struct Session {
     approval_decisions: BTreeSet<String>,
     question_attempts: BTreeSet<String>,
     action: Option<Action>,
+    active_tools: Vec<String>,
+    last_prompt_tokens: Option<u64>,
     observed_ms: u128,
 }
 
 impl Session {
-    fn from_snapshot(snapshot: SessionDisplaySnapshot) -> Result<Self, HarnessError> {
+    fn from_snapshot(
+        snapshot: SessionDisplaySnapshot,
+        loaded_tools: &[String],
+    ) -> Result<Self, HarnessError> {
         let state = snapshot.state;
         let id = Uuid::parse_str(&state.session_id).map_err(|_| {
             HarnessError::SessionInvalid("work journal lacks an exact session ID".into())
@@ -219,6 +226,41 @@ impl Session {
                     .map(|attempt| attempt.attempt_id.clone()),
             );
         }
+        // Show outstanding attempts only when a writer was observed around the
+        // snapshot. Do not copy arbitrary tool names out of the journal.
+        let active_tools = state
+            .dangling
+            .iter()
+            .filter(|attempt| active && Some(attempt.run_id.as_str()) == latest_run)
+            .map(|attempt| {
+                let name = &attempt.name;
+                if matches!(
+                    name.as_str(),
+                    QUESTION_TOOL
+                        | crate::skills::SKILL_ACTIVATE_TOOL
+                        | crate::skills::SKILL_READ_TOOL
+                ) || loaded_tools.iter().any(|allowed| allowed == name)
+                {
+                    name.clone()
+                } else {
+                    "other".into()
+                }
+            })
+            .collect();
+        let last_prompt_tokens = snapshot
+            .records
+            .iter()
+            .rev()
+            .find_map(|(_, record)| match record {
+                Record::ModelUsage {
+                    run_id,
+                    check_id: None,
+                    prompt_tokens,
+                    ..
+                } if Some(run_id.as_str()) == latest_run => Some(*prompt_tokens),
+                _ => None,
+            })
+            .flatten();
         let latest_run = latest_run.map(Uuid::parse_str).transpose().map_err(|_| {
             HarnessError::SessionInvalid("work journal lacks an exact run ID".into())
         })?;
@@ -231,6 +273,8 @@ impl Session {
             approval_decisions,
             question_attempts,
             action,
+            active_tools,
+            last_prompt_tokens,
             observed_ms: snapshot.records.last().map_or(0, |(ts, _)| *ts),
         })
     }
@@ -250,6 +294,8 @@ impl Session {
             status,
             evidence,
             last_recorded_action: self.action,
+            active_tools: self.active_tools.clone(),
+            last_prompt_tokens: self.last_prompt_tokens,
             observed_ms: self.observed_ms,
             next_action,
         }
@@ -356,7 +402,7 @@ pub fn inspect(
     let mut unavailable = false;
     let bounded =
         journals.visit_project_work(project, |snapshot| {
-            match Session::from_snapshot(snapshot) {
+            match Session::from_snapshot(snapshot, &loaded.config.grants.tools) {
                 Ok(session) => {
                     sessions.insert(session.id, session);
                 }

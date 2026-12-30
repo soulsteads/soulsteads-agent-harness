@@ -1107,6 +1107,30 @@ impl McpHost {
     }
 }
 
+pub(crate) fn configured_header(
+    cfg: &McpServerConfig,
+) -> Result<Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, HarnessError> {
+    let Some(var) = &cfg.header_value_env else {
+        return Ok(None);
+    };
+    let value = std::env::var(var)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| HarnessError::MissingCredential(var.to_owned()))?;
+    let hname = cfg.header_name.as_deref().unwrap_or("authorization");
+    let hn = reqwest::header::HeaderName::from_bytes(hname.as_bytes())
+        .map_err(|_| HarnessError::mcp(&cfg.name, "mcp_invalid_config", "invalid header_name"))?;
+    let mut hv = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+        HarnessError::mcp(
+            &cfg.name,
+            "mcp_invalid_config",
+            format!("the value of `{var}` is not a valid HTTP header value"),
+        )
+    })?;
+    hv.set_sensitive(true);
+    Ok(Some((hn, hv)))
+}
+
 type Started = (RunningService<RoleClient, Handler>, Option<ProcGroup>);
 
 /// Start the transport and run the lifecycle handshake. `legacy` forces the
@@ -1214,28 +1238,7 @@ async fn start_transport(
             let url = cfg.url.as_deref().unwrap_or_default();
             let mut tcfg =
                 rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url);
-            if let Some(var) = &cfg.header_value_env {
-                let value = std::env::var(var)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .ok_or_else(|| plain(HarnessError::MissingCredential(var.clone())))?;
-                let hname = cfg.header_name.as_deref().unwrap_or("authorization");
-                let hn =
-                    reqwest::header::HeaderName::from_bytes(hname.as_bytes()).map_err(|_| {
-                        plain(HarnessError::mcp(
-                            name,
-                            "mcp_invalid_config",
-                            "invalid header_name",
-                        ))
-                    })?;
-                let mut hv = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
-                    plain(HarnessError::mcp(
-                        name,
-                        "mcp_invalid_config",
-                        format!("the value of `{var}` is not a valid HTTP header value"),
-                    ))
-                })?;
-                hv.set_sensitive(true);
+            if let Some((hn, hv)) = configured_header(cfg).map_err(plain)? {
                 tcfg = tcfg.custom_headers(std::collections::HashMap::from([(hn, hv)]));
             }
             let transport = match &cfg.ca_file {
