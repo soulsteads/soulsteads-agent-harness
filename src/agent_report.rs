@@ -10,7 +10,7 @@ use soulsteads_harness::{
     workspace_edit::{self, history::FileObservation},
     HarnessError,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize)]
@@ -18,6 +18,8 @@ pub struct Report {
     pub version: u8,
     pub agent: String,
     pub session: Option<String>,
+    #[serde(skip)]
+    project: Option<PathBuf>,
     pub writer_live: bool,
     pub effects_unknown: bool,
     pub warnings: Vec<&'static str>,
@@ -171,6 +173,7 @@ pub fn inspect(
         version: 1,
         agent: cfg.agent.id.clone(),
         session: session.map(str::to_owned),
+        project: None,
         writer_live: false,
         effects_unknown: false,
         warnings: Vec::new(),
@@ -180,19 +183,24 @@ pub fn inspect(
     if let Some(id) = session {
         let project = crate::session_catalog::project(loaded, workspace)?;
         let store = SessionStore::new(home, &cfg.agent.id).with_single_link(true);
+        // Keep independently read evidence in the same stopped coordinator
+        // scope. If a writer owns the journal, use only the initial bounded
+        // snapshot, never additional separately timed journal reads.
+        let source_lock = store.lock_existing_for_read(id).ok();
         let snapshot = store.display_snapshot(id)?;
         if !snapshot.state.grants_recorded || snapshot.state.project() != project.as_deref() {
             return Err(HarnessError::SessionInvalid(
                 "session does not belong to this project".into(),
             ));
         }
+        report.project = project.clone();
         report.writer_live = snapshot.writer_live;
         report.effects_unknown = snapshot.state.effects_unknown();
-        if snapshot.state.torn_tail.is_some() {
+        if snapshot.state.torn_tail.is_some() || snapshot.state.unterminated_tail {
             report.warnings.push("Incomplete journal tail");
         }
-        match a2a::inspect_send_receipts(&store, id) {
-            Ok(value) => {
+        match source_lock.as_ref().map(|_| a2a::inspect_send_receipts(&store, id)) {
+            Some(Ok(value)) => {
                 let receipts: Receipts = serde_json::from_value(value).map_err(|_| invalid())?;
                 if receipts.omitted_attempts != 0 || receipts.omitted_tail_bytes != 0 {
                     report.warnings.push("Partial handoff history");
@@ -211,7 +219,11 @@ pub fn inspect(
                             }),
                     );
             }
-            Err(_) => report.warnings.push("Handoff evidence unavailable"),
+            Some(Err(_)) => report.warnings.push("Handoff evidence unavailable"),
+            None if snapshot.writer_live || snapshot.records.iter().any(|(_, record)| {
+                matches!(record, Record::ToolAttempt { name, .. } if name == "a2a_send")
+            }) => report.warnings.push("Handoff evidence needs a stopped session lock"),
+            None => (),
         }
         if snapshot
             .records
@@ -221,7 +233,7 @@ pub fn inspect(
             let view = cfg
                 .delegation
                 .as_ref()
-                .filter(|p| p.enabled)
+                .filter(|p| p.enabled && source_lock.is_some())
                 .and_then(|policy| {
                     children::inspect(&store, id, policy, None, None, false, 1, None).ok()
                 });
@@ -287,7 +299,8 @@ pub fn inspect(
             |(_, r)| matches!(r, Record::ToolAttempt { name, .. } if name == workspace_edit::TOOL),
         ) {
             let root = project.as_deref().filter(|root| {
-                !snapshot.writer_live
+                source_lock.is_some()
+                    && !snapshot.writer_live
                     && !report.effects_unknown
                     && cfg.grants.workspace.is_some()
                     && policy.authorize_tool(workspace_edit::TOOL).is_ok()
@@ -367,6 +380,7 @@ impl Report {
         *peer_reported_truncated = false;
         let source = receipt.result.as_ref().ok_or_else(invalid)?;
         let pin = a2a::ReceiptPin {
+            project: self.project.as_deref(),
             peer: &receipt.peer,
             run_id: &receipt.run_id,
             task_id: receipt.task_id.as_deref().ok_or_else(invalid)?,
@@ -502,5 +516,63 @@ impl Entry {
                 f.run_id, f.attempt_id, f.recovery_id
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use soulsteads_harness::{config::Config, journal::SessionIdentity};
+
+    #[test]
+    fn report_keeps_project_private_and_uses_only_snapshot_while_writer_is_live() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("private-synthetic-project");
+        std::fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let home = root.path().join("home");
+        let config = root.path().join("agent.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[agent]\nid='tester'\ninstructions='Fixture'\n[provider]\nbase_url='http://127.0.0.1:1/v1'\nmodel='fixture'\n[grants]\nworkspace='{}'\ntools=[]\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let loaded = Config::load(&config).unwrap();
+        let store = SessionStore::new(&home, "tester").with_single_link(true);
+        let session = "session-0001";
+        let identity = SessionIdentity {
+            provider: "synthetic".into(),
+            endpoint_sha256: "fixture-endpoint".into(),
+            model: "fixture".into(),
+            system_sha256: "fixture-system".into(),
+            instructions: vec![],
+            workspace: Some(project.to_str().unwrap().into()),
+            tools: vec![],
+        };
+        let writer = store.lock(session).unwrap();
+        drop(store.create(session, &identity).unwrap());
+        let journal = store.path(session).unwrap();
+        let marker = journal.with_extension("lock");
+        let before = std::fs::read(&journal).unwrap();
+        let marker_before = std::fs::read(&marker).unwrap();
+        let live = inspect(&loaded, &home, None, Some(session)).unwrap();
+        assert!(live.writer_live);
+        assert!(live
+            .warnings
+            .contains(&"Handoff evidence needs a stopped session lock"));
+        assert!(live.entries.is_empty());
+        drop(writer);
+        let stopped = inspect(&loaded, &home, None, Some(session)).unwrap();
+        assert!(!stopped.writer_live);
+        assert!(stopped.warnings.is_empty());
+        assert_eq!(stopped.project.as_deref(), Some(project.as_path()));
+        assert!(!serde_json::to_string(&stopped)
+            .unwrap()
+            .contains("private-synthetic-project"));
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+        assert_eq!(std::fs::read(marker).unwrap(), marker_before);
     }
 }

@@ -449,6 +449,17 @@ filter, the scan covers all retained records up to the time it starts.
 row. `--tools` shows recorded tool names and outcomes. Each breakdown shows
 up to ten rows by default. Use `--limit` to change that.
 
+With `approval_waits = true` in `[observation]`, the report also measures
+time between recorded approval requests and decisions, including cancellations.
+The JSON field `approval_waits` gives the number of distinct requests, the
+number measured, their summed milliseconds and the longest measured wait.
+Only the first recorded request is counted, and only its first subsequent
+decision is considered. Both must be in the selected time window to contribute
+duration; duplicate observations do not move either timestamp. Missing decisions,
+backwards clock changes and skipped journals can leave gaps. With no measured
+pairs, durations are null. Overlapping waits count separately. Turning on
+observation cannot recover earlier waits or grant permission to run a tool.
+
 Token totals use the counts the provider returned. The report shows
 responses with missing fields, runs whose usage may be incomplete and
 compaction gaps separately. The tool breakdown counts actual journaled
@@ -652,6 +663,42 @@ paths, instructions, command arguments and server response content. Model
 and origin are still useful identifiers for private deployments. The
 JSON report is versioned and uses fixed diagnostic codes. An unavailable
 profile or failed requested check gives a nonzero exit status.
+
+#### Check connections before moving an agent
+
+Run this in the account and environment that will run Harness on the new machine.
+
+```sh
+soulsteads-harness --config agent.toml doctor --connections --json
+```
+
+Look for `ready: true` and review the `connections` rows. Omit `--json` for
+a terminal summary. Each role has a one-based index. MCP rows follow the
+loaded server order, including resolved plugins after the profile entries.
+A2A peers follow sorted alias order. The rows omit names and addresses.
+Keep the full report private because the provider section includes the
+model and origin.
+
+| Scope | Check on the destination |
+| --- | --- |
+| `process` | The client must be able to start the stdio executable locally. Review its arguments and explicit `env_pass` list. |
+| `loopback` | The configured peer or listener is local to its own network namespace. |
+| `network` | Review the configured HTTPS peer or non-loopback listener bind. A DNS name other than localhost falls here even if it resolves locally. |
+
+This offline check exits nonzero for a plaintext network model endpoint,
+missing stdio environment variables, unusable static MCP headers, or missing
+or invalid configured A2A tokens. Check the row marked `missing_or_invalid`.
+The check covers all configured integrations, including optional peers.
+Ordinary doctor and session behavior stay unchanged.
+
+`tls` reports a configured HTTPS endpoint or TLS-enabled listener;
+`custom_ca` reports configured CA material. No certificate or key file, OAuth
+slot, executable, DNS answer, listening socket, TLS handshake or protocol
+exchange is verified. A listener row reflects its configured bind, not its
+advertised host or actual reachability.
+The check never launches MCP or A2A and cannot be combined with `--live`.
+
+#### Probe a model
 
 `--live` makes one bounded synthetic text request. To check individual
 features, name them explicitly.

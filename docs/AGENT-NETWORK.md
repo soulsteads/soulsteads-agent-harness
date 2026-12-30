@@ -52,7 +52,7 @@ It includes local file paths and identifiers. Treat it as project data.
 ## Interpret the evidence
 
 - **A2A** shows a peer’s claim. The check revalidates the selected receipt,
-  original peer, task and context. It requires both A2A grants, read approval
+  original peer, task, context and current project under the session lock. It requires both A2A grants, read approval
   set to allow and an available session lock. An unknown dispatch has no
   refresh action. Harness never retries the send or advances a goal here.
 - **Child** shows an owned worker’s role, session, recorded status and
@@ -69,6 +69,10 @@ It includes local file paths and identifiers. Treat it as project data.
   This does not test correctness, authorize an undo or cover shell writes.
   The session must be closed with resolved effects, edit authority must
   still be granted and `read_file` must be allowed without prompting.
+
+When the stopped session lock is unavailable, only the initial bounded
+coordinator snapshot is shown; separately read handoff, child and file
+evidence is omitted. Reopen after the session becomes idle.
 
 Review warnings before drawing conclusions. The report shows up to 32
 handoffs, 24 runs and 24 edit turns with at most 64 edit batches. Missing

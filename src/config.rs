@@ -1225,7 +1225,7 @@ impl McpServerConfig {
 
 /// True for 127.0.0.0/8, `::1`, and the names `localhost` / `localhost.`.
 /// A hostname that merely starts with `127.` or `localhost` is NOT loopback.
-fn host_is_loopback(u: &reqwest::Url) -> bool {
+pub(crate) fn host_is_loopback(u: &reqwest::Url) -> bool {
     // `Url::parse` already lowercases the host and normalises IPv4 forms.
     let Some(h) = u.host_str() else { return false };
     if let Some(v6) = h.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {

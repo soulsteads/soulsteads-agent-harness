@@ -45,6 +45,7 @@ pub async fn reconcile_peer_task(
 /// Bind an interactive selection to the same receipt even if the journal
 /// changed between opening a report and asking for a network read.
 pub struct ReceiptPin<'a> {
+    pub project: Option<&'a Path>,
     pub peer: &'a str,
     pub task_id: &'a str,
     pub run_id: &'a str,
@@ -77,6 +78,9 @@ pub async fn reconcile_selected_task(
     }
     let store = SessionStore::new(home, &config.agent.id).with_single_link(true);
     let _lock = store.lock_existing_for_read(session)?;
+    if let Some(pin) = &selection {
+        check_selected_project(&store, session, pin.project)?;
+    }
     let binding = receipts::reconciliation(&store, session, attempt, &config.a2a_peers)?;
     if selection.is_some_and(|pin| {
         pin.peer != binding.peer
@@ -108,6 +112,21 @@ pub async fn reconcile_selected_task(
     })
 }
 
+// Call under the existing session read lock, before resolving the selected receipt.
+fn check_selected_project(
+    store: &SessionStore,
+    session: &str,
+    project: Option<&Path>,
+) -> Result<(), HarnessError> {
+    let snapshot = store.display_snapshot(session)?;
+    if !snapshot.state.grants_recorded || snapshot.state.project() != project {
+        return Err(HarnessError::A2aReadback(
+            "session project changed, reopen the report",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn authorize(policy: &Policy) -> Result<(), HarnessError> {
     let error = HarnessError::A2aReadback;
     if policy.authorize_tool(GET_TOOL).is_err()
@@ -120,4 +139,40 @@ pub(crate) fn authorize(policy: &Policy) -> Result<(), HarnessError> {
         return Err(error("read_permission_required: read policy must allow reconciliation; this command does not bypass approval"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::journal::SessionIdentity;
+
+    #[test]
+    fn selected_project_is_checked_under_a_read_only_session_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path(), "tester").with_single_link(true);
+        let project = root.path().join("synthetic-project");
+        let session = "session-0001";
+        let identity = SessionIdentity {
+            provider: "synthetic".into(),
+            endpoint_sha256: "fixture-endpoint".into(),
+            model: "fixture".into(),
+            system_sha256: "fixture-system".into(),
+            instructions: vec![],
+            workspace: Some(project.to_str().unwrap().into()),
+            tools: vec![],
+        };
+        let writer = store.lock(session).unwrap();
+        drop(store.create(session, &identity).unwrap());
+        drop(writer);
+        let journal = store.path(session).unwrap();
+        let marker = journal.with_extension("lock");
+        let before = std::fs::read(&journal).unwrap();
+        let marker_before = std::fs::read(&marker).unwrap();
+        let _reader = store.lock_existing_for_read(session).unwrap();
+        assert!(check_selected_project(&store, session, Some(&project)).is_ok());
+        assert!(check_selected_project(&store, session, None).is_err());
+        assert!(check_selected_project(&store, session, Some(&root.path().join("other"))).is_err());
+        assert_eq!(std::fs::read(journal).unwrap(), before);
+        assert_eq!(std::fs::read(marker).unwrap(), marker_before);
+    }
 }

@@ -1279,6 +1279,9 @@ pub(crate) fn frame_remote_entry(
     ))
 }
 
+pub(crate) const SKILL_ACTIVATE_TOOL: &str = "skill_activate";
+pub(crate) const SKILL_READ_TOOL: &str = "skill_read";
+
 pub struct SkillActivate {
     pub set: std::sync::Arc<SkillSet>,
     /// `skills_max_skill_md_bytes`, enforced while reading.
@@ -1314,7 +1317,7 @@ impl Tool for SessionActivation {
 #[async_trait]
 impl Tool for SkillActivate {
     fn name(&self) -> &str {
-        "skill_activate"
+        SKILL_ACTIVATE_TOOL
     }
     fn description(&self) -> &str {
         "Load the full instructions of an available skill by name."
@@ -1507,7 +1510,7 @@ pub struct SkillRead {
 #[async_trait]
 impl Tool for SkillRead {
     fn name(&self) -> &str {
-        "skill_read"
+        SKILL_READ_TOOL
     }
     fn description(&self) -> &str {
         "Read a file bundled with an available skill (read-only; scripts are never executed)."

@@ -1930,6 +1930,7 @@ async fn agents_distinguishes_recorded_and_refreshed_claims_without_replaying_or
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
     let loaded = soulsteads_harness::config::Config::load(&cfg).unwrap();
     let stale = soulsteads_harness::a2a::ReceiptPin {
+        project: loaded.config.grants.workspace.as_deref(),
         peer: "reviewer",
         task_id: "different-task",
         run_id: handoff["run_id"].as_str().unwrap(),

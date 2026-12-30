@@ -557,7 +557,7 @@ impl<'a> TaskRead<'a> {
     }
 }
 
-fn bearer(peer: &A2aPeerConfig) -> Result<String, &'static str> {
+pub(super) fn bearer(peer: &A2aPeerConfig) -> Result<String, &'static str> {
     peer.validate()
         .map_err(|_| "invalid A2A peer configuration")?;
     std::env::var(&peer.token_env)

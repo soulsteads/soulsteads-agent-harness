@@ -17,6 +17,11 @@ async fn doctor(profile: &Path, home: &Path, opts: &[&str]) -> Output {
         .args(["doctor", "--json"])
         .args(opts)
         .env("HARNESS_DOCTOR_FIXTURE_KEY", "PRIVATE-FIXTURE-CREDENTIAL")
+        .env(
+            "HARNESS_DOCTOR_A2A_FIXTURE_KEY",
+            "PRIVATE-A2A-FIXTURE-CREDENTIAL-ONLY",
+        )
+        .env("HARNESS_DOCTOR_INVALID_KEY", "PRIVATE-FIXTURE\nINVALID")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1")
         .output()
@@ -291,5 +296,219 @@ async fn gemini_profile_reports_supported_streaming_and_rejects_vision() {
     assert!(unsupported.contains(&json!("vision")));
     assert!(unsupported.contains(&json!("reasoning_effort")));
     assert!(!unsupported.contains(&json!("streaming")));
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn connections_distinguish_host_local_dependencies_without_contact_or_identifiers() {
+    let server = start(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.extra_toml = r#"
+[[mcp_servers]]
+name = "private-worker"
+transport = "stdio"
+command = "/no/such/private-command"
+env_pass = ["HARNESS_DOCTOR_FIXTURE_KEY"]
+
+[[mcp_servers]]
+name = "private-board"
+transport = "http"
+url = "https://localhost.private.invalid/PRIVATE-ROUTE"
+header_value_env = "HARNESS_DOCTOR_FIXTURE_KEY"
+ca_file = "PRIVATE-CA"
+
+[[mcp_servers]]
+name = "private-local"
+transport = "http"
+url = "http://[::1]:8080/PRIVATE-ROUTE"
+"#;
+    let path = setup.config_path();
+    let result = report(
+        &doctor(&path, &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(
+        result["connections"],
+        json!([
+            {"role":"provider","index":1,"transport":"http","scope":"loopback","security":"plaintext","environment":"not_required"},
+            {"role":"mcp","index":1,"transport":"stdio","scope":"process","security":"local","environment":"available"},
+            {"role":"mcp","index":2,"transport":"streamable-http","scope":"network","security":"custom_ca","environment":"available"},
+            {"role":"mcp","index":3,"transport":"streamable-http","scope":"loopback","security":"plaintext","environment":"not_required"}
+        ])
+    );
+    let rendered = result.to_string();
+    assert!(!rendered.to_lowercase().contains("private"));
+    assert!(!rendered.contains("HARNESS_DOCTOR_FIXTURE_KEY"));
+    let conflict = doctor(&path, &setup.home(), &["--connections", "--live"]).await;
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(!setup.home().exists());
+}
+
+#[tokio::test]
+async fn connections_fail_locally_for_missing_integration_settings_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "https://router.example.invalid/v1");
+    setup.extra_toml = r#"
+[[mcp_servers]]
+name = "private"
+transport = "http"
+url = "https://private.invalid/mcp"
+header_value_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+
+[[mcp_servers]]
+name = "worker"
+transport = "stdio"
+command = "false"
+env_pass = ["HARNESS_DOCTOR_PRIVATE_MISSING"]
+
+[a2a]
+enabled = true
+token_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+[a2a_peers.private]
+address = "127.0.0.1:8470"
+token_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
+"#;
+    let path = setup.config_path();
+    let default = report(&doctor(&path, &setup.home(), &[]).await, true);
+    assert!(default.get("connections").is_none());
+    let result = report(
+        &doctor(&path, &setup.home(), &["--connections"]).await,
+        false,
+    );
+    let entries = result["connections"].as_array().unwrap();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0]["security"], "tls");
+    assert_eq!(entries[3]["role"], "a2a_peer");
+    assert_eq!(entries[4]["role"], "a2a_listener");
+    assert!(entries[1..]
+        .iter()
+        .all(|e| e["environment"] == "missing_or_invalid"));
+    assert!(!result.to_string().to_lowercase().contains("private"));
+    assert!(result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "integration_environment_unavailable"));
+}
+
+#[tokio::test]
+async fn connections_report_configured_a2a_tls_without_probing_or_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "http://127.0.0.1:1/v1");
+    setup.extra_toml = r#"
+[a2a]
+enabled = true
+bind = "192.0.2.10:1"
+tls_cert = "private-missing-cert.pem"
+tls_key = "private-missing-key.pem"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+
+[a2a_peers.private-legacy]
+address = "127.0.0.1:1"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+
+[a2a_peers.private-secure]
+url = "https://private-peer.example.invalid/a2a"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+"#;
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    let entries = result["connections"].as_array().unwrap();
+    assert_eq!(
+        entries[1..],
+        [
+            json!({"role":"a2a_peer","index":1,"transport":"http","scope":"loopback","security":"plaintext","environment":"available"}),
+            json!({"role":"a2a_peer","index":2,"transport":"http","scope":"network","security":"tls","environment":"available"}),
+            json!({"role":"a2a_listener","index":1,"transport":"http","scope":"network","security":"tls","environment":"available"}),
+        ]
+    );
+    let rendered = result.to_string();
+    assert!(!rendered.to_lowercase().contains("private"));
+    assert!(!rendered.contains("HARNESS_DOCTOR_A2A_FIXTURE_KEY"));
+    assert!(!rendered.contains("192.0.2.10"));
+    assert!(!setup.home().exists());
+}
+
+#[tokio::test]
+async fn connections_flag_a_plaintext_network_provider_without_a_live_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "http://router.example.invalid/v1");
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        false,
+    );
+    assert!(result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "network_plaintext"));
+}
+
+#[tokio::test]
+async fn connections_accept_mapped_loopback_for_chat_completions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "http://[::ffff:127.0.0.1]:1/v1");
+    setup.provider_extra = "api_key_env = 'HARNESS_DOCTOR_FIXTURE_KEY'";
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(result["connections"][0]["scope"], "loopback");
+    assert_eq!(result["connections"][0]["security"], "plaintext");
+    assert_eq!(result["connections"][0]["environment"], "available");
+    assert!(!setup.home().exists());
+}
+
+#[tokio::test]
+async fn connections_keep_accepting_unauthenticated_localhost_with_root_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::new(dir.path(), "http://localhost.:1/v1");
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    assert_eq!(result["connections"][0]["scope"], "loopback");
+    assert_eq!(result["connections"][0]["environment"], "not_required");
+}
+
+#[tokio::test]
+async fn connections_check_provider_header_credentials_without_contact_or_disclosure() {
+    let server = start(vec![]).await;
+    for kind in [
+        "openai-compat",
+        "openai-responses",
+        "anthropic-messages",
+        "gemini-generate-content",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for (valid, env) in [
+            (true, "HARNESS_DOCTOR_FIXTURE_KEY"),
+            (false, "HARNESS_DOCTOR_INVALID_KEY"),
+        ] {
+            let profile = format!("kind = '{kind}'\napi_key_env = '{env}'");
+            let mut setup = Setup::new(dir.path(), &server.url);
+            setup.provider_extra = &profile;
+            let result = report(
+                &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+                valid,
+            );
+            assert_eq!(result["ready"], valid);
+            assert_eq!(
+                result["connections"][0]["environment"],
+                if valid {
+                    "available"
+                } else {
+                    "missing_or_invalid"
+                }
+            );
+            assert!(!result.to_string().contains("PRIVATE-FIXTURE"));
+            assert!(!result.to_string().contains(env));
+            assert!(!setup.home().exists());
+        }
+    }
     assert!(server.requests.lock().unwrap().is_empty());
 }

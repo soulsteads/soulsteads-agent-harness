@@ -59,7 +59,15 @@ fn chat_base_url(cfg: &ProviderConfig) -> Result<(String, bool), HarnessError> {
             .into(),
         )
     };
-    let loopback = url.host_str().is_some_and(|host| {
+    match url.scheme() {
+        "https" => Ok((base, false)),
+        "http" if chat_host_is_loopback(&url) => Ok((base, true)),
+        _ => Err(invalid()),
+    }
+}
+
+pub(crate) fn chat_host_is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
         let host = host.trim_matches(['[', ']']);
         host.eq_ignore_ascii_case("localhost")
             || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
@@ -68,12 +76,7 @@ fn chat_base_url(cfg: &ProviderConfig) -> Result<(String, bool), HarnessError> {
                     ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
                 }
             })
-    });
-    match url.scheme() {
-        "https" => Ok((base, false)),
-        "http" if loopback => Ok((base, true)),
-        _ => Err(invalid()),
-    }
+    })
 }
 
 pub struct OpenAiCompat {
@@ -534,7 +537,10 @@ impl OpenAiCompat {
     async fn send(&self, body: &Value) -> Result<reqwest::Response, HarnessError> {
         let mut rb = self.client.post(&self.url).json(body);
         if let Some(k) = &self.api_key {
-            rb = rb.bearer_auth(k);
+            rb = rb.header(
+                reqwest::header::AUTHORIZATION,
+                super::credential_header(ProviderKind::ChatCompletions, k)?,
+            );
         }
         rb.send()
             .await
