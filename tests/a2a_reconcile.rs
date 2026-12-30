@@ -1929,8 +1929,15 @@ async fn agents_distinguishes_recorded_and_refreshed_claims_without_replaying_or
         .success());
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
     let loaded = soulsteads_harness::config::Config::load(&cfg).unwrap();
+    // Match the canonical project identity of the real report and journal.
+    // Temporary directory spellings can differ on macOS.
+    let project = soulsteads_harness::permitted_workspace(
+        &loaded,
+        loaded.config.grants.workspace.as_deref().unwrap(),
+    )
+    .unwrap();
     let stale = soulsteads_harness::a2a::ReceiptPin {
-        project: loaded.config.grants.workspace.as_deref(),
+        project: Some(project.as_path()),
         peer: "reviewer",
         task_id: "different-task",
         run_id: handoff["run_id"].as_str().unwrap(),
