@@ -447,6 +447,21 @@ async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
     let sent = receipt(dir.path(), &cfg, &session).await;
     assert_eq!(sent["outcome"], "unknown");
     let attempt = sent["attempt_id"].as_str().unwrap();
+    let offline = cli(dir.path(), &cfg)
+        .args(["agents", &session, "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    let report: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(report["entries"][0]["outcome"], "unknown");
+    assert!(!cli(dir.path(), &cfg)
+        .args(["agents", &session, "--refresh", attempt])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
     let updated_hint = route_config(
         dir.path(),
         &model,
@@ -1852,4 +1867,113 @@ async fn each_review_fork_needs_a_fresh_preview_after_another_join() {
         assert_eq!(requests.last().unwrap().matches(answer).count(), 1);
     }
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_distinguishes_recorded_and_refreshed_claims_without_replaying_or_disclosing() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let model = start(model_schedule()).await;
+    let cfg = config(
+        dir.path(),
+        &model,
+        peer.address,
+        &["a2a_send", "a2a_get_task"],
+        "",
+    );
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    assert!(child.wait().await.unwrap().success());
+    let journal = dir
+        .path()
+        .join(format!("home/agents/tester/sessions/{session}.jsonl"));
+    let before = std::fs::read(&journal).unwrap();
+    let report = || {
+        let mut command = cli(dir.path(), &cfg);
+        command.args(["agents", &session, "--json"]);
+        command
+    };
+    let parse = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for private in [
+            TOKEN,
+            "RECOVERY_PEER_TOKEN",
+            "127.0.0.1",
+            "Review the local fixture",
+            ACK_TEXT,
+            "Independent peer report.",
+        ] {
+            assert!(!text.contains(private));
+        }
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let offline = parse(
+        report()
+            .env_remove("RECOVERY_PEER_TOKEN")
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(offline["version"], 1);
+    let handoff = &offline["entries"][0];
+    assert_eq!(handoff["kind"], "handoff");
+    assert_eq!(handoff["state"], "TASK_STATE_WORKING");
+    assert!(handoff["refreshed_state"].is_null());
+    let attempt = handoff["attempt_id"].as_str().unwrap();
+    assert!(!report()
+        .args(["--refresh", "test-task"])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    let loaded = soulsteads_harness::config::Config::load(&cfg).unwrap();
+    let stale = soulsteads_harness::a2a::ReceiptPin {
+        peer: "reviewer",
+        task_id: "different-task",
+        run_id: handoff["run_id"].as_str().unwrap(),
+        receipt_offset: handoff["result"]["record_offset"].as_u64().unwrap() as usize,
+        receipt_sha256: handoff["result"]["record_sha256"].as_str().unwrap(),
+    };
+    let err = soulsteads_harness::a2a::reconcile_selected_task(
+        &loaded.config,
+        &dir.path().join("home"),
+        &session,
+        attempt,
+        Some(stale),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("receipt changed"), "{err}");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    peer.clipped
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let checked = parse(
+        report()
+            .args(["--refresh", attempt])
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(checked["entries"][0]["peer_reported_truncated"], true);
+    assert_eq!(checked["entries"][0]["state"], "TASK_STATE_WORKING");
+    assert_eq!(
+        checked["entries"][0]["refreshed_state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert_eq!(checked["entries"][1]["run_id"], handoff["run_id"]);
+    assert_eq!(parse(report().output().await.unwrap()), offline);
+    config(dir.path(), &model, peer.address, &["a2a_send"], "");
+    assert!(!report()
+        .args(["--refresh", attempt])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
 }

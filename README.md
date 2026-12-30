@@ -35,6 +35,8 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 **Why that matters:** You can give an editing agent write access and keep its reviewer read-only. The lead can get the reviewer’s status and finding even after the lead’s own session restarts, provided the original handoff was recorded. A reported completion isn’t proof the patch is correct, and an uncertain handoff isn’t silently sent again. That’s the difference between a team with clear responsibilities and one long chat where a model plays every role.
 
+In a source build, press **F10** or type `/agents` to [check a handoff](docs/AGENT-NETWORK.md). Follow a peer’s receipt back to the run, see which tools the completion checker cited and compare reviewed edits with files on disk.
+
 [Set up a coordinator and reviewer](docs/PROTOCOLS.md#independent-a2a-peers) · [Try a built-in worker group](docs/DELEGATION.md#fixed-worker-group-with-distinct-review)
 
 ## Keep longer work on track

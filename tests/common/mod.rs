@@ -423,3 +423,21 @@ pub fn mcp_example_bin() -> std::path::PathBuf {
         })
         .clone()
 }
+
+pub fn agent_report(dir: &std::path::Path, session: &str) -> serde_json::Value {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .current_dir(dir)
+        .args([
+            "--config",
+            "tester.toml",
+            "--home",
+            "home",
+            "agents",
+            session,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}

@@ -56,6 +56,13 @@ impl Policy {
         }
     }
 
+    /// Configured grants and hook floors for offline checks of built-in tools.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let mut policy = Self::new(&config.grants, &config.limits);
+        policy.before_tool = config.hooks.before_tool;
+        policy
+    }
+
     /// Err(reason) when the call must not run.
     pub fn authorize_tool(&self, name: &str) -> Result<(), String> {
         if self.granted_tools.contains(name) {

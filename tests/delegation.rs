@@ -1275,6 +1275,15 @@ async fn named_delegate_narrows_tools_and_shares_the_lifetime_reservation() {
     .unwrap();
     assert_eq!(observed["children"][0]["role"], "audit");
     assert_eq!(observed["children"][0]["status"], "completed");
+    let report = common::agent_report(root, &first.session_id);
+    let child = &report["entries"][0];
+    assert_eq!(child["kind"], "child", "{report}");
+    assert_eq!(child["role"], "audit");
+    assert_eq!(child["status"], "completed");
+    assert_eq!(
+        child["child_session"],
+        observed["children"][0]["child_session"]
+    );
     let mut changed = engine.delegation.as_ref().unwrap().clone();
     changed
         .roles

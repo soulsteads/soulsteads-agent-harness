@@ -1,3 +1,4 @@
+mod agent_report;
 mod background_cli;
 mod goal_follow;
 mod operator_goal;
@@ -669,6 +670,17 @@ enum Cmd {
     },
     /// Summarize recorded model usage and tool outcomes across local sessions.
     Stats(operator_stats::Args),
+    /// Inspect configured peers and a session's delegation and local evidence.
+    Agents {
+        session: Option<String>,
+        /// Read this recorded handoff once from its original peer.
+        #[arg(long, requires = "session")]
+        refresh: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect current work in one local project.
     Work {
         /// Select an exact project within the configured workspace.
@@ -1581,6 +1593,7 @@ async fn main() -> ExitCode {
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
             | Cmd::Stats(operator_stats::Args { json: false, .. })
+            | Cmd::Agents { json: false, .. }
             | Cmd::Work { json: false, .. }
             | Cmd::Watch { .. }
             | Cmd::GoalStatus { human: true, .. }
@@ -1669,6 +1682,7 @@ async fn main() -> ExitCode {
                 | Cmd::Chat { .. }
                 | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Stats(_)
+                | Cmd::Agents { refresh: None, .. }
                 | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
@@ -1688,6 +1702,7 @@ async fn main() -> ExitCode {
             Cmd::Run { .. }
                 | Cmd::Sessions { cmd: None, .. }
                 | Cmd::Stats(_)
+                | Cmd::Agents { refresh: None, .. }
                 | Cmd::Work { .. }
                 | Cmd::Show { .. }
                 | Cmd::Observe { .. }
@@ -2346,6 +2361,58 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(&error, jsonl),
         },
+        Cmd::Agents {
+            session,
+            refresh,
+            workspace,
+            json,
+        } => {
+            let mut report = match agent_report::inspect(
+                &loaded,
+                &home,
+                workspace.as_deref(),
+                session.as_deref(),
+            ) {
+                Ok(report) => report,
+                Err(error) => return fail(&error, json),
+            };
+            if let Some(attempt) = refresh {
+                if let Err(error) = report
+                    .refresh(&loaded, &home, &attempt, &CancellationToken::new())
+                    .await
+                {
+                    return fail(&error, json);
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("serializable agent report")
+                );
+            } else {
+                println!(
+                    "Agent {} · session {}",
+                    terminal_safe(&report.agent, false),
+                    terminal_safe(report.session.as_deref().unwrap_or("none"), false)
+                );
+                for note in report.notes() {
+                    println!("! {note}");
+                }
+                if report.entries.is_empty() {
+                    println!("No peers or recorded work.");
+                }
+                for entry in report.entries {
+                    let (kind, name, status) = entry.summary();
+                    println!(
+                        "\n{kind} {} · {}\n{}",
+                        terminal_safe(name, false),
+                        terminal_safe(status, false),
+                        terminal_safe(&entry.detail(), true)
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Cmd::Work {
             workspace,
             limit,
@@ -3728,6 +3795,7 @@ const CHAT_HELP: &str = r"Chat commands
   /storage              Review terminal preferences storage (TUI only)
   /status               Show the model, workspace, session and last turn
   /session              Print the session ID
+  /agents                      Inspect peers and session evidence (TUI, F10)
   /sessions [all] [archived]   Browse project conversations (TUI only)
   /history <text>        Find saved project conversations (TUI only)
   /rename <title>         Give the current conversation a title (TUI only)
@@ -4504,6 +4572,18 @@ async fn chat(
                         _ => {}
                     }
                 }
+                if command == "/agents" {
+                    ui.agents(
+                        &loaded,
+                        &home,
+                        sel.workspace.as_deref(),
+                        session.as_deref(),
+                        arguments,
+                        &wake,
+                    )
+                    .await;
+                    continue;
+                }
                 if command == "/storage" {
                     review_chat_storage(ui, &home, arguments, &ctl, &wake).await;
                     continue;
@@ -4771,6 +4851,22 @@ async fn chat(
             }
             if config_wizard.active() && !matches!(command, "/config" | "/exit" | "/quit") {
                 notice!("Finish with /config save or /config cancel first.");
+                continue;
+            }
+            if command == "/agents" {
+                if let Some(ui) = &view {
+                    ui.agents(
+                        &loaded,
+                        &home,
+                        sel.workspace.as_deref(),
+                        session.as_deref(),
+                        arguments,
+                        &wake,
+                    )
+                    .await;
+                } else {
+                    notice!("Use agents [SESSION] or chat --tui to inspect agent evidence.");
+                }
                 continue;
             }
             if command == "/storage" {

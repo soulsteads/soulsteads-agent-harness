@@ -173,7 +173,7 @@ fn original(
     workspace: &Path,
     attempt: &Attempt,
     budget: &mut u64,
-) -> io::Result<Option<TurnOrigin>> {
+) -> io::Result<Option<(TurnOrigin, Review)>> {
     let id = attempt.reported.unwrap_or(attempt.id);
     let review = match read_manifest_bounded(store.home(), id, budget) {
         Ok(manifest) => manifest.review,
@@ -187,14 +187,14 @@ fn original(
         attempt: attempt.id,
         original: id,
     };
-    let trusted = match review.turn {
-        Some(saved) => saved == origin && id == attempt.id,
+    let trusted = match &review.turn {
+        Some(saved) => saved == &origin && id == attempt.id,
         None => attempt.reported == Some(id),
     };
     if !trusted || review.reverts.is_some() || review.root != workspace {
         return Err(refuse("edit recovery does not match the selected turn"));
     }
-    Ok(Some(origin))
+    Ok(Some((origin, review)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,6 +267,80 @@ fn outcome(home: &Path, id: Uuid) -> io::Result<Value> {
     }
 }
 
+/// A fresh comparison to one applied file. No file contents leave this module.
+#[derive(Serialize)]
+pub struct FileObservation {
+    pub run_id: String,
+    pub attempt_id: Uuid,
+    pub recovery_id: Uuid,
+    pub path: String,
+    pub current: &'static str,
+}
+
+/// Check the same manifest that was attributed to the original turn, without
+/// exporting the before/after bytes or trusting arbitrary paths in tool output.
+pub fn observe_applied(
+    store: &SessionStore,
+    session: &str,
+    workspace: &Path,
+) -> io::Result<(Vec<FileObservation>, bool)> {
+    let _lock = store
+        .lock_existing_for_read(session)
+        .map_err(io::Error::other)?;
+    let (turns, mut limited, blocked) = journal_turns(store, session, workspace, None)?;
+    if blocked {
+        return Err(refuse("session effects are unresolved"));
+    }
+    let mut budget = REVIEW_BYTES;
+    let mut files = Vec::new();
+    let mut batches = 0;
+    for turn in turns {
+        for attempt in &turn.attempts {
+            if batches == MAX_BATCHES {
+                return Ok((files, true));
+            }
+            batches += 1;
+            let Some((origin, review)) =
+                original(store, session, &turn.run, workspace, attempt, &mut budget)?
+            else {
+                limited = true;
+                continue;
+            };
+            let result = read_result(store.home(), origin.original)?;
+            let base = review.current_base();
+            for file in &review.files {
+                if !result
+                    .files
+                    .iter()
+                    .any(|r| r.path == file.path() && r.status == "applied")
+                {
+                    limited = true;
+                    continue;
+                }
+                let current = match base
+                    .as_ref()
+                    .ok()
+                    .and_then(|dir| file.current_parent(dir).ok())
+                    .and_then(|(parent, name)| file.current_version(&parent, name).ok())
+                {
+                    Some("proposed") => "matches_edit",
+                    Some("original") => "original",
+                    Some("changed") => "changed",
+                    _ => "unavailable",
+                };
+                files.push(FileObservation {
+                    run_id: turn.run.clone(),
+                    attempt_id: attempt.id,
+                    recovery_id: origin.original,
+                    path: file.path().to_owned(),
+                    current,
+                });
+            }
+        }
+    }
+    Ok((files, limited))
+}
+
 /// Show only local journal attribution, file paths, and recorded outcomes.
 pub fn list(
     store: &SessionStore,
@@ -289,7 +363,7 @@ pub fn list(
         shown += turn.attempts.len();
         let mut edits = Vec::new();
         for attempt in &turn.attempts {
-            let Some(origin) =
+            let Some((origin, _)) =
                 original(store, session, &turn.run, workspace, attempt, &mut budget)?
             else {
                 edits.push(json!({"attempt":attempt.id,"recovery":null,"recorded":null}));
@@ -338,7 +412,8 @@ pub fn preview(
     let mut budget = REVIEW_BYTES;
     let turn = turns.front().expect("a selected turn was required");
     for attempt in &turn.attempts {
-        let Some(origin) = original(store, session, run, workspace, attempt, &mut budget)? else {
+        let Some((origin, _)) = original(store, session, run, workspace, attempt, &mut budget)?
+        else {
             continue;
         };
         if id != origin.original {

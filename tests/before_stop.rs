@@ -295,6 +295,19 @@ async fn complete_finalizes_once_with_cited_evidence_and_no_recursion() {
         .iter()
         .find(|v| v["kind"] == "before_stop_decision")
         .unwrap();
+    let report = agent_report(&f.setup_dir, &o.session_id);
+    let check = &report["entries"][0]["last_check"];
+    assert_eq!(check["decision"], "complete");
+    assert_eq!(check["citations"][0]["source"], "worker");
+    assert_eq!(
+        check["citations"][0]["attempt_id"],
+        dec["evidence"][0]["ref"]
+    );
+    assert_eq!(check["citations"][0]["tool"], "write_file");
+    assert_eq!(check["citations"][0]["status"], "ok");
+    assert!(!report
+        .to_string()
+        .contains("tool result shows the criterion"));
     assert_eq!(dec["checks"], 1);
     assert_eq!(dec["turns"], 3);
     assert_eq!(dec["evidence"][0]["ref"].as_str().unwrap().len(), 36);

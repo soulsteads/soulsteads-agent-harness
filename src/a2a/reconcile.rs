@@ -39,13 +39,33 @@ pub async fn reconcile_peer_task(
     attempt: &str,
     cancel: &CancellationToken,
 ) -> Result<ReconciledTask, HarnessError> {
+    reconcile_selected_task(config, home, session, attempt, None, cancel).await
+}
+
+/// Bind an interactive selection to the same receipt even if the journal
+/// changed between opening a report and asking for a network read.
+pub struct ReceiptPin<'a> {
+    pub peer: &'a str,
+    pub task_id: &'a str,
+    pub run_id: &'a str,
+    pub receipt_offset: usize,
+    pub receipt_sha256: &'a str,
+}
+
+pub async fn reconcile_selected_task(
+    config: &Config,
+    home: &Path,
+    session: &str,
+    attempt: &str,
+    selection: Option<ReceiptPin<'_>>,
+    cancel: &CancellationToken,
+) -> Result<ReconciledTask, HarnessError> {
     let error = HarnessError::A2aReadback;
     if cancel.is_cancelled() {
         return Err(error("reconciliation_cancelled: no task read dispatched"));
     }
     config.validate()?;
-    let mut policy = Policy::new(&config.grants, &config.limits);
-    policy.before_tool = config.hooks.before_tool;
+    let policy = Policy::from_config(config);
     authorize(&policy)?;
     if config
         .grants
@@ -58,6 +78,15 @@ pub async fn reconcile_peer_task(
     let store = SessionStore::new(home, &config.agent.id).with_single_link(true);
     let _lock = store.lock_existing_for_read(session)?;
     let binding = receipts::reconciliation(&store, session, attempt, &config.a2a_peers)?;
+    if selection.is_some_and(|pin| {
+        pin.peer != binding.peer
+            || pin.task_id != binding.task_id
+            || pin.run_id != binding.run_id
+            || pin.receipt_offset != binding.receipt_offset
+            || pin.receipt_sha256 != binding.receipt_sha256
+    }) {
+        return Err(error("receipt changed, reopen the report"));
+    }
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => {

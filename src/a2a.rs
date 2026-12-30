@@ -30,7 +30,7 @@ pub(crate) fn valid_review_source(peer: &str, task_id: &str) -> bool {
     crate::config::valid_a2a_alias(peer) && client::valid_task_id(task_id)
 }
 pub(crate) use reconcile::authorize as authorize_reconciliation;
-pub use reconcile::{reconcile_peer_task, ReconciledTask};
+pub use reconcile::{reconcile_peer_task, reconcile_selected_task, ReceiptPin, ReconciledTask};
 
 use crate::config::Loaded;
 use crate::engine::{RunOutcome, RunRequest};

@@ -2219,7 +2219,7 @@ async fn tui_reviews_every_fragment_of_a_file_before_writing_it_once() {
     ])
     .await;
     let mut s = Setup::new(temp.path(), &srv.url);
-    s.tools = &["edit_files"];
+    s.tools = &["edit_files", "read_file"];
     let a = s.workspace().join("a.txt");
     let original = "before767\nλ old\tend after934";
     std::fs::write(&a, original).unwrap();
@@ -2250,6 +2250,23 @@ async fn tui_reviews_every_fragment_of_a_file_before_writing_it_once() {
         "before767\nλ new\nrow\tdone after934"
     );
     assert_eq!(std::fs::read_dir(s.workspace()).unwrap().count(), 2);
+    pty.type_bytes(b"/agents\r");
+    assert!(
+        pty.wait_for_rendered("Enter related", 5),
+        "{}",
+        pty.rendered_text()
+    );
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("File a.txt", 5));
+    assert!(pty.rendered_text().contains("matches_edit"));
+    assert!(!pty.rendered_text().contains("before767"));
+    pty.resize(52, 16);
+    assert!(pty.wait_for_rendered("Local comparison", 5));
+    pty.type_bytes(b"\r");
+    assert!(pty.wait_for_rendered("tool results", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Compose", 5));
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
 }
@@ -2710,4 +2727,30 @@ async fn tui_searches_saved_project_replies_locally_and_reopens_the_match() {
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("Project Alpha"));
     assert!(!requests[2].contains("Project Beta") && !requests[2].contains("/history"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_can_draft_a_handoff_without_dispatch_or_replacing_the_composer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(vec![]).await;
+    let mut setup = Setup::new(dir.path(), &server.url);
+    setup.tools = &["a2a_send"];
+    setup.extra_toml =
+        "[a2a_peers.reviewer]\naddress='127.0.0.1:1'\ntoken_env='UNSET_REVIEW_TOKEN'\n";
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &setup.config_path(), &setup.home(), true, true, true);
+    assert!(pty.wait_for_rendered("Compose", 5));
+    pty.type_bytes(b"/agents\r");
+    assert!(pty.wait_for_rendered("d draft task", 5));
+    pty.type_bytes(b"d\r");
+    assert!(pty.wait_for_rendered("Use a2a_send with peer reviewer", 5));
+    pty.type_bytes(b"\x1b[21~");
+    assert!(pty.wait_for_rendered("Agent network", 5));
+    pty.type_bytes(b"d");
+    assert!(pty.wait_for_rendered("Save or clear your draft first", 5));
+    pty.type_bytes(b"\x1b");
+    assert!(pty.wait_for_rendered("Use a2a_send with peer reviewer", 5));
+    pty.type_bytes(b"\x15/exit\r");
+    assert_eq!(finish(child, 5).0, Some(0));
+    assert!(server.requests.lock().unwrap().is_empty());
 }
