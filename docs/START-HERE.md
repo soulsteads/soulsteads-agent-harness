@@ -153,6 +153,7 @@ The conversation appears above a fixed multiline composer.
 | Esc | Cancel the active turn and keep the unsent draft |
 | F2 | Expand tool activity |
 | F9 | Open draft actions |
+| F10 or `/agents` | [Inspect peers and session evidence](AGENT-NETWORK.md) while idle (source build) |
 | Page Up / Page Down | Scroll the conversation |
 
 The current source build adjusts the composer and shortcut hints to the terminal
@@ -175,10 +176,6 @@ answer. Copy does not use the clipped display text: exact source is retained up
 to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
 Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
-
-In the current source build, press F10 or enter `/agents` while idle to
-[inspect peers and session evidence](AGENT-NETWORK.md). Opening this view
-leaves any draft intact and makes no network requests.
 
 ### Answer an agent question
 
