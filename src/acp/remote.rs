@@ -1,4 +1,6 @@
-//! One ACP v1 JSON-RPC message per WebSocket text message.
+//! Authenticated ACP v1 over WebSocket and Streamable HTTP.
+
+mod streamable;
 
 use super::{
     serve_connection, Conn, RemoteAttachment, RemoteScope, MAX_FRAME_BYTES, SHUTDOWN_GRACE,
@@ -14,17 +16,15 @@ use axum::http::{Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::SinkExt;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -32,7 +32,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
-use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -49,14 +48,15 @@ const MAX_QUEUED_UPDATES: usize = 8_192;
 const MAX_QUEUED_UPDATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MESSAGES_PER_SECOND: usize = 256;
 const MAX_TOKEN_BYTES: usize = 128;
-const MAX_TLS_KEY_BYTES: usize = 64 * 1024;
-const MAX_TLS_CHAIN_BYTES: usize = 256 * 1024;
 
 struct Listener {
     loaded: Arc<Loaded>,
     home: PathBuf,
     scope: Arc<RemoteScope>,
     token_hash: [u8; 32],
+    http: Mutex<HashMap<Uuid, Arc<streamable::Client>>>,
+    clients: Arc<Semaphore>,
+    posts: Semaphore,
     stop: CancellationToken,
 }
 
@@ -65,7 +65,7 @@ fn config(message: impl Into<String>) -> HarnessError {
 }
 
 /// Start the explicit listener. Cleartext binds are loopback-only.
-pub async fn serve_websocket(
+pub async fn serve_remote(
     loaded: Loaded,
     home: PathBuf,
     bind: SocketAddr,
@@ -80,13 +80,11 @@ pub async fn serve_websocket(
         .is_some_and(|c| c.private_memory)
     {
         return Err(config(
-            "[agent.context] private_memory is unavailable over ACP WebSocket",
+            "[agent.context] private_memory is unavailable over remote ACP",
         ));
     }
     if tls.is_none() && !bind.ip().is_loopback() {
-        return Err(config(
-            "ACP WebSocket requires TLS on non-loopback listeners",
-        ));
+        return Err(config("Remote ACP requires TLS on non-loopback listeners"));
     }
 
     let workspace = loaded
@@ -94,7 +92,7 @@ pub async fn serve_websocket(
         .grants
         .workspace
         .as_ref()
-        .ok_or_else(|| config("ACP WebSocket requires an explicit grants.workspace"))?;
+        .ok_or_else(|| config("Remote ACP requires an explicit grants.workspace"))?;
     let workspace = permitted_workspace(&loaded, workspace)?;
     // SAFETY: geteuid takes no arguments.
     let uid = unsafe { libc::geteuid() };
@@ -102,17 +100,17 @@ pub async fn serve_websocket(
     let home = home.canonicalize()?;
     let state = home.metadata()?;
     if state.uid() != uid || state.mode() & 0o077 != 0 {
-        return Err(config("ACP WebSocket requires an owner-only state home"));
+        return Err(config("Remote ACP requires an owner-only state home"));
     }
     if workspace.starts_with(&home) || home.starts_with(&workspace) {
         return Err(config(
-            "ACP WebSocket state home and workspace must be disjoint",
+            "Remote ACP state home and workspace must be disjoint",
         ));
     }
     let config_path = loaded.config_file.canonicalize()?;
     if config_path.starts_with(&workspace) {
         return Err(config(
-            "ACP WebSocket configuration must be outside the workspace",
+            "Remote ACP configuration must be outside the workspace",
         ));
     }
     let cfg = &loaded.config;
@@ -131,19 +129,24 @@ pub async fn serve_websocket(
         })
     {
         return Err(config(
-            "ACP WebSocket cannot use delegation or background command jobs",
+            "Remote ACP cannot use delegation or background command jobs",
         ));
     }
     if cfg.trusted_launch.is_some() {
-        return Err(config("ACP WebSocket does not support [trusted_launch]"));
+        return Err(config("Remote ACP does not support [trusted_launch]"));
     }
     if cfg.grants_commands() {
         return Err(config(
-            "ACP WebSocket does not support foreground run_command grants",
+            "Remote ACP does not support foreground run_command grants",
         ));
     }
 
-    let token = private_bytes(&token_file, &workspace, MAX_TOKEN_BYTES + 2, "bearer token")?;
+    let token = crate::tls::private_bytes(
+        &token_file,
+        Some(&workspace),
+        MAX_TOKEN_BYTES + 2,
+        "bearer token",
+    )?;
     let token = token.strip_suffix(b"\n").unwrap_or(&token);
     let token = token.strip_suffix(b"\r").unwrap_or(token);
     if !(32..=MAX_TOKEN_BYTES).contains(&token.len())
@@ -152,12 +155,12 @@ pub async fn serve_websocket(
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(b))
     {
         return Err(config(
-            "ACP WebSocket token must contain 32 to 128 bearer characters",
+            "Remote ACP token must contain 32 to 128 bearer characters",
         ));
     }
     let token_hash = Sha256::digest(token).into();
     let tls = tls
-        .map(|(cert, key)| tls_acceptor(&workspace, &cert, &key))
+        .map(|(cert, key)| crate::tls::acceptor(Some(&workspace), &cert, &key, true))
         .transpose()?;
     build_engine_with(
         &loaded,
@@ -178,6 +181,9 @@ pub async fn serve_websocket(
             attachments: Mutex::new(HashMap::new()),
         }),
         token_hash,
+        http: Mutex::new(HashMap::new()),
+        clients: Arc::new(Semaphore::new(MAX_CONNECTIONS as usize)),
+        posts: Semaphore::new(MAX_CONNECTIONS as usize),
         stop: CancellationToken::new(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
@@ -185,6 +191,8 @@ pub async fn serve_websocket(
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     eprintln!("acp websocket: listening on {scheme}://{local}/acp");
+    let http = if tls.is_some() { "https" } else { "http" };
+    eprintln!("acp http: listening on {http}://{local}/acp");
     let result = loop {
         let accepted = tokio::select! {
             _ = &mut interrupt => break Ok(()),
@@ -214,103 +222,19 @@ pub async fn serve_websocket(
     };
     drop(listener);
     state.stop.cancel();
-    // A permit is held through WebSocket shutdown and turn teardown.
-    if tokio::time::timeout(
-        SHUTDOWN_GRACE + HANDSHAKE_TIMEOUT + WRITE_TIMEOUT,
-        permits.acquire_many(MAX_CONNECTIONS),
-    )
+    // Wait for both physical sockets and logical ACP connections to drain.
+    if tokio::time::timeout(SHUTDOWN_GRACE + HANDSHAKE_TIMEOUT + WRITE_TIMEOUT, async {
+        let _sockets = permits.acquire_many(MAX_CONNECTIONS).await;
+        let _clients = state.clients.acquire_many(MAX_CONNECTIONS).await;
+    })
     .await
     .is_err()
     {
         return Err(HarnessError::Io(
-            "ACP WebSocket shutdown did not drain all connections".into(),
+            "Remote ACP shutdown did not drain all connections".into(),
         ));
     }
     result.map_err(Into::into)
-}
-
-fn private_bytes(
-    path: &Path,
-    workspace: &Path,
-    max: usize,
-    label: &str,
-) -> Result<Vec<u8>, HarnessError> {
-    let refuse = || {
-        config(format!("ACP WebSocket {label} requires a bounded, owner-only, single-link regular file outside the workspace"))
-    };
-    let canonical = path.canonicalize().map_err(|_| refuse())?;
-    if canonical.starts_with(workspace) {
-        return Err(refuse());
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| refuse())?;
-    let meta = file.metadata().map_err(|_| refuse())?;
-    let stable = path.canonicalize().map_err(|_| refuse())?;
-    let named = stable.metadata().map_err(|_| refuse())?;
-    if stable != canonical
-        || named.dev() != meta.dev()
-        || named.ino() != meta.ino()
-        || !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-        || meta.nlink() != 1
-        || meta.len() > max as u64
-    {
-        return Err(refuse());
-    }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| refuse())?;
-    if bytes.len() > max {
-        return Err(refuse());
-    }
-    Ok(bytes)
-}
-
-fn tls_acceptor(workspace: &Path, chain: &Path, key: &Path) -> Result<TlsAcceptor, HarnessError> {
-    let invalid_chain = || {
-        config("ACP WebSocket TLS certificate chain requires a bounded regular PEM file outside the workspace")
-    };
-    let canonical = chain.canonicalize().map_err(|_| invalid_chain())?;
-    if canonical.starts_with(workspace) {
-        return Err(invalid_chain());
-    }
-    let chain = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(canonical)
-        .map_err(|_| invalid_chain())?;
-    if !chain.metadata().map_err(|_| invalid_chain())?.is_file() {
-        return Err(invalid_chain());
-    }
-    let mut pem = Vec::new();
-    chain
-        .take(MAX_TLS_CHAIN_BYTES as u64 + 1)
-        .read_to_end(&mut pem)
-        .map_err(|_| invalid_chain())?;
-    if pem.len() > MAX_TLS_CHAIN_BYTES {
-        return Err(invalid_chain());
-    }
-    let certificates = CertificateDer::pem_slice_iter(&pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| config("ACP WebSocket TLS certificate chain is invalid"))?;
-    let key = private_bytes(key, workspace, MAX_TLS_KEY_BYTES, "TLS key")?;
-    let key = PrivateKeyDer::from_pem_slice(&key)
-        .map_err(|_| config("ACP WebSocket TLS private key is invalid"))?;
-    let settings = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| config("ACP WebSocket TLS versions are unavailable"))?
-    .with_no_client_auth()
-    .with_single_cert(certificates, key)
-    .map_err(|_| config("ACP WebSocket TLS certificate and key are incompatible"))?;
-    Ok(TlsAcceptor::from(Arc::new(settings)))
 }
 
 async fn serve_http(
@@ -319,12 +243,18 @@ async fn serve_http(
     permit: Arc<OwnedSemaphorePermit>,
 ) {
     let stop = state.stop.clone();
-    let service = hyper::service::service_fn(move |request| {
+    let first = Arc::new(Notify::new());
+    let started = first.clone();
+    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+        started.notify_one();
+        let version = request.version();
         let state = state.clone();
         let permit = permit.clone();
         async move {
-            let mut response = upgrade(request, state, permit).await;
-            if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let mut response = dispatch(request, state, permit).await;
+            if version != hyper::Version::HTTP_2
+                && response.status() != StatusCode::SWITCHING_PROTOCOLS
+            {
                 response
                     .headers_mut()
                     .insert(CONNECTION, axum::http::HeaderValue::from_static("close"));
@@ -332,38 +262,56 @@ async fn serve_http(
             Ok::<_, std::convert::Infallible>(response)
         }
     });
-    let connection = http1::Builder::new()
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(HANDSHAKE_TIMEOUT)
         .max_headers(32)
-        .max_buf_size(16 * 1024)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades();
+        .max_buf_size(16 * 1024);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(64)
+        .max_header_list_size(16 * 1024)
+        .keep_alive_interval(HEARTBEAT)
+        .keep_alive_timeout(HEARTBEAT);
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+    // Protocol detection happens before the HTTP/1 header deadline starts.
+    let idle = async {
+        if tokio::time::timeout(HANDSHAKE_TIMEOUT, first.notified())
+            .await
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         _ = stop.cancelled() => {}
+        _ = idle => {}
         _ = connection => {}
     }
 }
 
-async fn upgrade(
+async fn dispatch(
     request: Request<Incoming>,
     state: Arc<Listener>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Response {
-    let (mut parts, _body) = request.into_parts();
-    if parts.uri.path() != "/acp" || parts.uri.scheme().is_some() || parts.uri.authority().is_some()
+    let (mut parts, body) = request.into_parts();
+    if parts.uri.path() != "/acp"
+        || (parts.version != hyper::Version::HTTP_2
+            && (parts.uri.scheme().is_some() || parts.uri.authority().is_some()))
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if parts.method != Method::GET {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
     if parts.uri.query().is_some()
-        || parts.headers.contains_key(TRANSFER_ENCODING)
-        || parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .is_some_and(|length| length != "0")
+        || (parts.method != Method::POST
+            && (parts.headers.contains_key(TRANSFER_ENCODING)
+                || parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .is_some_and(|length| length != "0")))
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -387,6 +335,17 @@ async fn upgrade(
     {
         return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response();
     }
+    if !parts.headers.contains_key(hyper::header::UPGRADE) {
+        if parts.version != hyper::Version::HTTP_2 {
+            return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+        }
+        return streamable::handle(state, parts, body)
+            .await
+            .unwrap_or_else(|status| status.into_response());
+    }
+    let Ok(client) = state.clients.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(upgrade) => upgrade,
         Err(error) => return error.into_response(),
@@ -399,7 +358,7 @@ async fn upgrade(
         .max_frame_size(MAX_FRAME_BYTES)
         .max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let _permit = permit;
+            let _permit = (permit, client);
             serve_socket(socket, state, id).await;
         });
     response
@@ -411,6 +370,28 @@ async fn upgrade(
 async fn serve_socket(socket: WebSocket, listener: Arc<Listener>, id: Uuid) {
     let (to_acp, from_socket) = mpsc::channel(CHANNEL_SLOTS);
     let (to_socket, from_acp) = mpsc::channel(CHANNEL_SLOTS);
+    let wire = new_wire(&listener);
+    let driver = drive_socket(socket, to_acp, from_acp, wire.clone());
+    let agent = run_agent(&listener, id, wire, from_socket, to_socket);
+    tokio::join!(driver, agent);
+}
+
+fn new_wire(listener: &Listener) -> Arc<Wire> {
+    Arc::new(Wire {
+        cancel: listener.stop.child_token(),
+        updates: Mutex::new(QueuedUpdates::default()),
+        capacity: Notify::new(),
+        turns: Mutex::new(ActiveTurns::default()),
+    })
+}
+
+async fn run_agent(
+    listener: &Listener,
+    id: Uuid,
+    wire: Arc<Wire>,
+    from_socket: mpsc::Receiver<String>,
+    to_socket: mpsc::Sender<String>,
+) {
     let recv = futures::stream::unfold(from_socket, |mut receiver| async move {
         receiver
             .recv()
@@ -424,25 +405,18 @@ async fn serve_socket(socket: WebSocket, listener: Arc<Listener>, id: Uuid) {
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         Ok::<_, io::Error>(sender)
     });
-    let wire = Arc::new(Wire {
-        cancel: listener.stop.child_token(),
-        updates: Mutex::new(QueuedUpdates::default()),
-        capacity: Notify::new(),
-        turns: Mutex::new(ActiveTurns::default()),
-    });
     let attachment = RemoteAttachment {
         id,
         scope: listener.scope.clone(),
         wire: wire.clone(),
     };
-    let driver = drive_socket(socket, to_acp, from_acp, wire);
-    let agent = serve_connection(
+    let _ = serve_connection(
         listener.loaded.clone(),
         listener.home.clone(),
         agent_client_protocol::Lines::new(Box::pin(send), Box::pin(recv)),
-        super::Surface::WebSocket(attachment),
-    );
-    let (_wire, _agent) = tokio::join!(driver, agent);
+        super::Surface::Remote(attachment),
+    )
+    .await;
 }
 
 async fn drive_socket(
@@ -556,6 +530,10 @@ impl Requests {
             Ok(value) => value,
             Err(_) => return Admission::Reject(-32700, "Parse error"),
         };
+        self.admit_json(value, text.len())
+    }
+
+    fn admit_json(&mut self, value: Value, size: usize) -> Admission {
         let invalid = Admission::Reject(-32600, "Invalid Request");
         let Some(object) = value.as_object() else {
             return invalid;
@@ -591,16 +569,16 @@ impl Requests {
                 }
                 if self.ids.len() >= MAX_REQUEST_IDS
                     || self.pending >= MAX_OUTSTANDING
-                    || self.pending_bytes + text.len() > MAX_OUTSTANDING_BYTES
+                    || self.pending_bytes + size > MAX_OUTSTANDING_BYTES
                 {
                     return Admission::Close;
                 }
                 if method == "initialize" {
                     self.initialize_id = Some(id.clone());
                 }
-                self.ids.insert(id, Some(text.len()));
+                self.ids.insert(id, Some(size));
                 self.pending += 1;
-                self.pending_bytes += text.len();
+                self.pending_bytes += size;
             }
         } else if !self.initialized
             || id.is_none()
@@ -712,7 +690,7 @@ impl Wire {
         if self.cancel.is_cancelled() {
             return Err(super::rpc(
                 Error::internal_error(),
-                "ACP WebSocket connection is closing",
+                "Remote ACP connection is closing",
                 Value::Null,
             ));
         }
@@ -736,7 +714,7 @@ impl Wire {
             self.cancel.cancel();
             return Err(super::rpc(
                 Error::internal_error(),
-                "ACP WebSocket outgoing queue limit reached",
+                "Remote ACP outgoing queue limit reached",
                 Value::Null,
             ));
         }
@@ -775,7 +753,7 @@ impl Wire {
         let closed = || {
             super::rpc(
                 Error::internal_error(),
-                "ACP WebSocket connection is closing",
+                "Remote ACP connection is closing",
                 Value::Null,
             )
         };

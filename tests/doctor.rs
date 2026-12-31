@@ -17,6 +17,10 @@ async fn doctor(profile: &Path, home: &Path, opts: &[&str]) -> Output {
         .args(["doctor", "--json"])
         .args(opts)
         .env("HARNESS_DOCTOR_FIXTURE_KEY", "PRIVATE-FIXTURE-CREDENTIAL")
+        .env(
+            "HARNESS_DOCTOR_A2A_FIXTURE_KEY",
+            "PRIVATE-A2A-FIXTURE-CREDENTIAL-ONLY",
+        )
         .env("HARNESS_DOCTOR_INVALID_KEY", "PRIVATE-FIXTURE\nINVALID")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("http_proxy", "http://127.0.0.1:1")
@@ -387,6 +391,46 @@ token_env = "HARNESS_DOCTOR_PRIVATE_MISSING"
         .unwrap()
         .iter()
         .any(|f| f["code"] == "integration_environment_unavailable"));
+}
+
+#[tokio::test]
+async fn connections_report_configured_a2a_tls_without_probing_or_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(dir.path(), "http://127.0.0.1:1/v1");
+    setup.extra_toml = r#"
+[a2a]
+enabled = true
+bind = "192.0.2.10:1"
+tls_cert = "private-missing-cert.pem"
+tls_key = "private-missing-key.pem"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+
+[a2a_peers.private-legacy]
+address = "127.0.0.1:1"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+
+[a2a_peers.private-secure]
+url = "https://private-peer.example.invalid/a2a"
+token_env = "HARNESS_DOCTOR_A2A_FIXTURE_KEY"
+"#;
+    let result = report(
+        &doctor(&setup.config_path(), &setup.home(), &["--connections"]).await,
+        true,
+    );
+    let entries = result["connections"].as_array().unwrap();
+    assert_eq!(
+        entries[1..],
+        [
+            json!({"role":"a2a_peer","index":1,"transport":"http","scope":"loopback","security":"plaintext","environment":"available"}),
+            json!({"role":"a2a_peer","index":2,"transport":"http","scope":"network","security":"tls","environment":"available"}),
+            json!({"role":"a2a_listener","index":1,"transport":"http","scope":"network","security":"tls","environment":"available"}),
+        ]
+    );
+    let rendered = result.to_string();
+    assert!(!rendered.to_lowercase().contains("private"));
+    assert!(!rendered.contains("HARNESS_DOCTOR_A2A_FIXTURE_KEY"));
+    assert!(!rendered.contains("192.0.2.10"));
+    assert!(!setup.home().exists());
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! Soulsteads native agent harness: one execution engine shared by every
 //! surface (CLI, ACP and A2A). It provides an MCP client (`mcp`) and a bounded
-//! loopback A2A server and client (`a2a`), including approved sends and
+//! A2A server and client (`a2a`), including approved sends and
 //! operator task readback. There is no MCP server surface.
 //!
 //! Layering: `engine` drives `provider` (model) and `tools` (effects) under a

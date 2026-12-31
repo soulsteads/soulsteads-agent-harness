@@ -37,8 +37,9 @@ prompt that specified the required line.
 - Inspect actual effects before resuming an interrupted mutating task.
   Unknown effects need an explicit acknowledgement. Local usage records
   provide an [admission threshold](OPERATIONS.md#context-checkpoints-and-usage).
-- Independent A2A peers use named loopback connections and explicit send
-  approval. The operator can recover receipts and read known task IDs. An
+- Independent A2A peers use configured loopback addresses or HTTPS URLs and
+  explicit send approval. Network transport tests use local certificates and
+  synthetic models. The operator can recover receipts and read known task IDs. An
   agent may also be granted explicit `a2a_get_task` or `a2a_wait` tools.
   Real-model delegated teams and integrated long-context recovery remain
   outside the recorded live qualification.

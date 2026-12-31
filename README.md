@@ -48,7 +48,7 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 In the terminal UI, expand individual turns to see which tools ran and whether they completed. Reopen an earlier session and continue from the same composer.
 
-**Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
+**Source preview.** Connect named A2A peers locally or [over HTTPS](docs/PROTOCOLS.md#a2a-over-https). Native ACP clients can use [WebSocket](docs/PROTOCOLS.md#acp-over-websocket) or [Streamable HTTP](docs/PROTOCOLS.md#acp-over-streamable-http). The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
 
 <a name="what-you-can-do"></a>
 

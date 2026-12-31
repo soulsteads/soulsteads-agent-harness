@@ -19,8 +19,8 @@ reimplementing its behavior.
 ```mermaid
 flowchart LR
     C[CLI: run or chat] --> E[Engine]
-    ACP[ACP stdio adapter] --> E
-    A2A[A2A loopback adapter] --> E
+    ACP[ACP stdio and remote adapter] --> E
+    A2A[A2A HTTP and HTTPS adapter] --> E
     E --> P[Provider adapter]
     E --> G[Grant and approval policy]
     E --> T[Built-in and admitted tools]
@@ -115,13 +115,11 @@ of a recorded attempt, not exactly-once effects.
 
 ## Client and API boundaries
 
-The CLI is the primary operator boundary: it starts or resumes runs and offers
-read-only session, evidence, job, and observation views. ACP is a stdio agent
-adapter whose `session/new`, prompt, load, resume, update, and permission
-flows project the same engine events and policy; it does not bypass local
-journal checks ([`acp.rs`](../src/acp.rs)). A2A is separately configured,
-loopback-only, and maps one accepted task to one engine run; it has its own
-bounded server/client subset while retaining the same execution core
+The CLI starts or resumes runs and offers read-only session, evidence,
+job and observation views. ACP runs over stdio, WebSocket or HTTP/2.
+All three transports use the same engine events, policy and local journal
+checks ([`acp.rs`](../src/acp.rs)). A2A is separately configured and
+requires TLS off loopback. Each accepted task maps to one engine run
 ([`a2a.rs`](../src/a2a.rs)). These adapters do not promise cross-harness
 history portability, automatic recovery of remote effects, or a background
 service. Consult [recorded qualification limits](QUALIFICATION.md) before

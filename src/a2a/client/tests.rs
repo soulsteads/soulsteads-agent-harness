@@ -8,7 +8,7 @@ use std::sync::{
 const TOKEN: &str = "synthetic-test-credential-for-peer";
 
 #[test]
-fn grant_requires_a_pinned_loopback_peer_and_cannot_set_allow() {
+fn grant_requires_a_pinned_peer_and_cannot_set_allow() {
     let dir = tempfile::tempdir().unwrap();
     let source = format!(
         "[agent]\nid = 'coordinator'\n[grants]\nworkspace = {:?}\ntools = ['a2a_send']\n",
@@ -21,7 +21,25 @@ fn grant_requires_a_pinned_loopback_peer_and_cannot_set_allow() {
         std::fs::write(&path, format!("{source}{extra}")).unwrap();
         Config::load(&path)
     };
-    assert!(config(valid_peer).is_ok());
+    let legacy = config(valid_peer).unwrap();
+    assert_eq!(
+        serde_json::to_string(&legacy.config.a2a_peers["reviewer"]).unwrap(),
+        r#"{"address":"127.0.0.1:9999","token_env":"FIXTURE_A2A"}"#
+    );
+    let https = valid_peer.replace(
+        "address = '127.0.0.1:9999'",
+        "url = 'https://reviewer.example/a2a'",
+    );
+    assert!(config(&https).is_ok());
+    for bad in [
+        https.replace("https:", "http:"),
+        https.replace("reviewer.example", "user@reviewer.example"),
+        https.replace("/a2a'", "/a2a?x'"),
+        format!("{https}address = '127.0.0.1:9999'"),
+        format!("{https}ca_pem = 'not a certificate'"),
+    ] {
+        assert!(config(&bad).is_err(), "{bad}");
+    }
     for invalid in [
         String::new(),
         valid_peer.replace("127.0.0.1", "192.0.2.1"),
@@ -349,7 +367,9 @@ async fn redirect_stays_unknown_and_never_reaches_its_target() {
         peers: BTreeMap::from([(
             "reviewer".into(),
             A2aPeerConfig {
-                address,
+                address: Some(address),
+                url: None,
+                ca_pem: None,
                 token_env: token_env.clone(),
             },
         )]),
@@ -374,7 +394,9 @@ fn task_tool(waits: bool, address: std::net::SocketAddr, token_env: &str) -> Tas
         peers: BTreeMap::from([(
             "reviewer".into(),
             A2aPeerConfig {
-                address,
+                address: Some(address),
+                url: None,
+                ca_pem: None,
                 token_env: token_env.into(),
             },
         )]),

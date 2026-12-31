@@ -1,5 +1,5 @@
 //! ACP (Agent Client Protocol, agentclientprotocol.com) agent surface over
-//! stdio and operator-configured WebSocket connections.
+//! stdio and operator-configured remote connections.
 //!
 //! This is a thin protocol adapter: every prompt turn runs the same
 //! [`Engine::run`](crate::Engine::run) (same policy, journal, limits) as the
@@ -37,11 +37,12 @@ mod commands;
 mod controls;
 mod planning;
 mod question;
+mod remote;
 mod skill_picker;
 mod steering;
-mod websocket;
 
-pub use websocket::serve_websocket;
+pub use remote::serve_remote;
+pub use remote::serve_remote as serve_websocket;
 
 /// Largest accepted protocol frame (one JSON-RPC line). A longer line closes
 /// the connection (the peer is told nothing: the frame cannot be trusted to
@@ -198,7 +199,7 @@ struct RemoteScope {
 struct RemoteAttachment {
     scope: Arc<RemoteScope>,
     id: uuid::Uuid,
-    wire: Arc<websocket::Wire>,
+    wire: Arc<remote::Wire>,
 }
 
 impl Drop for RemoteAttachment {
@@ -211,7 +212,7 @@ impl Drop for RemoteAttachment {
     }
 }
 
-/// Reserve one in-flight WebSocket load without making it a prompt owner.
+/// Reserve one in-flight remote load without making it a prompt owner.
 struct LoadReservation {
     shared: Arc<Shared>,
     sid: String,
@@ -472,7 +473,7 @@ struct AcpSink {
     streamed: std::sync::atomic::AtomicBool,
     steering: Option<Arc<Session>>,
     terminal_goal_view: Option<Mutex<Option<GoalView>>>,
-    wire: Option<Arc<websocket::Wire>>,
+    wire: Option<Arc<remote::Wire>>,
 }
 
 impl EventSink for AcpSink {
@@ -520,7 +521,7 @@ impl EventSink for AcpSink {
 
 fn notify<N: acp::JsonRpcNotification>(
     cx: &Conn,
-    wire: Option<&websocket::Wire>,
+    wire: Option<&remote::Wire>,
     notification: N,
 ) -> Result<(), acp::Error> {
     match wire {
@@ -934,7 +935,7 @@ impl Shared {
         }
         if self.remote.is_some() {
             return Err(invalid_params(
-                "client-supplied MCP servers are unavailable over WebSocket",
+                "client-supplied MCP servers are unavailable over remote ACP",
             ));
         }
         if self.loaded.config.acp.client_mcp_servers != ClientMcpMode::Allow {
@@ -1542,10 +1543,10 @@ impl Shared {
             req.system_prompt.is_some(),
         )?;
         let sid = req.session_id.0.to_string();
-        let remote = self.remote.as_ref().expect("WebSocket load");
+        let remote = self.remote.as_ref().expect("remote load");
         let mut owners = remote.scope.attachments.lock().unwrap();
         if remote.wire.cancel.is_cancelled() {
-            return Err(invalid_params("ACP WebSocket connection is closing"));
+            return Err(invalid_params("remote ACP connection is closing"));
         }
         if owners.get(&sid).is_some_and(|owner| *owner != remote.id) {
             return Err(invalid_params(
@@ -1781,7 +1782,7 @@ impl Shared {
                 ));
             }
             if cancel.is_cancelled() {
-                return Err(invalid_params("ACP WebSocket connection is closing"));
+                return Err(invalid_params("remote ACP connection is closing"));
             }
             let selected = self.take_skill(&session, &sid, cx)?;
             input = self.prompt_input(req, selected)?;
@@ -2175,7 +2176,7 @@ pub async fn serve(
 enum Surface {
     Stdio,
     Custom,
-    WebSocket(RemoteAttachment),
+    Remote(RemoteAttachment),
 }
 
 async fn serve_connection(
@@ -2189,7 +2190,7 @@ async fn serve_connection(
     // A remote, custom or goal connection never receives archive authority.
     let session_delete = stdio && loaded.config.goal.is_none();
     let remote = match surface {
-        Surface::WebSocket(attachment) => Some(attachment),
+        Surface::Remote(attachment) => Some(attachment),
         _ => None,
     };
     let shared = Arc::new(Shared {
@@ -2283,7 +2284,7 @@ async fn serve_connection(
                 responder.respond_with_error(rpc(
                     acp::Error::invalid_params(),
                     if network {
-                        "authentication is completed by the WebSocket upgrade"
+                        "authentication is completed by the remote transport"
                     } else {
                         "no authentication is required or offered by this local agent"
                     },
@@ -2354,7 +2355,7 @@ async fn serve_connection(
                             )
                             .await?;
                             if wire.cancel.is_cancelled() {
-                                return Err(invalid_params("ACP WebSocket connection is closing"));
+                                return Err(invalid_params("remote ACP connection is closing"));
                             }
                             let mut response = s::LoadSessionResponse::new();
                             response.config_options = sh.session_options(&session);
@@ -2486,7 +2487,7 @@ async fn serve_connection(
     let drain = async { while runs.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
         if network {
-            eprintln!("acp websocket: cancelling stalled turn tasks");
+            eprintln!("acp: cancelling stalled turn tasks");
             runs.abort_all();
             // Keep the attachment until aborted futures and their resource
             // guards are dropped. The next connection must not race cleanup.
@@ -2497,7 +2498,7 @@ async fn serve_connection(
     }
     result.map_err(|e| {
         if network {
-            HarnessError::Io("ACP WebSocket protocol connection ended".into())
+            HarnessError::Io("remote ACP protocol connection ended".into())
         } else {
             HarnessError::Io(format!("acp transport: {} {:?}", e.message, e.data))
         }

@@ -515,6 +515,81 @@ fn http_placement(
     (scope, security)
 }
 
+fn a2a_peer_placement(peer: &crate::config::A2aPeerConfig) -> (&'static str, &'static str) {
+    if peer.validate().is_err() {
+        return ("unknown", "unknown");
+    }
+    match (&peer.address, &peer.url) {
+        (Some(_), None) => ("loopback", "plaintext"),
+        (None, Some(url)) => http_placement(
+            Some(url),
+            peer.ca_pem.is_some(),
+            crate::config::host_is_loopback,
+        ),
+        _ => ("unknown", "unknown"),
+    }
+}
+
+fn a2a_listener_placement(config: &crate::config::A2aConfig) -> (&'static str, &'static str) {
+    // These are configuration facts, not observations of an active socket.
+    let Ok(addr) = config.bind_addr() else {
+        return ("unknown", "unknown");
+    };
+    let scope = if addr.ip().is_loopback() {
+        "loopback"
+    } else {
+        "network"
+    };
+    let security = if config.tls_cert.is_some() && config.tls_key.is_some() {
+        "tls"
+    } else {
+        "plaintext"
+    };
+    (scope, security)
+}
+
+#[cfg(test)]
+mod a2a_placement_tests {
+    use super::*;
+    use crate::config::{A2aConfig, A2aPeerConfig};
+
+    #[test]
+    fn configured_peers_report_transport_without_network_observation() {
+        let mut peer = A2aPeerConfig {
+            address: Some("127.0.0.1:1".parse().unwrap()),
+            url: None,
+            ca_pem: None,
+            token_env: "SYNTHETIC_A2A_TOKEN".into(),
+        };
+        assert_eq!(a2a_peer_placement(&peer), ("loopback", "plaintext"));
+        peer.address = None;
+        peer.url = Some("https://peer.example.invalid/a2a".into());
+        assert_eq!(a2a_peer_placement(&peer), ("network", "tls"));
+        peer.url = Some("https://127.0.0.1/a2a".into());
+        assert_eq!(a2a_peer_placement(&peer), ("loopback", "tls"));
+        peer.ca_pem = Some("not a certificate".into());
+        assert_eq!(a2a_peer_placement(&peer), ("unknown", "unknown"));
+        peer.ca_pem = None;
+        peer.address = Some("127.0.0.1:1".parse().unwrap());
+        assert_eq!(a2a_peer_placement(&peer), ("unknown", "unknown"));
+    }
+
+    #[test]
+    fn configured_listeners_do_not_open_sockets_or_certificate_files() {
+        let mut config = A2aConfig::default();
+        assert_eq!(a2a_listener_placement(&config), ("loopback", "plaintext"));
+        config.tls_cert = Some("unread-synthetic-cert.pem".into());
+        assert_eq!(a2a_listener_placement(&config), ("unknown", "unknown"));
+        config.tls_key = Some("unread-synthetic-key.pem".into());
+        assert_eq!(a2a_listener_placement(&config), ("loopback", "tls"));
+        config.bind = "192.0.2.10:1".into();
+        assert_eq!(a2a_listener_placement(&config), ("network", "tls"));
+        config.tls_cert = None;
+        config.tls_key = None;
+        assert_eq!(a2a_listener_placement(&config), ("unknown", "unknown"));
+    }
+}
+
 fn environment(required: bool, available: bool) -> &'static str {
     match (required, available) {
         (_, true) => "available",
@@ -598,22 +673,24 @@ fn inspect_connections(
         });
     }
     for (i, peer) in config.a2a_peers.values().enumerate() {
+        let (scope, security) = a2a_peer_placement(peer);
         report.connections.push(Connection {
             role: "a2a_peer",
             index: i + 1,
             transport: "http",
-            scope: "loopback",
-            security: "plaintext",
+            scope,
+            security,
             environment: environment(true, crate::a2a::peer_token_available(peer)),
         });
     }
     if config.a2a.enabled {
+        let (scope, security) = a2a_listener_placement(&config.a2a);
         report.connections.push(Connection {
             role: "a2a_listener",
             index: 1,
             transport: "http",
-            scope: "loopback",
-            security: "plaintext",
+            scope,
+            security,
             environment: environment(
                 true,
                 config
@@ -623,6 +700,18 @@ fn inspect_connections(
                     .is_some_and(crate::a2a::server_token_available),
             ),
         });
+    }
+    if report
+        .connections
+        .iter()
+        .any(|c| matches!(c.role, "a2a_peer" | "a2a_listener") && c.scope == "unknown")
+    {
+        report.finding(
+            "connections",
+            "blocked",
+            "a2a_transport_invalid",
+            "Check the configured A2A transport settings.",
+        );
     }
     if report
         .connections

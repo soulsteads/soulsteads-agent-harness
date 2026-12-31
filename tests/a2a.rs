@@ -2769,7 +2769,7 @@ async fn the_token_never_reaches_the_journal_events_errors_or_card() {
 }
 
 #[tokio::test]
-async fn listener_is_off_by_default_and_a_non_loopback_bind_is_refused() {
+async fn listener_is_off_by_default_and_plaintext_non_loopback_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![]).await;
     let s = Setup::new(d.path(), &fake.url);
@@ -4555,4 +4555,108 @@ async fn yaml_agent_coordinator_exposes_only_the_reviewed_routing_description() 
     ] {
         assert!(!request.contains(hidden), "{hidden}");
     }
+}
+
+#[path = "common/network_tls.rs"]
+mod network_tls;
+
+#[tokio::test]
+async fn https_network_listener_advertises_the_pinned_host_and_accepts_trusted_peers() {
+    let root = tempfile::tempdir().unwrap();
+    let (ca, _, _) = network_tls::certificates(root.path());
+    let fake = start(vec![ok(text_body("network reply"))]).await;
+    let var = unique_var();
+    let token = format!("tok-{}-secret-value", uuid::Uuid::new_v4());
+    std::env::set_var(&var, &token);
+    let server = format!(
+        r#"
+[a2a]
+enabled = true
+bind = "0.0.0.0:0"
+public_host = "127.0.0.1"
+token_env = "{var}"
+tls_cert = "server.pem"
+tls_key = "server.pk8.pem"
+"#
+    );
+    let mut setup = Setup::new(root.path(), &fake.url);
+    setup.extra_toml = &server;
+    let cfg = setup.loaded().config.a2a;
+    for invalid in [
+        soulsteads_harness::config::A2aConfig {
+            public_host: None,
+            ..cfg.clone()
+        },
+        soulsteads_harness::config::A2aConfig {
+            public_host: Some("example.org/path".into()),
+            ..cfg.clone()
+        },
+        soulsteads_harness::config::A2aConfig {
+            tls_key: None,
+            ..cfg
+        },
+    ] {
+        assert!(invalid.bind_addr().is_err());
+    }
+    let srv = a2a::start(setup.loaded(), setup.home()).await.unwrap();
+    let base = format!("https://127.0.0.1:{}", srv.local_addr().port());
+    assert_eq!(
+        srv.card_url(),
+        format!("{base}/.well-known/agent-card.json")
+    );
+    let pem = std::fs::read_to_string(ca).unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only(reqwest::Certificate::from_pem_bundle(pem.as_bytes()).unwrap())
+        .build()
+        .unwrap();
+    let card: Value = http
+        .get(srv.card_url())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(card["supportedInterfaces"][0]["url"], format!("{base}/a2a"));
+    assert_eq!(
+        http.get(srv.card_url())
+            .header("host", format!("localhost:{}", srv.local_addr().port()))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let t = T {
+        srv,
+        base,
+        token,
+        http,
+    };
+    let params = json!({"message":user_msg("hello")});
+    assert_eq!(
+        t.rpc_with("SendMessage", params.clone(), None, Some("1.0"))
+            .await
+            .0,
+        401
+    );
+    let (status, reply) = t.rpc("SendMessage", params).await;
+    assert_eq!(status, 200, "{reply}");
+    let id = reply["result"]["task"]["id"].as_str().unwrap();
+    let peer = format!(
+        "\n[a2a_peers.remote]\nurl = '{}/a2a'\ntoken_env = '{var}'\n",
+        t.base
+    );
+    setup.extra_toml = &peer;
+    assert!(a2a::get_peer_task(&setup.loaded().config, "remote", id)
+        .await
+        .is_err());
+    let trusted = format!("{peer}ca_pem = '''{pem}'''\n");
+    setup.extra_toml = &trusted;
+    let snapshot = a2a::get_peer_task(&setup.loaded().config, "remote", id)
+        .await
+        .unwrap();
+    assert!(snapshot.contains("network reply"), "{snapshot}");
+    t.srv.shutdown().await;
 }

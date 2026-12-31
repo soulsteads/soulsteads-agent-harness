@@ -82,7 +82,7 @@ pub enum HarnessError {
         "a2a server is not enabled: set [a2a] enabled = true (the listener is off by default)"
     )]
     A2aDisabled,
-    #[error("a2a bind address `{0}` refused: only loopback addresses are allowed in this milestone (no TLS termination or public exposure exists)")]
+    #[error("a2a bind address `{0}` refused: non-loopback listeners require a2a.tls_cert and a2a.tls_key")]
     A2aBindRefused(String),
     #[error("a2a bearer token in environment variable `{var}` is not acceptable: {why} (grammar: {min}+ visible ASCII characters 0x21-0x7E, no whitespace or control characters)", min = crate::a2a::TOKEN_MIN_LEN)]
     A2aTokenInvalid { var: String, why: &'static str },

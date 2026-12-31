@@ -574,9 +574,12 @@ impl CommandsConfig {
 pub struct A2aConfig {
     /// The listener may only be started when this is `true` (default `false`).
     pub enabled: bool,
-    /// Bind address. Must be loopback in this milestone; anything else is
-    /// refused (`a2a_bind_refused`): no TLS termination exists.
+    /// Cleartext listeners must bind to loopback.
     pub bind: String,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// Host advertised by the HTTPS agent card and required in Host.
+    pub public_host: Option<String>,
     /// NAME of the environment variable that holds the bearer token. The token
     /// itself is never read from, or written to, the config. Required.
     pub token_env: Option<String>,
@@ -616,6 +619,9 @@ impl Default for A2aConfig {
         Self {
             enabled: false,
             bind: "127.0.0.1:8470".into(),
+            tls_cert: None,
+            tls_key: None,
+            public_host: None,
             token_env: None,
             description: None,
             max_body_bytes: 1 << 20,
@@ -631,13 +637,35 @@ impl Default for A2aConfig {
 }
 
 impl A2aConfig {
-    /// Parsed bind address; refuses anything that is not loopback.
+    /// Check the transport before binding, including for programmatic callers.
     pub fn bind_addr(&self) -> Result<std::net::SocketAddr, HarnessError> {
         let a: std::net::SocketAddr = self.bind.parse().map_err(|e| {
             HarnessError::Config(format!("a2a.bind `{}` is not host:port ({e})", self.bind))
         })?;
-        if !a.ip().is_loopback() {
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(HarnessError::Config(
+                "a2a.tls_cert and a2a.tls_key must be set together".into(),
+            ));
+        }
+        if self.tls_cert.is_none() && !a.ip().is_loopback() {
             return Err(HarnessError::A2aBindRefused(self.bind.clone()));
+        }
+        if let Some(host) = &self.public_host {
+            let valid = reqwest::Url::parse(&format!("https://{host}/"))
+                .ok()
+                .is_some_and(|url| {
+                    url.host_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(host))
+                });
+            if !valid || self.tls_cert.is_none() {
+                return Err(HarnessError::Config(
+                    "a2a.public_host requires TLS and a hostname or IP without a port".into(),
+                ));
+            }
+        } else if a.ip().is_unspecified() {
+            return Err(HarnessError::Config(
+                "a2a.public_host is required for a wildcard bind".into(),
+            ));
         }
         Ok(a)
     }
@@ -672,7 +700,13 @@ impl A2aConfig {
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct A2aPeerConfig {
-    pub(crate) address: std::net::SocketAddr,
+    // Omit absent fields so existing peer identities and receipt pins stay stable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) address: Option<std::net::SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ca_pem: Option<String>,
     pub(crate) token_env: String,
 }
 
@@ -685,14 +719,30 @@ pub(crate) fn valid_a2a_alias(name: &str) -> bool {
 
 impl A2aPeerConfig {
     pub(crate) fn validate(&self) -> Result<(), HarnessError> {
-        if !self.address.ip().is_loopback()
-            || self.address.port() == 0
-            || matches!(self.address, std::net::SocketAddr::V6(v) if v.scope_id() != 0)
-        {
-            return Err(HarnessError::Config(
-                "a2a_peers address must be a literal loopback socket with an explicit nonzero port"
-                    .into(),
-            ));
+        match (&self.address, &self.url) {
+            (Some(address), None) if self.ca_pem.is_none() && address.ip().is_loopback()
+                && address.port() != 0 && !matches!(address, std::net::SocketAddr::V6(v) if v.scope_id() != 0) => {}
+            (None, Some(url)) => {
+                let endpoint = reqwest::Url::parse(url)
+                    .map_err(|_| HarnessError::Config("invalid A2A peer URL".into()))?;
+                if endpoint.scheme() != "https"
+                    || endpoint.host().is_none()
+                    || !endpoint.username().is_empty()
+                    || endpoint.password().is_some()
+                    || endpoint.port() == Some(0)
+                    || endpoint.path() != "/a2a"
+                    || endpoint.query().is_some()
+                    || endpoint.fragment().is_some()
+                    || url.contains(['@', '\\'])
+                    || url.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(HarnessError::Config("A2A peer URL must be https://HOST[:PORT]/a2a without credentials, query or fragment".into()));
+                }
+                self.roots()?;
+            }
+            _ => return Err(HarnessError::Config(
+                "a2a_peers requires either a literal loopback address with a nonzero port or an HTTPS url".into(),
+            )),
         }
         let mut env = self.token_env.bytes();
         if self.token_env.len() > 128
@@ -706,6 +756,24 @@ impl A2aPeerConfig {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn roots(&self) -> Result<Option<Vec<reqwest::Certificate>>, HarnessError> {
+        self.ca_pem
+            .as_ref()
+            .map(|pem| {
+                (pem.len() <= 256 * 1024)
+                    .then(|| reqwest::Certificate::from_pem_bundle(pem.as_bytes()).ok())
+                    .flatten()
+                    .filter(|roots| !roots.is_empty())
+                    .ok_or_else(|| {
+                        HarnessError::Config(
+                            "a2a_peers.ca_pem requires a PEM CA certificate bundle up to 256 KiB"
+                                .into(),
+                        )
+                    })
+            })
+            .transpose()
     }
 
     pub(crate) fn identity(&self, name: &str) -> String {
