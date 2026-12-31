@@ -39,6 +39,8 @@ mod review;
 mod sessions;
 mod transcript;
 
+mod agents;
+
 const INK: Color = Color::Rgb(221, 229, 238);
 const MUTED: Color = Color::Rgb(150, 167, 188);
 const TEAL: Color = Color::Rgb(108, 225, 196);
@@ -212,6 +214,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Copy latest answer; /copy code copies its last code block",
     ),
     ("/status", "Session details"),
+    ("/agents", "Inspect peers and session evidence (F10)"),
     ("/attach", "Review PATH:START-END for the draft"),
     ("/session", "Session ID"),
     ("/sessions", "Browse this project, all or archived sessions"),
@@ -927,6 +930,7 @@ impl View {
                         s.draft_menu = Some(DraftMenu::Actions);
                         s.draft_review_pending = true;
                     }
+                    KeyCode::F(10) if !during_work => return Ok(Some("/agents".into())),
                     KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         s.transcript_panel = Some(transcript::Panel::find(""));
                     }

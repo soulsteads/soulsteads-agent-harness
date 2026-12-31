@@ -156,6 +156,7 @@ The conversation appears above a fixed multiline composer.
 | F3 / F4 | Select an older or newer group of calls |
 | F5 | Search tool calls and jump to a result |
 | F9 | Open draft actions |
+| F10 or `/agents` | [Inspect peers and session evidence](AGENT-NETWORK.md) while idle (source build) |
 | Page Up / Page Down | Scroll the conversation |
 | Ctrl-End | Return to the latest message while scrolled up |
 

@@ -551,7 +551,7 @@ async fn turn_history_survives_truncated_output_and_reviews_only_linked_edits() 
         ok(text_body("No further edits.")),
     ]).await;
     let mut setup = Setup::new(temp.path(), &server.url);
-    setup.tools = &["edit_files"];
+    setup.tools = &["edit_files", "read_file"];
     setup.grants_extra = "approval = {edit_files = 'ask'}";
     setup.limits = "tool_output_max_bytes = 40";
     let (mut engine, _) = setup.engine();
@@ -619,6 +619,38 @@ async fn turn_history_survives_truncated_output_and_reviews_only_linked_edits() 
         .iter()
         .any(|row| row["kind"] == "tool_result" && row["truncated"] == true));
 
+    let evidence = || common::agent_report(temp.path(), session);
+    let files = |report: Value| {
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "file")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let report = evidence();
+    assert!(!report.to_string().contains("PRIVATE_PROMPT"));
+    assert!(!report.to_string().contains("second"));
+    let applied = files(report);
+    assert_eq!(applied.len(), 2, "{}", evidence());
+    assert!(applied.iter().all(|f| f["current"] == "matches_edit"
+        && f["attempt_id"] == source
+        && f["run_id"] == run_id));
+    let profile = setup.config_path();
+    let saved = fs::read_to_string(&profile).unwrap();
+    fs::write(
+        &profile,
+        saved.replace(
+            "edit_files = 'ask'",
+            "edit_files = 'ask', read_file = 'ask'",
+        ),
+    )
+    .unwrap();
+    assert!(files(evidence()).is_empty());
+    fs::write(profile, saved).unwrap();
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+
     let edit = Edit(temp);
     let cli = |args: &[&str]| edit.run("home", "tester.toml", args);
     let list = || success(cli(&["history", session]));
@@ -667,6 +699,9 @@ async fn turn_history_survives_truncated_output_and_reviews_only_linked_edits() 
         list()["turns"][0]["edits"][0]["revisions"][0]["recovery"],
         undo_id
     );
+    let after_undo = files(common::agent_report(edit.0.path(), session));
+    assert_eq!(after_undo.len(), 2);
+    assert!(after_undo.iter().all(|f| f["current"] == "original"));
     let redo = success(apply(undo_id, &review(undo_id)));
     let redo_id = redo["recovery"].as_str().unwrap();
     assert_eq!(fs::read(&note).unwrap(), b"second\n");
@@ -675,6 +710,9 @@ async fn turn_history_survives_truncated_output_and_reviews_only_linked_edits() 
 
     let pending = review(redo_id);
     fs::write(&other, "manual\n").unwrap();
+    assert!(files(common::agent_report(edit.0.path(), session))
+        .iter()
+        .any(|f| f["path"] == "other" && f["current"] == "changed"));
     let refused = apply(redo_id, &pending);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("file changed"));

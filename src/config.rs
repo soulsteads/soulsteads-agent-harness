@@ -718,6 +718,15 @@ pub(crate) fn valid_a2a_alias(name: &str) -> bool {
 }
 
 impl A2aPeerConfig {
+    /// Describe the configured transport without exposing addresses or credentials.
+    pub fn transport(&self) -> &'static str {
+        if self.url.is_some() {
+            "HTTPS"
+        } else {
+            "loopback HTTP"
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), HarnessError> {
         match (&self.address, &self.url) {
             (Some(address), None) if self.ca_pem.is_none() && address.ip().is_loopback()
