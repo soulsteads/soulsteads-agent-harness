@@ -13,6 +13,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "edit_file",
     crate::workspace_edit::TOOL,
     "search_files",
+    crate::tools::searxng::NAME,
     crate::tools::READ_BATCH,
     "run_command",
     "session_search",
@@ -41,6 +42,7 @@ pub const JOB_TOOLS: [&str; 4] = ["job_start", "job_status", "job_wait", "job_ca
 pub(crate) const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
 
 pub use crate::tools::local_memory::Config as MemoryConfig;
+pub use crate::tools::searxng::Config as SearxngConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +84,8 @@ pub struct Config {
     /// Explicit local recall only. No memory writer is supported.
     #[serde(default)]
     pub memory: Option<MemoryConfig>,
+    #[serde(default)]
+    pub searxng: Option<SearxngConfig>,
     /// Opt-in kernel identity isolation for the foreground command path.
     #[serde(default)]
     pub trusted_launch: Option<crate::trusted_launch::TrustedLaunch>,
@@ -1812,6 +1816,16 @@ impl Config {
                     "grants.approval names `{t}`, which is not in grants.tools"
                 )));
             }
+        }
+        if let Some(search) = &self.searxng {
+            search.url()?;
+        } else if self
+            .grants
+            .tools
+            .iter()
+            .any(|t| t == crate::tools::searxng::NAME)
+        {
+            return Err(HarnessError::Config("web_search requires [searxng]".into()));
         }
         if let Some(memory) = &self.memory {
             memory.validate()?;

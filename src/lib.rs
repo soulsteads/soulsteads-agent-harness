@@ -617,12 +617,26 @@ fn build_engine_from(
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
     tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
-    tool_names.sort();
-    tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
     let mut registry = registry;
     let mut policy = policy::Policy::new(&cfg.grants, &cfg.limits);
     policy.before_tool = cfg.hooks.before_tool;
+    const SEARCH: &str = tools::searxng::NAME;
+    if let Some(config) = cfg
+        .searxng
+        .as_ref()
+        .filter(|_| policy.granted_tools.contains(SEARCH))
+    {
+        let endpoint = config.url()?;
+        tool_names.push(format!(
+            "web_search:{}@{}",
+            policy.approval_mode(SEARCH).as_str(),
+            instructions::sha256_hex(endpoint.as_str().as_bytes())
+        ));
+        registry.register(Arc::new(tools::searxng::Search(endpoint)));
+    }
+    tool_names.sort();
+    tool_names.dedup();
     if let Some(memory) = memory {
         registry.register_local_memory(memory);
         policy.approval.insert(MEMORY.into(), memory_approval);

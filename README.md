@@ -109,6 +109,39 @@ Follow the [CodeCompanion setup](docs/EDITORS.md) to use Harness in Neovim.
 
 <a name="guides"></a>
 
+## Search with a self-hosted SearXNG instance
+
+Enable JSON alongside HTML in SearXNG's `settings.yml` and restart the instance.
+
+```yaml
+search:
+  formats: [html, json]
+```
+
+Add the endpoint to your agent TOML and include `web_search` in the existing
+tool grants. Keep your other tools and workspace path.
+
+```toml
+[searxng]
+endpoint = "http://127.0.0.1:18888/search"
+
+[grants]
+workspace = "/path/to/workspace"
+tools = ["web_search"]
+```
+
+Use HTTPS off loopback. Ask the agent to search for the Rust language and
+return the top link. Approve the query to receive titles, URLs and snippets.
+Without an approver, the default `ask` mode denies the call. To allow unattended
+searches, set `approval = { web_search = "allow" }` under `[grants]`.
+
+This tool contacts SearXNG directly, independently of gateway controls.
+The instance and its upstream engines can see queries. The model receives
+untrusted results and the session journal can contain both queries and results.
+Never include secrets. The tool takes a `query` of up to 256 characters and
+an optional `limit` of 1–10 (default 5). It never follows result links or
+redirects. Remove the grant to disable search.
+
 ## Operator guides
 
 [All guides](docs/guide.md) · [Tools, approvals and recovery](docs/OPERATIONS.md) · [Preview limits and tested workflows](docs/QUALIFICATION.md) · [Read-only run status export](docs/LIFECYCLE.md)

@@ -19,6 +19,7 @@ pub mod jobs;
 pub(crate) mod local_memory;
 mod read_batch;
 mod rust_declaration;
+pub(crate) mod searxng;
 
 pub use command::RunCommand;
 pub use jobs::{CommandJobs, JobTool};

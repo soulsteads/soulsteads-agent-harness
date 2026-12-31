@@ -47,10 +47,20 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(grants: &Grants, limits: &Limits) -> Self {
+        let mut approval = grants.approval.clone();
+        if grants
+            .tools
+            .iter()
+            .any(|t| t == crate::tools::searxng::NAME)
+        {
+            approval
+                .entry(crate::tools::searxng::NAME.into())
+                .or_insert(ApprovalMode::Ask);
+        }
         Self {
             granted_tools: grants.tools.iter().cloned().collect(),
             denied_by_policy: BTreeSet::new(),
-            approval: grants.approval.clone(),
+            approval,
             limits: limits.clone(),
             before_tool: BeforeToolConfig::default(),
         }
