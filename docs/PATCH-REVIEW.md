@@ -56,7 +56,8 @@ If you already have a [JSON edit request](OPERATIONS.md), replace
 `--session SESSION --attempt ATTEMPT` with `--edits request.json`. Add
 `--workspace /absolute/project` if the original run used a narrower project.
 
-The **offline preview** shows the destination, model, system instructions,
+The **offline preview** shows the resolved reviewer base URL (including its path),
+model, system instructions,
 criteria and **complete before and after contents** of every touched file.
 A new file has a null `before`. Check for sensitive text outside the changed
 lines too. No model has received this preview. Stop here to keep it local.

@@ -204,7 +204,7 @@ fn stale() -> io::Error {
     refuse("The patch, profiles, destination, criteria or review evidence changed. Preview again.")
 }
 
-fn reviewer_profile(path: &Path, author: &Loaded) -> io::Result<(Loaded, String)> {
+fn reviewer_profile(path: &Path, author: &Loaded) -> io::Result<(Loaded, reqwest::Url)> {
     let grant = author
         .config
         .grants
@@ -264,7 +264,7 @@ fn reviewer_profile(path: &Path, author: &Loaded) -> io::Result<(Loaded, String)
     }
     cfg.provider.base_url = Some(raw);
     cfg.provider.base_url_env = None;
-    Ok((loaded, url.origin().ascii_serialization()))
+    Ok((loaded, url))
 }
 
 // Rehearse the production edit and read back its actual output. Only touched
@@ -333,7 +333,7 @@ impl Verification<'_> {
             crate::permitted_workspace(self.author, self.workspace).map_err(io::Error::other)?;
         crate::check_workspace_edit_authority(self.author, self.home, &workspace)
             .map_err(io::Error::other)?;
-        let (reviewer, origin) = reviewer_profile(self.reviewer, self.author)?;
+        let (reviewer, reviewer_url) = reviewer_profile(self.reviewer, self.author)?;
         let reviewer_path = reviewer.config_file.canonicalize()?;
         let profile = &reviewer.config;
         let identity = OfflineIdentity::from_config(&profile.provider)
@@ -394,15 +394,19 @@ impl Verification<'_> {
             ))?))
         };
         let pin = binding(&selection)?;
-        let destination = json!({"id":profile.agent.id,"profile":reviewer_path,"origin":origin,
+        let mut destination = json!({"id":profile.agent.id,"profile":reviewer_path,
+            "origin":reviewer_url.origin().ascii_serialization(),
             "provider":identity.capabilities().provider,"model":identity.model()});
         match action {
             Action::Preview => {
+                // Display the validated destination before consent without
+                // changing the existing review-result metadata.
+                destination["base_url"] = json!(reviewer_url.as_str());
                 return Ok(json!({
                     "status":"review_preview","source":origin_record,"reviewer":destination,"workspace":workspace,"home":home,
                     "agent":cfg.agent.id, "profile":selection.profile, "system":system,"payload":payload,
                     "confirmation":pin,"next":"Check the complete file pairs and reviewer. Repeat with --confirm to send one review request."
-                }))
+                }));
             }
             Action::Confirm(code) if code != pin => return Err(stale()),
             Action::Accept(code) => {

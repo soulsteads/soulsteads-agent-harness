@@ -97,6 +97,62 @@ fn verdict() -> Value {
 }
 
 #[tokio::test]
+async fn offline_preview_shows_resolved_base_path_and_binds_destination() {
+    // No provider is started or contacted. Both invocations are offline previews.
+    let base = "http://127.0.0.1:1/v1/first";
+    let second = "http://127.0.0.1:1/v1/second";
+    let t = Trial::new(base);
+    let profile = t.root().join("review.toml");
+    let original = fs::read_to_string(&profile).unwrap();
+    fs::write(
+        profile,
+        original.replace(
+            &format!("base_url='{base}'"),
+            "base_url_env='PATCH_REVIEW_OFFLINE_DESTINATION'",
+        ),
+    )
+    .unwrap();
+    let first_preview = success(
+        t.verify()
+            .env("PATCH_REVIEW_OFFLINE_DESTINATION", base)
+            .output()
+            .await
+            .unwrap(),
+    );
+    let second_preview = success(
+        t.verify()
+            .env("PATCH_REVIEW_OFFLINE_DESTINATION", second)
+            .output()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first_preview["reviewer"]["base_url"], base);
+    assert_eq!(second_preview["reviewer"]["base_url"], second);
+    assert_eq!(
+        first_preview["reviewer"]["origin"],
+        second_preview["reviewer"]["origin"]
+    );
+    assert_ne!(
+        first_preview["confirmation"],
+        second_preview["confirmation"]
+    );
+    assert_eq!(first_preview["payload"], second_preview["payload"]);
+    // A confirmation for the first path must fail before any review request
+    // or state creation when the resolved destination is the second path.
+    let stale = t
+        .verify()
+        .env("PATCH_REVIEW_OFFLINE_DESTINATION", second)
+        .args(["--confirm", first_preview["confirmation"].as_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("Preview again."));
+    assert!(!t.root().join("home").exists());
+    t.untouched();
+}
+
+#[tokio::test]
 async fn preview_rehearse_review_accept_once_and_recover() {
     let server = start(vec![ok(text_body(&verdict().to_string()))]).await;
     let t = Trial::new(&server.url);
