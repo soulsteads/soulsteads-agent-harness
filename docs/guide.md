@@ -20,6 +20,7 @@ and developer guides are separate from published-release qualification.
 | Recall exact recorded session evidence | [Bounded current-session evidence](SESSION_EVIDENCE.md) |
 | Observe an exact run from another program | [Read-only lifecycle consumers](LIFECYCLE.md) |
 | Review model usage or tool outcomes across sessions | [Local usage statistics](OPERATIONS.md#review-local-usage-statistics) |
+| Get an independent review before applying an edit | [Review a proposed patch](PATCH-REVIEW.md) |
 | Undo a previously approved file edit | [Undo a reviewed edit](OPERATIONS.md#undo-a-reviewed-edit) |
 | Run a child task or fixed worker group | [Owned child tasks](DELEGATION.md) |
 | Work toward an independently reviewed epic | [Work toward a Workboard epic](WORKBOARD-GOALS.md) |

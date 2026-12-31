@@ -7,8 +7,38 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 
+#[derive(clap::Args)]
+pub(super) struct VerifyPatch {
+    /// JSON edit request file, or - for stdin.
+    #[arg(long, required_unless_present = "session", conflicts_with = "session")]
+    edits: Option<PathBuf>,
+    /// Take a declined proposal from a closed author session.
+    #[arg(long, requires = "attempt")]
+    session: Option<String>,
+    /// Exact Harness attempt ID of the proposed edit_files call.
+    #[arg(long, requires = "session")]
+    attempt: Option<String>,
+    /// A distinct, tool-free agent profile outside the workspace.
+    #[arg(long)]
+    reviewer: PathBuf,
+    /// What this change must accomplish.
+    #[arg(long)]
+    criteria: String,
+    /// Narrow the configured workspace to this directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Authorize sending the previewed file pairs for one review.
+    #[arg(long, conflicts_with = "accept")]
+    confirm: Option<String>,
+    /// Apply an approved review locally without contacting the reviewer again.
+    #[arg(long)]
+    accept: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum WorkspaceEditCmd {
+    /// Preview a tool-free second opinion, request it, or accept an approved patch.
+    Verify(VerifyPatch),
     /// Inspect exact replacements and print a confirmation code.
     Preview {
         /// JSON edit request file, or - for stdin.
@@ -83,7 +113,7 @@ fn edit_output(result: std::io::Result<serde_json::Value>) -> ExitCode {
                 "{}",
                 serde_json::to_string_pretty(&value).expect("edit output serializes")
             );
-            if value["status"] == "incomplete" {
+            if value["status"] == "incomplete" || value["status"] == "changes_requested" {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -107,6 +137,61 @@ pub(super) async fn execute(
     edit_output(run(loaded, home, command).await)
 }
 
+fn edit_request(
+    path: &std::path::Path,
+) -> std::io::Result<soulsteads_harness::workspace_edit::Edits> {
+    use soulsteads_harness::workspace_edit::read_edits;
+    if path == std::path::Path::new("-") {
+        read_edits(std::io::stdin().lock())
+    } else {
+        read_edits(std::fs::File::open(path)?)
+    }
+}
+
+async fn verify_patch(
+    loaded: &soulsteads_harness::config::Loaded,
+    home: &std::path::Path,
+    args: VerifyPatch,
+) -> std::io::Result<serde_json::Value> {
+    use soulsteads_harness::workspace_edit::verification::{Action, Proposal, Verification};
+    let workspace = args
+        .workspace
+        .as_deref()
+        .or(loaded.config.grants.workspace.as_deref())
+        .ok_or_else(|| std::io::Error::other("edit_files requires grants.workspace"))?;
+    let proposal = match (&args.edits, &args.session, &args.attempt) {
+        (Some(path), None, None) => Proposal::Request(edit_request(path)?),
+        (None, Some(session), Some(attempt)) => Proposal::Recorded { session, attempt },
+        _ => {
+            return Err(std::io::Error::other(
+                "use --edits or --session with --attempt",
+            ))
+        }
+    };
+    let action = match (&args.confirm, &args.accept) {
+        (Some(code), _) => Action::Confirm(code),
+        (_, Some(code)) => Action::Accept(code),
+        _ => Action::Preview,
+    };
+    let verification = Verification {
+        author: loaded,
+        home,
+        reviewer: &args.reviewer,
+        criteria: &args.criteria,
+        workspace,
+    };
+    let cancel = CancellationToken::new();
+    let work = verification.run(proposal, action, &cancel);
+    tokio::pin!(work);
+    tokio::select! {
+        value = &mut work => value,
+        _ = tokio::signal::ctrl_c() => {
+            cancel.cancel();
+            work.await
+        }
+    }
+}
+
 async fn run(
     loaded: &soulsteads_harness::config::Loaded,
     home: &Path,
@@ -126,6 +211,7 @@ async fn run(
         },
     }
     let (source, workspace, confirm) = match command {
+        WorkspaceEditCmd::Verify(args) => return verify_patch(loaded, home, args).await,
         WorkspaceEditCmd::Preview { edits, workspace } => (Source::Edits(edits), workspace, None),
         WorkspaceEditCmd::Apply {
             edits,
@@ -193,11 +279,7 @@ async fn run(
     let cap = loaded.config.limits.max_write_bytes;
     let (review, next) = match &source {
             Source::Edits(edits) => {
-                let request = if edits == Path::new("-") {
-                    workspace_edit::read_edits(std::io::stdin().lock())?
-                } else {
-                    workspace_edit::read_edits(std::fs::File::open(edits)?)?
-                };
+                let request = edit_request(edits)?;
                 (workspace_edit::preview(&workspace, request, cap, &cancel)?,
                     "Use workspace-edit apply with the same profile, home, request and --confirm.")
             }

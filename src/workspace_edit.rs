@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub mod history;
+pub mod verification;
 
 pub const MAX_INPUT: usize = 8 * 1024;
 pub const TOOL: &str = "edit_files";
@@ -110,13 +111,13 @@ const MAX_RESULT: usize = 32 * 1024;
 const AREA: &str = "workspace-edits";
 const TEMP: &str = ".harness-edit-";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edits {
     edits: Vec<RequestedEdit>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestedEdit {
     path: String,

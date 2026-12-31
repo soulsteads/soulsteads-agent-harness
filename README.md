@@ -25,6 +25,8 @@ The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs
 
 **Pick up a release checklist tomorrow.** Ask the agent to check what’s ready and what still needs attention. If the session ends mid-task, you can return to see what actually ran and distinguish work that finished from work you still need to verify.
 
+**Review a patch before it lands.** With a source build, [rehearse an edit in isolation](docs/PATCH-REVIEW.md), get a second opinion on each affected file and decide whether to apply the exact reviewed changes.
+
 **Start with a single agent.** There’s no team to set up just to ask where a change belongs. Try one read-only task first, then add a separate worker or reviewer when the work warrants it.
 
 **Define a reusable agent identity.** In a source build, use [`AGENT.yaml`](docs/MARKDOWN-DEFINITIONS.md) for the agent’s role, voice and instructions. Keep project guidance in `AGENTS.md` and put repeatable steps in `WORKFLOW.md` or `WORKFLOW.yaml`.

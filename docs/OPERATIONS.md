@@ -231,6 +231,10 @@ soulsteads-harness --config agent.toml workspace-edit apply --edits request.json
 soulsteads-harness workspace-edit recover EDIT_ID
 ```
 
+For an independent second opinion, use [workspace-edit verify](PATCH-REVIEW.md)
+with the same JSON request or a declined edit from a closed session.
+Verification previews complete file contents before you authorize disclosure.
+
 Check the agent, resolved profile and recovery home in the preview. Use
 the same `--home` for all three commands. Relative paths and symlinks that
 resolve to the same locations work. A different profile path, any change to
