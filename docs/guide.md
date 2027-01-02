@@ -13,6 +13,7 @@ and developer guides are separate from published-release qualification.
 | Install Harness and send my first prompt | [Build and run Agent Harness](START-HERE.md) |
 | Close my terminal, check progress and steer a live task | [Background tasks](BACKGROUND.md) |
 | Set permissions, troubleshoot or recover after an interruption | [Operator guide](OPERATIONS.md) |
+| Compare backend profiles without dispatching a task | [Backend shadow evaluation](backend-shadow.md) |
 | Start an alternate conversation without rewinding files | [Fork a conversation](conversation-forks.md) |
 | Share reviewed chat between local installations | [Local handoffs](session-handoffs.md) |
 | Check a peer handoff against local run and file evidence | [Agent network](AGENT-NETWORK.md) |

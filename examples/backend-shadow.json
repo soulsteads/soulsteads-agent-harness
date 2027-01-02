@@ -1,0 +1,23 @@
+{
+  "stage": "diagnose",
+  "complexity": "standard",
+  "required": ["structured_output"],
+  "budget_micros": 5000,
+  "profiles": [
+    {
+      "id": "local-fast", "revision": "r1", "available": true, "local_only": true,
+      "capabilities": ["structured_output"], "complexity": "standard",
+      "cost_micros": 100, "latency_ms": 400
+    },
+    {
+      "id": "local-review", "revision": "r2", "available": true, "local_only": true,
+      "capabilities": ["structured_output"], "complexity": "difficult",
+      "cost_micros": 500, "latency_ms": 800
+    },
+    {
+      "id": "remote", "revision": "r3", "available": true, "local_only": false,
+      "capabilities": ["structured_output"], "complexity": "difficult",
+      "cost_micros": 2500, "latency_ms": 900
+    }
+  ]
+}

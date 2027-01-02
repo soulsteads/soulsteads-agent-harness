@@ -36,6 +36,12 @@
       "sha256": "d56bee0dcdafda7488ba37aa8b12ce47ea02ed6f7fb48053da261fcde896f492",
       "source": "crates/platform-config-store/src/database.rs"
     },
+    "rust-local-decision": {
+      "bytes": 7603,
+      "file": "local_decision.rs",
+      "sha256": "b28a2d8fe3ec1100acd5f133bf610a54d2708b40793ca284a9acce7d13f1ddf8",
+      "source": "crates/platform-local-decision/src/local_decision.rs"
+    },
     "rust-product-settings": {
       "bytes": 8707,
       "file": "product_settings.rs",

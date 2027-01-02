@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fresh trusted source checkout only. Exact canonical preflight.
 PLATFORM_COMMIT=2fee52a7b713067aeeb46e6f8d31295a3107545a
-PLATFORM_MANIFEST_SHA256=4c693d2a7cdb2db0d9e1dbdfac3fbdaaf59009b89ef8e58b5a590797b7c73483
+PLATFORM_MANIFEST_SHA256=253cf08d038c7b4bd4c0d6441c3863e0fe5868ca1fd452cb0a8440900a2923e2
 set -euo pipefail
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
@@ -24,7 +24,7 @@ git -c submodule.recurse=false -c credential.helper= submodule update --init --c
 python3 -B platform/tooling/component_bundle.py verify-consumer \
   --consumer . --bundle vendor/soulsteads-platform \
   --commit "$PLATFORM_COMMIT" --component python-release --component rust-sse-framing \
-  --component rust-strict-json \
+  --component rust-strict-json --component rust-local-decision \
   --component rust-database \
   --component rust-config-store \
   --component rust-config-cli \

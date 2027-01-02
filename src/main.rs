@@ -1,4 +1,9 @@
 mod agent_report;
+mod backend_shadow;
+#[rustfmt::skip]
+#[path = "../vendor/soulsteads-platform/local_decision.rs"]
+#[allow(dead_code)]
+mod local_decision;
 mod background_cli;
 mod goal_follow;
 mod operator_goal;
@@ -666,6 +671,12 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
     },
+    /// Compare backend profiles from JSON on stdin without starting an agent.
+    BackendShadow {
+        /// Ask a local Vela service for advice when two or more profiles qualify.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        vela_port: Option<u16>,
+    },
     /// Evaluate a finished run's recorded approvals; never execute a tool or approve anything.
     ApprovalShadow {
         session: String,
@@ -1247,6 +1258,9 @@ async fn shutdown_inline_host(host: &McpHost, origin: &str) -> Result<(), Harnes
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = cli.home.clone().unwrap_or_else(|| default_home(cli.system));
+    if let Cmd::BackendShadow { vela_port } = &cli.cmd {
+        return backend_shadow::run(*vela_port).await;
+    }
     if let Cmd::Doctor(args) = &cli.cmd {
         return ExitCode::from(
             soulsteads_harness::operator_doctor::run(cli.config.as_deref(), &home, args).await,
@@ -3279,7 +3293,9 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
-        Cmd::Doctor(_) => unreachable!("handled before regular profile loading"),
+        Cmd::BackendShadow { .. } | Cmd::Doctor(_) => {
+            unreachable!("handled before regular profile loading")
+        }
         Cmd::Capabilities => match build_engine(&loaded, &home, Arc::new(JsonlSink)) {
             Ok(e) => {
                 let provider = e.provider.capabilities();
